@@ -12,7 +12,6 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from libs.net.ip import random_ipv4_address
 from libs.net.vmspec import (
-    IpNotFound,
     VMInterfaceStatusNotFoundError,
     lookup_iface_status,
     lookup_iface_status_ip,
@@ -40,6 +39,11 @@ from utilities.network import (
 from utilities.virt import VirtualMachineForTests, fedora_vm_body, prepare_cloud_init_user_data
 
 LOGGER = logging.getLogger(__name__)
+
+
+class InterfaceIpMismatchError(Exception):
+    pass
+
 
 LINUX_BRIDGE_IFACE_NAME_1: Final[str] = "linux-bridge-1"
 LINUX_BRIDGE_IFACE_NAME_2: Final[str] = "linux-bridge-2"
@@ -214,7 +218,7 @@ def set_secondary_static_ip_address(
     expected_ipv4_address = IPv4Address(address=ipv4_address)
     hot_plugged_interface_ip = lookup_iface_status_ip(vm=vm, iface_name=vmi_interface.name, ip_family=4)
     if hot_plugged_interface_ip != expected_ipv4_address:
-        raise IpNotFound(
+        raise InterfaceIpMismatchError(
             f"Expected IPv4 address {expected_ipv4_address} was not found on "
             f"{vmi_interface.interfaceName} in VM {vm.name} (interface's "
             f"actual IP is {hot_plugged_interface_ip})."
@@ -285,7 +289,7 @@ def search_hot_plugged_interface_in_vmi(vm, interface_name):
     try:
         return wait_for_interface_hot_plug_completion(vmi=vm.vmi, interface_name=interface_name)
     except TimeoutExpiredError:
-        raise VMInterfaceStatusNotFoundError(f"Interface {interface_name} not found in VM {vm.name} status")
+        raise VMInterfaceStatusNotFoundError(vm_name=vm.name, interface_name=interface_name)
 
 
 def get_kubemacpool_controller_log(
