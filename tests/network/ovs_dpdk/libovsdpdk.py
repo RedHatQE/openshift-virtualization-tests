@@ -48,7 +48,7 @@ class OvsDpdkIface:
 
     Attributes:
         spec_name: Network and Interface name in the VM spec.
-        guest_name: Guest OS interface name (cloud-init ``ethernets`` key).
+        guest_interface_name: Guest OS interface name (cloud-init ``ethernets`` key).
         claim_name: Pod-local ResourceClaim name.
         claim_template_name: ResourceClaimTemplate for the claim (VLAN when the RCT is tagged).
         net_seed: Subnet seed for the IP address on this interface.
@@ -56,7 +56,7 @@ class OvsDpdkIface:
     """
 
     spec_name: str
-    guest_name: str
+    guest_interface_name: str
     claim_name: str
     claim_template_name: str
     net_seed: int
@@ -96,7 +96,8 @@ def ovs_dpdk_vlan_resource_claim_template_spec(vlan: int) -> dict[str, Any]:
         vlan: VLAN ID for driver ``OvsPortConfig`` on the allocated port.
 
     Returns:
-        ``spec_spec`` for ``ocp_resources.resource_claim_template.ResourceClaimTemplate``.
+        Dict for the ResourceClaimTemplate resource ``spec`` field: OVS-DPDK device requests
+        and VLAN port configuration.
     """
     spec = ovs_dpdk_resource_claim_template_spec()
     spec["devices"]["config"] = [
@@ -118,9 +119,9 @@ def ovs_dpdk_resource_claim_template_spec() -> dict[str, Any]:
     """Build ResourceClaimSpec devices for the OVS-DPDK lane ResourceClaimTemplate.
 
     Returns:
-        ``spec_spec`` for ``ocp_resources.resource_claim_template.ResourceClaimTemplate``
-        (device requests only). The OVS-DPDK driver uses default untagged port settings when
-        no per-allocation ``OvsPortConfig`` is supplied.
+        Dict for the ResourceClaimTemplate resource ``spec`` field: OVS-DPDK device requests
+        only. The OVS-DPDK driver uses default untagged port settings when no per-allocation
+        ``OvsPortConfig`` is supplied.
     """
     return {
         "devices": {
@@ -148,7 +149,7 @@ def ovs_dpdk_vm(
         namespace: Target namespace for the VM.
         name: VM name prefix.
         client: Kubernetes dynamic client.
-        ifaces: Per-interface claim and addressing wiring.
+        ifaces: One ``OvsDpdkIface`` per ResourceClaim, static guest IPs added in cloud-init.
         runcmd: Optional cloud-init ``runcmd`` (e.g. ARP isolation on dual-NIC VMs).
 
     Yields:
@@ -161,7 +162,7 @@ def ovs_dpdk_vm(
             net_seed=iface.net_seed,
             host_address=iface.host_address,
         )
-        ethernets[iface.guest_name] = cloudinit.EthernetDevice(
+        ethernets[iface.guest_interface_name] = cloudinit.EthernetDevice(
             addresses=[str(address) for address in addresses],
         )
     with fedora_vm(
@@ -179,7 +180,7 @@ def ovs_dpdk_vm_spec(ifaces: list[OvsDpdkIface]) -> VMSpec:
     """Build a VM spec with one or more RCT-backed OVS-DPDK vhost-user interfaces.
 
     Args:
-        ifaces: Per-interface claim wiring; VLAN follows each entry's ``claim_template_name``.
+        ifaces: One ``OvsDpdkIface`` per ResourceClaim to attach as a vhost-user network.
 
     Returns:
         VMSpec configured for OVS-DPDK vhost-user binding via ResourceClaimTemplate.
