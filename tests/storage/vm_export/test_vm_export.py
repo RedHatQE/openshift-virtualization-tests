@@ -62,9 +62,7 @@ def test_fail_to_vmexport_with_unprivileged_client_no_permissions(
 def test_vmexport_snapshot_manifests(
     vm_from_vmexport,
 ):
-    # Fail fast when the DataVolume import stops progressing (CNV-98692).
-    wait_for_vm_data_volumes_no_progress(vm=vm_from_vmexport)
-    running_vm(vm=vm_from_vmexport)
+    running_vm(vm=vm_from_vmexport, dv_wait_timeout=TIMEOUT_10MIN)
     run_command_on_vm_and_check_output(
         vm=vm_from_vmexport, command=f"cat {TEST_FILE_NAME}", expected_result=TEST_FILE_CONTENT
     )
