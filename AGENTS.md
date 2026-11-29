@@ -296,7 +296,7 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 - **`.coderabbit.yaml`** — empty objects `code_generation: {}` and `issue_enrichment: {}` are required for schema validation; do not remove them.
 - **`scripts/coderabbit_retry/`** — idempotently retries rate-limited CodeRabbit reviews every 20 minutes, within a 15-minute workflow timeout, for eligible PRs updated in the last 2 days; it skips stale, conflicting, draft, WIP, and already-requested reviews.
 - **`scripts/reportportal/rp_utils/rp_client.py`** — uses contains-match semantics (`filter.cnt.attributeValue`) for bundle filtering; retry-upload intentionally lacks `polarion-testcase-id` preservation.
-- **`scripts/tests_analyzer/pytest_marker_analyzer.py`** — `conftest_resolved=True` records that a conftest dependency path was analyzed, preventing the conservative file-level fallback when no matching path remains.
+- **`scripts/tests_analyzer/pytest_marker_analyzer.py`** — `conftest_resolved=True` records that a conftest dependency path was analyzed, preventing the conservative file-level fallback when no matching path remains. Files and symbols whose only edits are non-behavioral (docstrings unless read at runtime, comments, blank lines, formatting) intentionally report no modified symbols via AST comparison (`ast.dump(include_attributes=False)`).
 
 ### Generated Documentation
 
