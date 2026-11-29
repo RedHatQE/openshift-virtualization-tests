@@ -706,7 +706,7 @@ class Fixture:
     name: str
     file_path: Path
     fixture_deps: set[str] = field(default_factory=set)  # Other fixtures it uses
-    function_calls: set[str] = field(default_factory=set)  # Functions it calls
+    function_calls: set[str] = field(default_factory=set)  # Functions called or symbols/attributes referenced
 
 
 @dataclass
@@ -880,10 +880,11 @@ class FixtureVisitor(ast.NodeVisitor):
 
 
 class FunctionCallVisitor(ast.NodeVisitor):
-    """AST visitor to extract function calls from fixture bodies."""
+    """AST visitor to extract function calls and symbol references."""
 
     def __init__(self) -> None:
         self.function_calls: set[str] = set()
+        self.referenced_symbols: set[str] = set()
 
     def visit_Call(self, node: ast.Call) -> None:
         """Visit function calls."""
@@ -894,6 +895,17 @@ class FunctionCallVisitor(ast.NodeVisitor):
             # For method calls like obj.method(), we track the method name
             self.function_calls.add(node.func.attr)
 
+        self.generic_visit(node=node)
+
+    def visit_Name(self, node: ast.Name) -> None:
+        """Visit loaded name references."""
+        if isinstance(node.ctx, ast.Load):
+            self.referenced_symbols.add(node.id)
+        self.generic_visit(node=node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        """Visit attribute accesses."""
+        self.referenced_symbols.add(node.attr)
         self.generic_visit(node=node)
 
 
@@ -916,6 +928,31 @@ class AttributeAccessCollector(ast.NodeVisitor):
         if isinstance(node.func, ast.Name) and node.func.id in ("getattr", "setattr", "delattr"):
             self.has_dynamic_access = True
         self.generic_visit(node=node)
+
+
+def _collect_function_symbol_references(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Collect function calls and symbol/attribute references in a function.
+
+    Visits decorators, positional and keyword default expressions, and body
+    statements.
+
+    Args:
+        func_node: Function or async function AST node.
+
+    Returns:
+        Set of called function names and referenced symbol/attribute names.
+    """
+    call_visitor = FunctionCallVisitor()
+    for decorator in func_node.decorator_list:
+        call_visitor.visit(node=decorator)
+    for default_expr in func_node.args.defaults:
+        call_visitor.visit(node=default_expr)
+    for kw_default in func_node.args.kw_defaults:
+        if kw_default is not None:
+            call_visitor.visit(node=kw_default)
+    for stmt in func_node.body:
+        call_visitor.visit(node=stmt)
+    return call_visitor.function_calls | call_visitor.referenced_symbols
 
 
 class FixtureDefinitionVisitor(ast.NodeVisitor):
@@ -941,16 +978,15 @@ class FixtureDefinitionVisitor(ast.NodeVisitor):
                 if arg.arg not in ("self", "request"):
                     fixture_deps.add(arg.arg)
 
-            # Extract function calls within fixture body
-            call_visitor = FunctionCallVisitor()
-            for stmt in node.body:
-                call_visitor.visit(node=stmt)
+            # Extract function calls and symbol references across decorators,
+            # default argument expressions, and fixture body.
+            function_calls = _collect_function_symbol_references(func_node=node)
 
             fixture = Fixture(
                 name=node.name,
                 file_path=self.file_path,
                 fixture_deps=fixture_deps,
-                function_calls=call_visitor.function_calls,
+                function_calls=function_calls,
             )
             self.fixtures[node.name] = fixture
 
@@ -1693,14 +1729,24 @@ def _deleted_definition_name(statement: str) -> str | None:
     return class_match.group(1) if class_match else None
 
 
-def _extract_deleted_symbols_from_diff(diff_content: str) -> set[str]:
+def _extract_deleted_symbols_from_diff(
+    diff_content: str,
+    get_old_symbol_map: Callable[[], SymbolMap | None] | None = None,
+    non_behavioral_symbols: set[str] | None = None,
+    non_behavioral_members: dict[str, set[str]] | None = None,
+) -> set[str]:
     """Extract names of functions and classes that were deleted in a diff.
 
-    Scans every deletion line (``-``) individually for ``def`` and ``class``
-    statements to identify symbols that were removed.  Per-line scanning keeps
-    a following deleted definition from being swallowed by a preceding one whose
-    statement grouping stayed open (an unbalanced parenthesis).  This avoids the
-    need to fetch and parse the old file source.
+    Scans every deletion line (``-``) inside diff hunks individually for
+    ``def`` and ``class`` statements to identify symbols that were removed.
+    Per-line scanning keeps a following deleted definition from being
+    swallowed by a preceding one whose statement grouping stayed open (an
+    unbalanced parenthesis).
+
+    When ``get_old_symbol_map`` and ``non_behavioral_symbols`` /
+    ``non_behavioral_members`` are provided, deleted ``def``/``class`` headers
+    inside a top-level symbol or class member proven behaviourally equal to
+    its base version (for example, a reformatted signature) are excluded.
 
     Note:
         When a class with methods is deleted, both the class name *and* its member
@@ -1711,17 +1757,60 @@ def _extract_deleted_symbols_from_diff(diff_content: str) -> set[str]:
 
     Args:
         diff_content: Unified diff text.
+        get_old_symbol_map: Optional lazy provider returning the old-file
+            line→symbol map, or ``None`` when unavailable.
+        non_behavioral_symbols: Optional top-level symbols proven behaviourally
+            equal to their base version.
+        non_behavioral_members: Optional mapping of class names to members
+            proven behaviourally equal to their base version.
 
     Returns:
         Set of deleted function/class names.
     """
+    confirmed_non_behavioral_symbols = non_behavioral_symbols or set()
+    confirmed_non_behavioral_members = non_behavioral_members or {}
     deleted_symbols: set[str] = set()
-    for line in diff_content.splitlines():
-        if not line.startswith("-") or line.startswith("---"):
+    old_line_number = 0
+    in_hunk = False
+    for diff_line in diff_content.splitlines():
+        if diff_line.startswith("diff --git "):
+            in_hunk = False
             continue
-        deleted_name = _deleted_definition_name(statement=line[1:].strip())
-        if deleted_name is not None:
-            deleted_symbols.add(deleted_name)
+        hunk_header = re.match(pattern=r"^@@ -(\d+)", string=diff_line)
+        if hunk_header:
+            old_line_number = int(hunk_header.group(1))
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if diff_line.startswith("\\"):
+            continue
+        if diff_line.startswith("+"):
+            continue
+        if diff_line.startswith("-"):
+            deleted_name = _deleted_definition_name(statement=diff_line[1:].strip())
+            if deleted_name is not None:
+                is_non_behavioral = False
+                if (
+                    confirmed_non_behavioral_symbols or confirmed_non_behavioral_members
+                ) and get_old_symbol_map is not None:
+                    old_symbol, old_member = _old_symbol_at_line(
+                        symbol_map=get_old_symbol_map(),
+                        line_number=old_line_number,
+                    )
+                    if old_symbol is not None and (
+                        old_symbol in confirmed_non_behavioral_symbols
+                        or (
+                            old_member is not None
+                            and old_member in confirmed_non_behavioral_members.get(old_symbol, set())
+                        )
+                    ):
+                        is_non_behavioral = True
+                if not is_non_behavioral:
+                    deleted_symbols.add(deleted_name)
+            old_line_number += 1
+        elif old_line_number > 0:
+            old_line_number += 1
     return deleted_symbols
 
 
@@ -1809,12 +1898,15 @@ def _collect_removal_symbols(
     """Collect the symbols a diff removes and flag deletions it cannot attribute.
 
     Deleted functions/classes and the names a deleted import bound are removal
-    symbols.  A deleted import or a deleted definition is attributed through
-    those removal symbols.  Any other deleted line is attributed only when the
-    same code is known to have changed on the new side: the line's class member
-    must be in ``modified_members`` for a class-scope line, and its top-level
-    symbol must be in ``body_modified_symbols`` otherwise.  A deletion of a line
-    that belonged to another member, to module level, or to a symbol whose old
+    symbols; deleted ``def``/``class`` headers inside a top-level symbol or
+    class member proven behaviourally equal to its base version (e.g. a
+    reformatted signature) are excluded from ``removal_symbols``.  A deleted
+    import or a deleted definition is attributed through those removal symbols.
+    Any other deleted line is attributed only when the same code is known to
+    have changed on the new side: the line's class member must be in
+    ``modified_members`` for a class-scope line, and its top-level symbol must
+    be in ``body_modified_symbols`` otherwise.  A deletion of a line that
+    belonged to another member, to module level, or to a symbol whose old
     enclosing range is unknown (the old file could not be fetched or parsed)
     maps to no changed new-file line and cannot be attributed, so it is reported
     as unattributed instead of looking like a clean change.  Deleted imports
@@ -1842,13 +1934,15 @@ def _collect_removal_symbols(
         non_behavioral_members: Class name to the members proven behaviourally
             equal to their base version.  A deleted line inside such a member is
             a docstring or comment removal, so it is attributed even though the
-            member is not modified.
+            member is not modified, and any deleted ``def``/``class`` header
+            within it is excluded from ``removal_symbols``.
         non_behavioral_symbols: Top-level symbols proven behaviourally equal to
             their base version, used only when the shared definitions kept their
             relative order.  A deleted line inside one of them is a docstring,
             comment, or blank-line removal, so it is attributed even when the
             symbol is not in ``body_modified_symbols`` and another symbol in the
-            same file was edited.
+            same file was edited, and any deleted ``def``/``class`` header
+            within it is excluded from ``removal_symbols``.
         old_module_docstring_range: ``(lineno, end_lineno)`` of the base
             version's leading module docstring when docstrings are stripped for
             comparison.  Its lines belong to no symbol, but removing them is
@@ -1862,12 +1956,18 @@ def _collect_removal_symbols(
         safe because the caller discards all member narrowing when
         ``has_unattributed_deletions`` is True.
     """
-    removal_symbols: set[str] = _extract_deleted_symbols_from_diff(diff_content=diff_content)
+    confirmed_non_behavioral = non_behavioral_members or {}
+    confirmed_non_behavioral_symbols = non_behavioral_symbols or set()
+    removal_symbols = _extract_deleted_symbols_from_diff(
+        diff_content=diff_content,
+        get_old_symbol_map=get_old_symbol_map,
+        non_behavioral_symbols=confirmed_non_behavioral_symbols,
+        non_behavioral_members=confirmed_non_behavioral,
+    )
+
     has_unattributed = False
     classes_with_class_scope_deletions: set[str] = set()
     statements = list(_iter_diff_statements(diff_content=diff_content))
-    confirmed_non_behavioral = non_behavioral_members or {}
-    confirmed_non_behavioral_symbols = non_behavioral_symbols or set()
 
     def deletion_is_attributed(old_line_number: int) -> bool:
         """Whether the code that held this old line also changed on the new side."""
@@ -2151,26 +2251,31 @@ def _read_new_file_source(
     repo_root: Path,
     github_pr_info: dict[str, Any] | None,
     pr_head_ref: str | None,
-    is_checkout: bool,
+    is_checkout: bool = False,
 ) -> str | None:
-    """Read the new (PR head) version of a file.
+    """Read the new-side revision of a file so it matches the diff revision.
 
-    In remote mode the file is fetched from GitHub so its content matches the
-    patch.  The local working tree is only read when no PR info is available
-    (pure local mode) or in checkout mode, where it *is* the PR head.  In remote
-    analysis the local file may belong to a different branch, so a failed or
-    impossible fetch returns ``None`` instead of the base-branch content.
+    In PR mode (``github_pr_info is not None``) the file is fetched from GitHub
+    at ``pr_head_ref``.  If ``pr_head_ref`` is unavailable or the fetch fails,
+    ``None`` is returned even when ``is_checkout=True`` so uncommitted local
+    edits cannot diverge from the PR diff (callers fall back conservatively to
+    file-level handling).
+
+    In local mode (``github_pr_info is None``) the file is read from ``HEAD``
+    via ``git show HEAD:<relative_path>`` so uncommitted working-tree edits
+    cannot diverge from ``git diff <base>...HEAD``.
 
     Args:
-        file_path: Absolute path to the file in the working tree.
+        file_path: Absolute path to the file in the repository.
         repo_root: Repository root path.
         github_pr_info: Optional GitHub PR info for API access.
-        pr_head_ref: Optional PR head commit SHA used in remote mode.
-        is_checkout: Whether the local working tree is the PR head.
+        pr_head_ref: Optional PR head commit SHA used in PR mode.
+        is_checkout: Whether the analyzer was invoked in checkout mode;
+            retained for caller compatibility and diagnostic logging.
 
     Returns:
-        File content of the new version, or ``None`` when the remote version is
-        unavailable and no local fallback is allowed.
+        File content of the diff's new-side revision, or ``None`` when that
+        revision cannot be retrieved.
     """
     if github_pr_info is not None:
         source = None
@@ -2184,25 +2289,44 @@ def _read_new_file_source(
             )
         if source is not None:
             return source
-        if not is_checkout:
-            logger.info(
-                msg="Failed to fetch PR file version, falling back to file-level analysis",
-                extra={"file": str(file_path)},
-            )
-            return None
         logger.info(
-            msg="Failed to fetch PR file version, falling back to local file (checkout mode)",
-            extra={"file": str(file_path)},
-        )
-
-    try:
-        return file_path.read_text(encoding="utf-8")
-    except (UnicodeDecodeError, OSError) as exc:  # fmt: skip
-        logger.warning(
-            msg="Failed to read file version",
-            extra={"file": str(file_path), "error": str(exc)},
+            msg="Failed to fetch PR file version, falling back to file-level analysis",
+            extra={"file": str(file_path), "is_checkout": is_checkout},
         )
         return None
+
+    try:
+        relative_path = file_path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        logger.warning(
+            msg="File path is outside repository root, cannot read HEAD version",
+            extra={"file": str(file_path), "repo_root": str(repo_root)},
+        )
+        return None
+
+    try:
+        result = subprocess.run(
+            ["git", "show", f"HEAD:{relative_path}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            cwd=repo_root,
+            timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            msg="Error running git show for HEAD file version",
+            extra={"file": relative_path, "error": str(exc)},
+        )
+        return None
+
+    if result.returncode != 0:
+        logger.warning(
+            msg="git show failed for HEAD file version",
+            extra={"file": relative_path, "returncode": result.returncode, "stderr": result.stderr.strip()},
+        )
+        return None
+    return result.stdout
 
 
 _DOCSTRING_INTROSPECTION_NAMES = frozenset({
@@ -2255,24 +2379,163 @@ def _uses_runtime_docstrings(tree: ast.AST) -> bool:
     return False
 
 
-def _module_level_strip_docstrings(old_module: ast.Module | None, new_module: ast.Module | None) -> bool:
+def _module_level_strip_docstrings(
+    old_module: ast.Module | None,
+    new_module: ast.Module | None,
+    allow_docstring_stripping: bool = True,
+) -> bool:
     """Return whether docstrings may be stripped when comparing a module pair.
 
     Docstring stripping is decided once per file, not per symbol: when any part
-    of the module reads a docstring, a symbol that never mentions ``__doc__``
-    can still have its docstring read by another symbol.
+    of the module (or a dependent module) reads a docstring, a symbol that
+    never mentions ``__doc__`` can still have its docstring read elsewhere.
 
     Args:
         old_module: Parsed base version, or None when unavailable.
         new_module: Parsed new version, or None when unavailable.
+        allow_docstring_stripping: Whether callers permit docstring stripping
+            for this file (False when a dependent module may read docstrings at
+            runtime).
 
     Returns:
-        True only when both versions are available and neither reads a
-        docstring at runtime.
+        True only when stripping is allowed, both versions are available, and
+        neither reads a docstring at runtime.
     """
-    if old_module is None or new_module is None:
+    if not allow_docstring_stripping or old_module is None or new_module is None:
         return False
     return not (_uses_runtime_docstrings(tree=old_module) or _uses_runtime_docstrings(tree=new_module))
+
+
+def _file_uses_runtime_docstrings(
+    file_path: Path,
+    cache: dict[Path, bool],
+    changed_set: set[Path],
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None,
+    pr_head_ref: str | None,
+    is_checkout: bool = False,
+    sources_by_file: dict[Path, SourcesCache] | None = None,
+) -> bool:
+    """Return whether a Python file reads docstrings at runtime, with caching.
+
+    Fails closed (returns ``True``) whenever the file cannot be read or parsed,
+    preventing unsafe docstring stripping across module boundaries.
+
+    Args:
+        file_path: Path to the Python module to inspect.
+        cache: Per-run cache mapping resolved file paths to their computed
+            result.
+        changed_set: Set of changed file paths in the current analysis run.
+        repo_root: Repository root path.
+        github_pr_info: Optional GitHub PR info for API fetches.
+        pr_head_ref: Optional PR head commit SHA.
+        is_checkout: Whether the analyzer is running in checkout mode.
+        sources_by_file: Optional per-file ``SourcesCache`` mapping populated
+            when fetching a changed file's new-side source so later analysis
+            stages reuse it without a second fetch.
+
+    Returns:
+        ``True`` if the file uses runtime docstrings or cannot be verified,
+        ``False`` otherwise.
+    """
+    resolved_path = file_path.resolve()
+    if resolved_path in cache:
+        return cache[resolved_path]
+
+    resolved_changed_set = {path.resolve() for path in changed_set}
+    source: str | None
+    if resolved_path in resolved_changed_set:
+        file_sources = sources_by_file.setdefault(resolved_path, {}) if sources_by_file is not None else None
+        if file_sources is not None and "new" in file_sources:
+            source = file_sources["new"]
+        else:
+            source = _read_new_file_source(
+                file_path=resolved_path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+            )
+            if file_sources is not None:
+                file_sources["new"] = source
+        if source is None:
+            cache[resolved_path] = True
+            return True
+    else:
+        try:
+            source = resolved_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning(
+                msg="Failed to read file for runtime docstring inspection",
+                extra={"file": str(resolved_path), "error": str(exc)},
+            )
+            cache[resolved_path] = True
+            return True
+
+    tree = _parse_module(source=source, file_path=resolved_path)
+    if tree is None:
+        cache[resolved_path] = True
+        return True
+
+    uses_docstrings = _uses_runtime_docstrings(tree=tree)
+    cache[resolved_path] = uses_docstrings
+    return uses_docstrings
+
+
+def _dependent_modules_use_runtime_docstrings(
+    changed_file: Path,
+    marked_tests: dict[str, MarkedTest],
+    cache: dict[Path, bool],
+    changed_set: set[Path],
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None,
+    pr_head_ref: str | None,
+    is_checkout: bool = False,
+    sources_by_file: dict[Path, SourcesCache] | None = None,
+) -> bool:
+    """Return whether any dependent module of ``changed_file`` reads docstrings.
+
+    Args:
+        changed_file: Changed Python file being analyzed.
+        marked_tests: Mapping of test node IDs to ``MarkedTest`` metadata.
+        cache: Per-run cache mapping resolved file paths to runtime docstring
+            usage.
+        changed_set: Set of changed file paths in the current analysis run.
+        repo_root: Repository root path.
+        github_pr_info: Optional GitHub PR info for API fetches.
+        pr_head_ref: Optional PR head commit SHA.
+        is_checkout: Whether the analyzer is running in checkout mode.
+        sources_by_file: Optional per-file ``SourcesCache`` mapping shared with
+            symbol/conftest extraction to avoid duplicate fetches.
+
+    Returns:
+        ``True`` if any dependent ``.py`` module (excluding ``changed_file``)
+        reads docstrings at runtime or cannot be inspected.
+    """
+    resolved_changed = changed_file.resolve()
+    resolved_changed_set = {path.resolve() for path in changed_set}
+    dependent_modules: set[Path] = set()
+    for marked_test in marked_tests.values():
+        resolved_test_path = marked_test.file_path.resolve()
+        resolved_deps = {dep.resolve() for dep in marked_test.dependencies}
+        if resolved_changed in resolved_deps or resolved_test_path == resolved_changed:
+            for candidate in {resolved_test_path} | resolved_deps:
+                if candidate != resolved_changed and candidate.suffix == ".py":
+                    dependent_modules.add(candidate)
+
+    for dependent_path in dependent_modules:
+        if _file_uses_runtime_docstrings(
+            file_path=dependent_path,
+            cache=cache,
+            changed_set=resolved_changed_set,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            sources_by_file=sources_by_file,
+        ):
+            return True
+    return False
 
 
 def _standalone_comment_lines(source: str, file_path: Path | None = None) -> set[int]:
@@ -2631,7 +2894,11 @@ def _build_class_nodes(module: ast.Module | None) -> dict[str, ast.ClassDef]:
     }
 
 
-def _statement_skeleton(body: list[ast.stmt], definition_nodes: dict[str, ast.AST]) -> list[tuple[str, str]]:
+def _statement_skeleton(
+    body: list[ast.stmt],
+    definition_nodes: dict[str, ast.AST],
+    strip_docstrings: bool = False,
+) -> list[tuple[str, str]]:
     """Return the ordered identity of a body's statements.
 
     A statement is identified by the name it defines when it is the unambiguous
@@ -2642,12 +2909,26 @@ def _statement_skeleton(body: list[ast.stmt], definition_nodes: dict[str, ast.AS
         body: Body statements in source order.
         definition_nodes: Name to unambiguous definition node, as returned for
             the same body by ``_build_unambiguous_definition_nodes``.
+        strip_docstrings: When ``True`` and ``body`` begins with a leading
+            string-literal docstring, omit that leading statement so editing,
+            adding, or removing a strippable docstring does not look like an
+            unmatched executable statement.
 
     Returns:
         One ``("def", name)`` or ``("other", dump)`` item per statement.
     """
+    statements = body
+    if (
+        strip_docstrings
+        and body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        statements = body[1:]
+
     skeleton: list[tuple[str, str]] = []
-    for statement in body:
+    for statement in statements:
         name = _top_level_definition_name(node=statement)
         if name is not None and definition_nodes.get(name) is statement:
             skeleton.append(("def", name))
@@ -2661,32 +2942,42 @@ def _definition_order_preserved(
     new_body: list[ast.stmt],
     old_nodes: dict[str, ast.AST],
     new_nodes: dict[str, ast.AST],
+    strip_docstrings: bool = False,
 ) -> bool:
     """Return whether the statements shared by two bodies keep their order.
 
     Reordering statements can change behaviour without changing any individual
     AST, so a name whose definition moved relative to another definition or to
-    any executable statement must not be filtered out.
+    any executable statement must not be filtered out.  Any unmatched
+    non-definition statement (such as an edited, added, or deleted import,
+    call, control-flow block, or ambiguous rebinding) also makes execution
+    order uncertain and returns ``False``.
 
     Args:
         old_body: Base version body statements.
         new_body: New version body statements.
         old_nodes: Name to unambiguous definition node of ``old_body``.
         new_nodes: Name to unambiguous definition node of ``new_body``.
+        strip_docstrings: Whether a leading module/class docstring may be
+            ignored when building statement skeletons.
 
     Returns:
-        True when every statement present in both bodies appears in the same
-        relative order.
+        True when every shared statement appears in the same relative order and
+        the sequence of non-definition statements is unchanged.
     """
-    old_skeleton = _statement_skeleton(body=old_body, definition_nodes=old_nodes)
-    new_skeleton = _statement_skeleton(body=new_body, definition_nodes=new_nodes)
+    old_skeleton = _statement_skeleton(body=old_body, definition_nodes=old_nodes, strip_docstrings=strip_docstrings)
+    new_skeleton = _statement_skeleton(body=new_body, definition_nodes=new_nodes, strip_docstrings=strip_docstrings)
     shared = Counter(old_skeleton) & Counter(new_skeleton)
     # ``Counter.elements()`` groups duplicates, so the shared items are taken
     # from each skeleton in source order instead: ``[tick(), TIMEOUT = 30,
     # tick()]`` must not look like ``[tick(), tick(), TIMEOUT = 30]``.
-    return _shared_in_source_order(skeleton=old_skeleton, shared=shared) == _shared_in_source_order(
+    if _shared_in_source_order(skeleton=old_skeleton, shared=shared) != _shared_in_source_order(
         skeleton=new_skeleton, shared=shared
-    )
+    ):
+        return False
+    old_other = [item for item in old_skeleton if item[0] == "other"]
+    new_other = [item for item in new_skeleton if item[0] == "other"]
+    return old_other == new_other
 
 
 def _shared_in_source_order(
@@ -2795,6 +3086,7 @@ def _parse_module_pair(
     old_source: str | None,
     new_source: str | None,
     file_path: Path,
+    allow_docstring_stripping: bool = True,
 ) -> tuple[ast.Module, ast.Module, bool] | None:
     """Parse both file versions and decide whether docstrings are behavioural.
 
@@ -2802,6 +3094,8 @@ def _parse_module_pair(
         old_source: Base version text, or None when unavailable.
         new_source: New version text, or None when unavailable.
         file_path: File the sources belong to, for logging.
+        allow_docstring_stripping: Whether docstring stripping is permitted for
+            this file (False when a dependent module may inspect docstrings).
 
     Returns:
         ``(old_module, new_module, strip_docstrings)``, where
@@ -2812,7 +3106,15 @@ def _parse_module_pair(
     new_module = _parse_module(source=new_source, file_path=file_path)
     if old_module is None or new_module is None:
         return None
-    return old_module, new_module, _module_level_strip_docstrings(old_module=old_module, new_module=new_module)
+    return (
+        old_module,
+        new_module,
+        _module_level_strip_docstrings(
+            old_module=old_module,
+            new_module=new_module,
+            allow_docstring_stripping=allow_docstring_stripping,
+        ),
+    )
 
 
 def _drop_non_behavioral_conftest_items(
@@ -2820,6 +3122,7 @@ def _drop_non_behavioral_conftest_items(
     old_source: str | None,
     new_source: str | None,
     file_path: Path,
+    allow_docstring_stripping: bool = True,
 ) -> set[str]:
     """Drop conftest functions and fixtures whose definitions did not change behaviour.
 
@@ -2828,6 +3131,8 @@ def _drop_non_behavioral_conftest_items(
         old_source: Base version text, or None when unavailable.
         new_source: New version text, or None when unavailable.
         file_path: conftest.py the sources belong to, for logging.
+        allow_docstring_stripping: Whether docstring stripping is permitted for
+            this conftest.
 
     Returns:
         The names whose old and new definitions differ behaviourally.  An
@@ -2835,7 +3140,12 @@ def _drop_non_behavioral_conftest_items(
     """
     if not names:
         return names
-    parsed = _parse_module_pair(old_source=old_source, new_source=new_source, file_path=file_path)
+    parsed = _parse_module_pair(
+        old_source=old_source,
+        new_source=new_source,
+        file_path=file_path,
+        allow_docstring_stripping=allow_docstring_stripping,
+    )
     if parsed is None:
         return names
     old_module, new_module, strip_docstrings = parsed
@@ -2849,7 +3159,11 @@ def _drop_non_behavioral_conftest_items(
         new_nodes=new_nodes,
         strip_docstrings=strip_docstrings,
         order_preserved=_definition_order_preserved(
-            old_body=old_module.body, new_body=new_module.body, old_nodes=old_nodes, new_nodes=new_nodes
+            old_body=old_module.body,
+            new_body=new_module.body,
+            old_nodes=old_nodes,
+            new_nodes=new_nodes,
+            strip_docstrings=strip_docstrings,
         ),
     )
 
@@ -2948,6 +3262,7 @@ def _non_behavioral_class_members(
             new_body=new_class.body,
             old_nodes=old_member_nodes,
             new_nodes=new_member_nodes,
+            strip_docstrings=strip_docstrings,
         ):
             continue
         equal_members = _behaviorally_equal_names(
@@ -2970,6 +3285,7 @@ def _extract_modified_symbols(
     pr_head_ref: str | None = None,
     is_checkout: bool = False,
     sources_cache: SourcesCache | None = None,
+    allow_docstring_stripping: bool = True,
 ) -> SymbolClassification | None:
     """Determine which top-level symbols were modified or added in a file.
 
@@ -2986,10 +3302,15 @@ def _extract_modified_symbols(
     version; it never drops a name bound more than once (including names bound
     by an import, an augmented assignment, a ``del``, a destructuring target, or
     a compound statement); and it drops nothing at all when the two versions
-    reordered their shared statements, since a moved definition can change
-    behaviour even though its own AST is identical.  Names that the diff
-    removes are reported regardless: a name removed here and re-bound by an
-    import from a different module can change behaviour.
+    reordered their shared statements or have unmatched non-definition
+    statements (such as an edited, added, or deleted import, call, or
+    control-flow block), since a moved definition or changed surrounding
+    executable statement can change behaviour even though its own AST is
+    identical.  Names that the diff removes are reported regardless — except
+    deleted ``def``/``class`` headers inside a symbol or class member proven
+    behaviourally equal to its base version (such as a reformatted signature),
+    which are excluded — because a name removed here and re-bound by an import
+    from a different module can change behaviour.
 
     Args:
         file_path: Absolute path to the changed Python file.
@@ -3000,17 +3321,20 @@ def _extract_modified_symbols(
             to their unified diff content.
         file_status: Optional file status from GitHub PR files API
             (``"added"``, ``"modified"``, ``"removed"``, ``"renamed"``).
-        pr_head_ref: Optional PR HEAD commit SHA. When provided in remote
+        pr_head_ref: Optional PR HEAD commit SHA. When provided in PR
             mode, the symbol map is built from the PR's version of the
             file so that line numbers align with the diff.
-        is_checkout: Whether the analyzer is running in checkout mode
-            (the local working tree is the PR HEAD).  When ``True``,
-            falling back to the local file after a fetch failure is safe.
-            When ``False`` (remote analysis), the local file may be on a
-            different branch and must not be used as fallback.
+        is_checkout: Whether the analyzer is running in checkout mode; passed
+            through for diagnostic logging.  New-side source reads always match
+            the diff revision (``pr_head_ref`` in PR mode or ``HEAD`` via
+            ``git show`` in local mode) without falling back to the local
+            working tree.
         sources_cache: Optional ``{"old": text, "new": text}`` cache of
             already-fetched file versions, reused (and filled in) so a caller
             that read them can avoid a second fetch per version.
+        allow_docstring_stripping: Whether docstring stripping is permitted
+            for this file (``False`` when a dependent module may inspect
+            docstrings at runtime).
 
     Returns:
         ``SymbolClassification`` with modified and new symbol sets, or
@@ -3032,8 +3356,11 @@ def _extract_modified_symbols(
         A deleted line of the base version's leading module docstring is also
         attributed when docstrings may be stripped.  A changed new-file line
         that maps to no symbol is not unattributed when the base version is
-        known and the line is a comment or part of the new leading module
-        docstring: neither reaches the AST.
+        known and the line is a standalone comment, or when docstring stripping
+        is enabled (``strip_docstrings`` is True) and the line is part of the
+        new leading module docstring: standalone comments never reach the AST,
+        while leading module docstrings are ignored only when neither module
+        nor any dependent module reads docstrings at runtime.
     """
     diff_content = _get_diff_content(
         file_path=file_path,
@@ -3108,10 +3435,18 @@ def _extract_modified_symbols(
         if has_deletions:
             if file_status == "renamed":
                 return SymbolClassification(modified_symbols=set(), new_symbols=set())
+            new_source = get_new_source()
+            if (
+                new_source is not None
+                and file_status != "removed"
+                and _parse_module(source=new_source, file_path=file_path) is None
+            ):
+                return None
             parsed = _parse_module_pair(
                 old_source=get_old_source(),
-                new_source=get_new_source(),
+                new_source=new_source,
                 file_path=file_path,
+                allow_docstring_stripping=allow_docstring_stripping,
             )
             old_module, new_module, strip_docstrings = parsed if parsed is not None else (None, None, False)
             module_pair_equal = parsed is not None and _nodes_behaviorally_equal(
@@ -3142,6 +3477,7 @@ def _extract_modified_symbols(
                     new_body=new_module.body,
                     old_nodes=old_definition_nodes,
                     new_nodes=new_definition_nodes,
+                    strip_docstrings=strip_docstrings,
                 )
             )
             removal_symbols, has_unattributed, _ = _collect_removal_symbols(
@@ -3192,7 +3528,11 @@ def _extract_modified_symbols(
         return None
 
     old_module = _parse_module(source=get_old_source(), file_path=file_path)
-    strip_docstrings = _module_level_strip_docstrings(old_module=old_module, new_module=new_module)
+    strip_docstrings = _module_level_strip_docstrings(
+        old_module=old_module,
+        new_module=new_module,
+        allow_docstring_stripping=allow_docstring_stripping,
+    )
     if old_module is not None and _nodes_behaviorally_equal(
         old_node=old_module,
         new_node=new_module,
@@ -3299,6 +3639,7 @@ def _extract_modified_symbols(
         new_body=new_module.body,
         old_nodes=old_definition_nodes,
         new_nodes=new_definition_nodes,
+        strip_docstrings=strip_docstrings,
     )
 
     non_behavioral_members = (
@@ -3363,15 +3704,41 @@ def _extract_modified_symbols(
             has_unattributed_changes=has_unattributed,
         )
 
-    # Identify candidate new symbols: symbols whose ENTIRE line range
-    # falls within the changed lines (i.e. every line is an addition).
-    candidate_new: set[str] = set()
+    # Identify candidate new symbols: symbols where EVERY top-level occurrence's
+    # entire line range falls within the changed lines (i.e. every line is an addition).
+    # Requiring every occurrence prevents a newly-added rebinding of an existing
+    # symbol (e.g. `my_fixture = wrap(my_fixture)`) from misclassifying it as new.
+    symbol_ranges: dict[str, list[tuple[int, int]]] = {}
     for start_line, end_line, symbol_name in symbol_map.top_level:
         if symbol_name not in modified_symbols:
             continue
-        all_lines_changed = all(line_num in changed_lines for line_num in range(start_line, end_line + 1))
-        if all_lines_changed:
-            candidate_new.add(symbol_name)
+        symbol_ranges.setdefault(symbol_name, []).append((start_line, end_line))
+
+    unchanged_binding_names: set[str] = set()
+    for stmt in new_module.body:
+        bound_names = _bound_names_in_scope(statement=stmt)
+        overlapping_names = bound_names & modified_symbols
+        if "*" not in bound_names and not overlapping_names:
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.decorator_list:
+            stmt_start = min(decorator.lineno for decorator in stmt.decorator_list)
+        else:
+            stmt_start = stmt.lineno
+        stmt_end = stmt.end_lineno or stmt.lineno
+        if not all(line_num in changed_lines for line_num in range(stmt_start, stmt_end + 1)):
+            if "*" in bound_names:
+                unchanged_binding_names.update(modified_symbols)
+            else:
+                unchanged_binding_names.update(overlapping_names)
+
+    candidate_new: set[str] = {
+        symbol_name
+        for symbol_name, ranges in symbol_ranges.items()
+        if symbol_name not in unchanged_binding_names
+        and all(
+            line_num in changed_lines for start_line, end_line in ranges for line_num in range(start_line, end_line + 1)
+        )
+    }
 
     if not candidate_new:
         # No candidates — all modified symbols are truly modified
@@ -3407,6 +3774,16 @@ def _extract_modified_symbols(
         )
 
     old_symbols = {symbol_name for _, _, symbol_name in old_symbol_map.top_level}
+    if old_module is not None:
+        old_bound_names = {name for stmt in old_module.body for name in _bound_names_in_scope(statement=stmt)}
+        if "*" in old_bound_names:
+            return SymbolClassification(
+                modified_symbols=modified_symbols,
+                new_symbols=set(),
+                modified_members=modified_members,
+                has_unattributed_changes=has_unattributed,
+            )
+        old_symbols |= old_bound_names
     old_class_members = {
         class_name: set(class_info.members) for class_name, class_info in old_symbol_map.class_members.items()
     }
@@ -3813,8 +4190,11 @@ def _check_test_impact(
             to their unified diff content.
         pr_file_statuses: Optional mapping of relative file paths to their
             GitHub file status strings.
-        pr_head_ref: Optional PR head commit SHA used in remote (no-checkout)
-            mode to fetch the correct version of files from GitHub.
+        is_checkout: Whether the analyzer is running in checkout mode; passed
+            through for diff retrieval and diagnostic logging.
+        pr_head_ref: Optional PR head commit SHA used in PR mode (including
+            ``--checkout``) to fetch the diff-matching revision of files from
+            GitHub.
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -4062,6 +4442,294 @@ def _get_affected_fixtures_helper(
     return affected
 
 
+def _pytest_plugins_changed(old_tree: ast.Module | None, new_tree: ast.Module | None) -> bool:
+    """Return whether top-level ``pytest_plugins`` bindings differ between revisions.
+
+    Args:
+        old_tree: Parsed base conftest module, or ``None`` when unavailable.
+        new_tree: Parsed new conftest module, or ``None`` when unavailable.
+
+    Returns:
+        ``True`` if ``pytest_plugins`` was added, deleted, or modified at top
+        level between ``old_tree`` and ``new_tree``.
+    """
+    old_stmts = (
+        [stmt for stmt in old_tree.body if "pytest_plugins" in _bound_names_in_scope(statement=stmt)]
+        if old_tree is not None
+        else None
+    )
+    new_stmts = (
+        [stmt for stmt in new_tree.body if "pytest_plugins" in _bound_names_in_scope(statement=stmt)]
+        if new_tree is not None
+        else None
+    )
+    if old_stmts is None and new_stmts is None:
+        return False
+    if old_stmts is None:
+        return bool(new_stmts)
+    if new_stmts is None:
+        return bool(old_stmts)
+    return [ast.dump(node=stmt, include_attributes=False) for stmt in old_stmts] != [
+        ast.dump(node=stmt, include_attributes=False) for stmt in new_stmts
+    ]
+
+
+def _has_structural_module_level_change(
+    old_tree: ast.Module | None,
+    new_tree: ast.Module | None,
+    strip_docstrings: bool,
+) -> bool:
+    """Return whether structural module-level statements differ between revisions.
+
+    Structural statements are top-level statements other than function/class
+    definitions, plain-name assignments or annotated assignments, and plain
+    non-star imports (e.g., star imports, module-level calls, control-flow
+    blocks, attribute/subscript mutations, unpacking assignments, ``del``, or
+    augmented assignments).
+
+    Args:
+        old_tree: Parsed base conftest module, or ``None`` when unavailable.
+        new_tree: Parsed new conftest module, or ``None`` when unavailable.
+        strip_docstrings: Whether a leading module docstring may be ignored.
+
+    Returns:
+        ``True`` when both trees are parsed and their sequences of structural
+        top-level statements differ, or when only one tree is parsed and it
+        contains any structural top-level statement; ``False`` otherwise.
+    """
+    if old_tree is None and new_tree is None:
+        return False
+
+    def collect_structural(body: list[ast.stmt]) -> list[str]:
+        statements = body
+        if (
+            strip_docstrings
+            and body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            statements = body[1:]
+
+        structural: list[str] = []
+        for stmt in statements:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+                continue
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                continue
+            if isinstance(stmt, ast.Import):
+                continue
+            if isinstance(stmt, ast.ImportFrom) and not any(alias.name == "*" for alias in stmt.names):
+                continue
+            structural.append(ast.dump(node=stmt, include_attributes=False))
+        return structural
+
+    if old_tree is None:
+        return bool(collect_structural(body=new_tree.body))
+    if new_tree is None:
+        return bool(collect_structural(body=old_tree.body))
+    return collect_structural(body=old_tree.body) != collect_structural(body=new_tree.body)
+
+
+def _cross_symbol_order_changed(
+    old_tree: ast.Module,
+    new_tree: ast.Module,
+    strip_docstrings: bool,
+) -> bool:
+    """Return whether shared top-level statements changed relative source order.
+
+    Statements tracked by ``_collect_top_level_bindings`` (functions, classes,
+    plain-name assignments/annotated assignments, non-star ``from ... import``,
+    and ``import``) emit ``("name", name)`` tokens in sorted bound-name order
+    so body edits keep their position identity, in-place alias reordering is
+    ignored, and same-name cross-kind rebindings remain scoped to the per-name
+    binding timeline.  All other statements are represented by their
+    attribute-free AST dump.
+
+    Args:
+        old_tree: Parsed base conftest module.
+        new_tree: Parsed new conftest module.
+        strip_docstrings: Whether a leading module docstring may be ignored.
+
+    Returns:
+        ``True`` when the statements shared between ``old_tree`` and
+        ``new_tree`` appear in a different relative order, ``False`` otherwise.
+    """
+
+    def build_tokens(body: list[ast.stmt]) -> list[tuple[str, str]]:
+        statements = body
+        if (
+            strip_docstrings
+            and body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            statements = body[1:]
+
+        tokens: list[tuple[str, str]] = []
+        for stmt in statements:
+            tracked_names: set[str] = set()
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                tracked_names.add(stmt.name)
+            elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+                tracked_names.update(target.id for target in stmt.targets if isinstance(target, ast.Name))
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                tracked_names.add(stmt.target.id)
+            elif isinstance(stmt, ast.ImportFrom) and not any(alias.name == "*" for alias in stmt.names):
+                tracked_names.update(alias.asname or alias.name for alias in stmt.names)
+            elif isinstance(stmt, ast.Import):
+                tracked_names.update(alias.asname or alias.name.split(".")[0] for alias in stmt.names)
+
+            if tracked_names:
+                for name in sorted(tracked_names):
+                    tokens.append(("name", name))
+            else:
+                tokens.append(("other", ast.dump(node=stmt, include_attributes=False)))
+        return tokens
+
+    old_tokens = build_tokens(body=old_tree.body)
+    new_tokens = build_tokens(body=new_tree.body)
+    shared = Counter(old_tokens) & Counter(new_tokens)
+    return _shared_in_source_order(skeleton=old_tokens, shared=shared) != _shared_in_source_order(
+        skeleton=new_tokens, shared=shared
+    )
+
+
+def _collect_top_level_bindings(
+    tree: ast.Module | None,
+    strip_docstrings: bool,
+) -> dict[str, list[tuple[str, str]]]:
+    """Collect an ordered per-name timeline of top-level bindings in a module.
+
+    Walks ``tree.body`` in source order and records every top-level function,
+    class, plain-name assignment/annotated assignment, non-star
+    ``from ... import``, and ``import`` binding under the name it binds.
+
+    Args:
+        tree: Parsed module AST, or ``None`` when unavailable.
+        strip_docstrings: Whether leading docstrings should be stripped before
+            dumping function and class definitions.
+
+    Returns:
+        Mapping from bound symbol name to its ordered list of
+        ``(kind, signature)`` tuples in source order, where ``kind`` is one of
+        ``"func"``, ``"non_func"``, ``"from_import"``, or ``"plain_import"``.
+    """
+    bindings: dict[str, list[tuple[str, str]]] = {}
+    if tree is None:
+        return bindings
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings.setdefault(stmt.name, []).append((
+                "func",
+                _behavioral_ast_dump(tree=stmt, strip_docstrings=strip_docstrings),
+            ))
+        elif isinstance(stmt, ast.ClassDef):
+            bindings.setdefault(stmt.name, []).append((
+                "non_func",
+                _behavioral_ast_dump(tree=stmt, strip_docstrings=strip_docstrings),
+            ))
+        elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+            dump = ast.dump(node=stmt, include_attributes=False)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault(target.id, []).append(("non_func", dump))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            bindings.setdefault(stmt.target.id, []).append(("non_func", ast.dump(node=stmt, include_attributes=False)))
+        elif isinstance(stmt, ast.ImportFrom) and not any(alias.name == "*" for alias in stmt.names):
+            for alias in stmt.names:
+                bound_name = alias.asname or alias.name
+                bindings.setdefault(bound_name, []).append((
+                    "from_import",
+                    f"{stmt.level}:{stmt.module}:{alias.name}:{alias.asname}",
+                ))
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                bound_name = alias.asname or alias.name.split(".")[0]
+                bindings.setdefault(bound_name, []).append(("plain_import", f"{alias.name}:{alias.asname}"))
+
+    return bindings
+
+
+def _scan_deleted_conftest_diff(diff_content: str) -> tuple[bool, set[int], set[str]]:
+    """Scan a unified diff for file removal, deleted old lines, and deleted from-imports.
+
+    Tracks ``in_hunk`` explicitly so ``---`` content lines inside hunks are
+    counted as deletions while ``+++ /dev/null`` is only recognized in pre-hunk
+    file headers.
+
+    Args:
+        diff_content: Unified diff text for a conftest.py file.
+
+    Returns:
+        Tuple ``(is_file_removed, deleted_old_lines, deleted_from_imports)``
+        where ``is_file_removed`` is ``True`` when a pre-hunk header line is
+        ``+++ /dev/null``, ``deleted_old_lines`` contains 1-based old-file line
+        numbers of non-blank deleted lines inside hunks, and
+        ``deleted_from_imports`` contains names bound by deleted top-level
+        ``from ... import`` statements inside hunks.
+    """
+    is_file_removed = False
+    deleted_old_lines: set[int] = set()
+    deleted_from_imports: set[str] = set()
+    pending_from_import: list[str] = []
+    old_line_number = 0
+    in_hunk = False
+
+    for diff_line in diff_content.splitlines():
+        if diff_line.startswith("diff --git "):
+            in_hunk = False
+            pending_from_import.clear()
+            continue
+        hunk_header = re.match(pattern=r"^@@ -(\d+)", string=diff_line)
+        if hunk_header:
+            old_line_number = int(hunk_header.group(1))
+            in_hunk = True
+            pending_from_import.clear()
+            continue
+        if not in_hunk:
+            if diff_line == "+++ /dev/null":
+                is_file_removed = True
+            continue
+        if diff_line.startswith("\\"):
+            continue
+        if diff_line.startswith("+"):
+            pending_from_import.clear()
+            continue
+        if diff_line.startswith("-"):
+            deleted_text = diff_line[1:]
+            if deleted_text.strip():
+                deleted_old_lines.add(old_line_number)
+            if pending_from_import:
+                if deleted_text.startswith("from "):
+                    pending_from_import.clear()
+                else:
+                    pending_from_import.append(deleted_text)
+                    if ")" in deleted_text.split("#")[0]:
+                        imported_names = _extract_imported_names(line="\n".join(pending_from_import))
+                        if imported_names:
+                            deleted_from_imports.update(imported_names)
+                        pending_from_import.clear()
+            if not pending_from_import and deleted_text.startswith("from "):
+                code_part = deleted_text.split("#")[0]
+                if "(" in code_part and ")" not in code_part:
+                    pending_from_import.append(deleted_text)
+                else:
+                    imported_names = _extract_imported_names(line=deleted_text)
+                    if imported_names:
+                        deleted_from_imports.update(imported_names)
+            old_line_number += 1
+        elif old_line_number > 0:
+            pending_from_import.clear()
+            old_line_number += 1
+
+    return is_file_removed, deleted_old_lines, deleted_from_imports
+
+
 def _extract_modified_items_from_conftest(
     changed_file: Path,
     base_branch: str,
@@ -4071,19 +4739,47 @@ def _extract_modified_items_from_conftest(
     file_status: str | None = None,
     is_checkout: bool = False,
     pr_head_ref: str | None = None,
+    allow_docstring_stripping: bool = True,
+    sources_cache: SourcesCache | None = None,
 ) -> tuple[set[str] | None, set[str] | None]:
     """Extract modified fixtures and functions from conftest.py.
 
     Filters out purely new functions and fixtures that did not exist in
-    the base version of the file, since new additions cannot break
+    the base version of the file (while keeping functions that shadow an
+    existing base top-level binding), since new additions cannot break
     existing tests.  It then drops the ones whose base and new ASTs are
     behaviourally equal, so a docstring, comment, or formatting edit to a
     fixture flags nothing; the filter is skipped when either version is
-    unavailable or unparsable and when shared definitions were reordered.
+    unavailable or unparsable, when shared statements were reordered, or when
+    there are unmatched non-definition statements (such as an added, edited,
+    or deleted import, call, or control-flow block).
 
-    Both file versions are fetched once here and reused for fixture discovery,
-    the ``pytest_plugins`` check, the new-symbol filter and the behavioural
-    filter, so a conftest is analysed with one read per version.
+    When both revisions are parsed, an ordered per-name top-level binding
+    timeline (functions, classes, plain-name assignments/annotated assignments,
+    non-star ``from ... import``, and ``import`` statements) catches modified,
+    deleted, shadowed, and cross-kind reordered bindings: fixture names and
+    ``from ... import`` bindings are routed to ``modified_fixtures``, and
+    non-fixture function/class/assignment bindings or referenced imports are
+    routed to ``modified_functions``.  When only the base revision is parsed,
+    full file removals (``file_status == "removed"`` or ``+++ /dev/null`` in
+    the diff header) propagate every base binding, while partial pure-deletion
+    diffs map non-blank deleted old-file lines onto ``old_tree.body`` statement
+    ranges, propagate overlapping non-function bindings, and return
+    ``(None, None)`` when unattributed changes remain with missing diff
+    content, uncovered deleted lines, or no attributed items.  When only the
+    new revision is parsed, deleted ``from ... import`` names from the diff are
+    combined with new-revision bindings when routing
+    ``classification.modified_symbols``, and unattributed changes return
+    ``(None, None)``.  Structural module-level changes (``pytest_plugins``,
+    star imports, module-level calls, control-flow blocks, attribute/subscript
+    or unpacking assignments, cross-symbol top-level statement reordering,
+    etc.) and a new revision that exists (not removed) but fails to parse
+    always return ``(None, None)``.
+
+    Both file versions are fetched once here (or reused from ``sources_cache``)
+    and shared across fixture discovery, the ``pytest_plugins`` check, the
+    new-symbol filter, and the behavioural filter, so a conftest is analysed
+    with at most one read per version.
 
     Args:
         changed_file: Path to conftest.py.
@@ -4094,10 +4790,19 @@ def _extract_modified_items_from_conftest(
             to their unified diff content.
         file_status: Optional file status from GitHub PR files API
             (``"added"``, ``"modified"``, ``"removed"``, ``"renamed"``).
-        is_checkout: Whether the analyzer is running in checkout mode, where a
-            failed remote fetch may fall back to the local file.
-        pr_head_ref: Optional PR head commit SHA used in remote (no-checkout)
-            mode to fetch the correct version of files from GitHub.
+        is_checkout: Whether the analyzer is running in checkout mode; passed
+            through for diff retrieval and diagnostic logging.  New-side source
+            reads always match the diff revision (``pr_head_ref`` in PR mode or
+            ``HEAD`` via ``git show`` in local mode) without falling back to the
+            local working tree.
+        pr_head_ref: Optional PR head commit SHA used in PR mode to fetch the
+            matching revision of files from GitHub.
+        allow_docstring_stripping: Whether docstring stripping is permitted for
+            this conftest (``False`` when a dependent module may inspect
+            docstrings at runtime).
+        sources_cache: Optional ``{"old": text, "new": text}`` cache of
+            already-fetched file versions, reused and populated so callers do
+            not fetch the same conftest twice.
 
     Returns:
         Tuple of (modified_fixtures, modified_functions) containing only
@@ -4105,13 +4810,19 @@ def _extract_modified_items_from_conftest(
         ``(None, None)``, which flags every depending test.  The three outcomes
         are:
 
-        * the named fixtures/functions the diff modified;
+        * the named fixtures/functions (and referenced non-function symbols)
+          the diff modified;
         * every fixture of either revision, when the diff failed but the new
           revision is readable and parsable;
-        * ``(None, None)``, when the change is structural (``pytest_plugins``
-          or other unclassifiable module-level change), when the new revision
-          is unreadable/unparsable on diff failure, or when neither revision
-          can be parsed.
+        * ``(None, None)``, when the change is structural (``pytest_plugins``,
+          module-level calls/star imports/control-flow changes, cross-symbol
+          top-level statement reordering, or other unclassifiable module-level
+          changes), when a new revision exists (not removed) but fails to
+          parse, when unattributed changes occur with an unavailable/unparsable
+          base revision or with an unavailable new revision on a partial diff
+          with missing diff content, uncovered deleted lines, or no attributed
+          items remaining, when the new revision is unreadable/unparsable on
+          diff failure, or when neither revision can be parsed.
     """
     if file_status in ("added", "renamed"):
         return set(), set()  # New/renamed conftest cannot break existing tests
@@ -4122,25 +4833,30 @@ def _extract_modified_items_from_conftest(
     try:
         # One read per version, reused by every filter below.  A version that
         # cannot exist for this file status is not fetched at all.
-        sources: SourcesCache = {
-            "old": None
-            if file_status == "added"
-            else _fetch_old_file_source(
-                file_path=changed_file,
-                base_branch=base_branch,
-                repo_root=repo_root,
-                github_pr_info=github_pr_info,
-            ),
-            "new": None
-            if file_status == "removed"
-            else _read_new_file_source(
-                file_path=changed_file,
-                repo_root=repo_root,
-                github_pr_info=github_pr_info,
-                pr_head_ref=pr_head_ref,
-                is_checkout=is_checkout,
-            ),
-        }
+        sources: SourcesCache = sources_cache if sources_cache is not None else {}
+        if "old" not in sources:
+            sources["old"] = (
+                None
+                if file_status == "added"
+                else _fetch_old_file_source(
+                    file_path=changed_file,
+                    base_branch=base_branch,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                )
+            )
+        if "new" not in sources:
+            sources["new"] = (
+                None
+                if file_status == "removed"
+                else _read_new_file_source(
+                    file_path=changed_file,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                )
+            )
 
         # Collect fixtures from both versions: a deleted fixture, or one whose
         # ``@pytest.fixture`` decorator was removed, would otherwise classify as
@@ -4169,6 +4885,8 @@ def _extract_modified_items_from_conftest(
             github_pr_info=github_pr_info,
             pr_diffs_cache=pr_diffs_cache,
             is_checkout=is_checkout,
+            new_tree=new_tree,
+            old_tree=old_tree,
         )
 
         # None means diff retrieval failed — fall back conservatively
@@ -4194,6 +4912,18 @@ def _extract_modified_items_from_conftest(
                 extra={"file": str(changed_file)},
             )
             return None, None
+        if sources["new"] is not None and new_tree is None and file_status != "removed":
+            logger.info(
+                msg="New conftest revision failed to parse — flagging all dependent tests",
+                extra={"file": str(changed_file)},
+            )
+            return None, None
+
+        strip_docstrings = _module_level_strip_docstrings(
+            old_module=old_tree,
+            new_module=new_tree,
+            allow_docstring_stripping=allow_docstring_stripping,
+        )
 
         # Check for critical module-level variables (e.g., pytest_plugins)
         # that affect pytest's fixture/plugin loading and are invisible
@@ -4208,6 +4938,7 @@ def _extract_modified_items_from_conftest(
             is_checkout=is_checkout,
             pr_head_ref=pr_head_ref,
             sources_cache=sources,
+            allow_docstring_stripping=allow_docstring_stripping,
         )
         if classification is None:
             # Symbol classification failed (unmapped module-level edit, unreadable/unparsable
@@ -4217,7 +4948,12 @@ def _extract_modified_items_from_conftest(
                 extra={"file": str(changed_file)},
             )
             return None, None
-        if "pytest_plugins" in (classification.modified_symbols | classification.new_symbols):
+        if "pytest_plugins" in (
+            classification.modified_symbols | classification.new_symbols
+        ) or _pytest_plugins_changed(
+            old_tree=old_tree,
+            new_tree=new_tree,
+        ):
             # pytest_plugins controls plugin/fixture loading — signal to caller
             # that ALL tests depending on this conftest should be flagged.
             # Return None to indicate structural change (distinct from empty set
@@ -4227,6 +4963,54 @@ def _extract_modified_items_from_conftest(
                 extra={"file": str(changed_file)},
             )
             return None, None
+        if _has_structural_module_level_change(
+            old_tree=old_tree,
+            new_tree=new_tree,
+            strip_docstrings=strip_docstrings,
+        ):
+            logger.info(
+                msg="Structural module-level change in conftest — flagging all dependent tests",
+                extra={"file": str(changed_file)},
+            )
+            return None, None
+        if (
+            old_tree is not None
+            and new_tree is not None
+            and _cross_symbol_order_changed(
+                old_tree=old_tree,
+                new_tree=new_tree,
+                strip_docstrings=strip_docstrings,
+            )
+        ):
+            logger.info(
+                msg="Top-level statement order changed in conftest — flagging all dependent tests",
+                extra={"file": str(changed_file)},
+            )
+            return None, None
+
+        old_bindings = _collect_top_level_bindings(tree=old_tree, strip_docstrings=strip_docstrings)
+        new_bindings = _collect_top_level_bindings(tree=new_tree, strip_docstrings=strip_docstrings)
+        old_bound_names = (
+            {name for stmt in old_tree.body for name in _bound_names_in_scope(statement=stmt)}
+            if old_tree is not None
+            else set()
+        )
+        old_has_star_import = "*" in old_bound_names
+        old_from_imports = {
+            name for name, entries in old_bindings.items() if any(kind == "from_import" for kind, _ in entries)
+        }
+        new_from_imports = {
+            name for name, entries in new_bindings.items() if any(kind == "from_import" for kind, _ in entries)
+        }
+        new_plain_imports = {
+            name for name, entries in new_bindings.items() if any(kind == "plain_import" for kind, _ in entries)
+        }
+        local_non_function_defs = {
+            name
+            for bindings in (old_bindings, new_bindings)
+            for name, entries in bindings.items()
+            if any(kind == "non_func" for kind, _ in entries)
+        }
 
         # Filter out purely new functions/fixtures (additive-change detection),
         # then drop the ones whose only changes are non-behavioural
@@ -4242,8 +5026,12 @@ def _extract_modified_items_from_conftest(
                         msg="Failed to parse base version of conftest",
                         extra={"file": str(changed_file), "error": str(exc)},
                     )
-            if old_symbol_map is not None:
-                old_symbols = {symbol_name for _, _, symbol_name in old_symbol_map.top_level}
+            if old_symbol_map is not None and not old_has_star_import:
+                old_symbols = (
+                    {symbol_name for _, _, symbol_name in old_symbol_map.top_level}
+                    | set(old_bindings)
+                    | old_bound_names
+                )
                 modified_function_names = {name for name in modified_function_names if name in old_symbols}
 
             modified_function_names = _drop_non_behavioral_conftest_items(
@@ -4251,14 +5039,173 @@ def _extract_modified_items_from_conftest(
                 old_source=old_source,
                 new_source=sources["new"],
                 file_path=changed_file,
+                allow_docstring_stripping=allow_docstring_stripping,
             )
 
-        # Classify
+        # Classify modified functions and fixtures
         for func_name in modified_function_names:
-            if func_name in all_fixtures:
+            if (
+                func_name in all_fixtures
+                or func_name in old_from_imports
+                or old_has_star_import
+                or (old_tree is None and func_name in new_from_imports)
+            ):
                 modified_fixtures.add(func_name)
-            else:
+            if func_name not in all_fixtures:
                 modified_functions.add(func_name)
+
+        # Propagate top-level binding modifications, deletions, and cross-kind
+        # reorderings (functions, classes, plain-name assignments, and imports)
+        # so dependent tests and fixtures are flagged.
+        all_function_names: set[str] = set()
+        referenced_in_functions: set[str] = set()
+        for tree in (old_tree, new_tree):
+            if tree is None:
+                continue
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    all_function_names.add(node.name)
+                    referenced_in_functions.update(_collect_function_symbol_references(func_node=node))
+
+        if old_tree is not None and new_tree is not None:
+            for name in set(old_bindings) | set(new_bindings):
+                if not old_has_star_import and name not in old_bound_names:
+                    continue
+                old_entries = old_bindings.get(name, [])
+                new_entries = new_bindings.get(name, [])
+                if old_entries != new_entries:
+                    kinds = {kind for kind, _ in old_entries} | {kind for kind, _ in new_entries}
+                    if name in all_fixtures or "from_import" in kinds or old_has_star_import:
+                        modified_fixtures.add(name)
+                    if name not in all_fixtures and (
+                        bool(kinds & {"non_func", "func"})
+                        or name in referenced_in_functions
+                        or old_has_star_import
+                        or not old_entries
+                    ):
+                        modified_functions.add(name)
+        elif old_tree is not None and new_tree is None:
+            diff_content = _get_diff_content(
+                file_path=changed_file,
+                base_branch=base_branch,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_diffs_cache=pr_diffs_cache,
+            )
+            is_file_removed, deleted_old_lines, _ = (
+                _scan_deleted_conftest_diff(diff_content=diff_content)
+                if diff_content is not None
+                else (False, set(), set())
+            )
+            is_removed_conftest = file_status == "removed" or is_file_removed
+
+            if is_removed_conftest:
+                for name, entries in old_bindings.items():
+                    kinds = {kind for kind, _ in entries}
+                    if name in all_fixtures or "from_import" in kinds:
+                        modified_fixtures.add(name)
+                    if name not in all_fixtures and (
+                        bool(kinds & {"non_func", "func"}) or name in referenced_in_functions
+                    ):
+                        modified_functions.add(name)
+            else:
+                covered_lines: set[int] = set()
+                for stmt in old_tree.body:
+                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.decorator_list:
+                        start_line = min(decorator.lineno for decorator in stmt.decorator_list)
+                    else:
+                        start_line = stmt.lineno
+                    end_line = stmt.end_lineno or stmt.lineno
+                    if not any(start_line <= line_number <= end_line for line_number in deleted_old_lines):
+                        continue
+
+                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        covered_lines.update(range(start_line, end_line + 1))
+                    elif isinstance(stmt, ast.ClassDef):
+                        covered_lines.update(range(start_line, end_line + 1))
+                        if stmt.name in all_fixtures or stmt.name in old_from_imports:
+                            modified_fixtures.add(stmt.name)
+                        if stmt.name not in all_fixtures:
+                            modified_functions.add(stmt.name)
+                    elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+                        covered_lines.update(range(start_line, end_line + 1))
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name):
+                                if target.id in all_fixtures or target.id in old_from_imports:
+                                    modified_fixtures.add(target.id)
+                                if target.id not in all_fixtures:
+                                    modified_functions.add(target.id)
+                    elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        covered_lines.update(range(start_line, end_line + 1))
+                        if stmt.target.id in all_fixtures or stmt.target.id in old_from_imports:
+                            modified_fixtures.add(stmt.target.id)
+                        if stmt.target.id not in all_fixtures:
+                            modified_functions.add(stmt.target.id)
+                    elif isinstance(stmt, ast.ImportFrom) and not any(alias.name == "*" for alias in stmt.names):
+                        covered_lines.update(range(start_line, end_line + 1))
+                        for alias in stmt.names:
+                            bound_name = alias.asname or alias.name
+                            modified_fixtures.add(bound_name)
+                            if bound_name not in all_fixtures and bound_name in referenced_in_functions:
+                                modified_functions.add(bound_name)
+                    elif isinstance(stmt, ast.Import):
+                        covered_lines.update(range(start_line, end_line + 1))
+                        for alias in stmt.names:
+                            bound_name = alias.asname or alias.name.split(".")[0]
+                            if bound_name in all_fixtures or bound_name in old_from_imports:
+                                modified_fixtures.add(bound_name)
+                            if bound_name not in all_fixtures and bound_name in referenced_in_functions:
+                                modified_functions.add(bound_name)
+
+                if classification.has_unattributed_changes and (
+                    diff_content is None
+                    or bool(deleted_old_lines - covered_lines)
+                    or (not modified_fixtures and not modified_functions)
+                ):
+                    logger.info(
+                        msg="Unattributed structural change in conftest — flagging all dependent tests",
+                        extra={"file": str(changed_file)},
+                    )
+                    return None, None
+        else:
+            diff_content = _get_diff_content(
+                file_path=changed_file,
+                base_branch=base_branch,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_diffs_cache=pr_diffs_cache,
+            )
+            _, _, deleted_from_imports = (
+                _scan_deleted_conftest_diff(diff_content=diff_content)
+                if diff_content is not None
+                else (False, set(), set())
+            )
+            from_imported_names = old_from_imports | new_from_imports | deleted_from_imports
+
+            for symbol in classification.modified_symbols:
+                if (
+                    symbol in all_function_names
+                    and symbol not in local_non_function_defs
+                    and symbol not in from_imported_names
+                ):
+                    continue
+                if (
+                    symbol in all_fixtures
+                    or symbol in from_imported_names
+                    or (symbol not in local_non_function_defs and symbol not in new_plain_imports)
+                ):
+                    modified_fixtures.add(symbol)
+                if symbol not in all_fixtures and (
+                    symbol in local_non_function_defs or symbol in referenced_in_functions
+                ):
+                    modified_functions.add(symbol)
+
+            if classification.has_unattributed_changes:
+                logger.info(
+                    msg="Unattributed change in conftest without base revision — flagging all dependent tests",
+                    extra={"file": str(changed_file)},
+                )
+                return None, None
 
     except (SyntaxError, UnicodeDecodeError, OSError, subprocess.SubprocessError) as exc:  # fmt: skip
         logger.info(
@@ -4286,8 +5233,24 @@ def _get_modified_function_names(
     github_pr_info: dict[str, Any] | None,
     pr_diffs_cache: dict[str, str] | None = None,
     is_checkout: bool = False,
+    new_source: str | None = None,
+    old_source: str | None = None,
+    new_tree: ast.Module | None = None,
+    old_tree: ast.Module | None = None,
 ) -> set[str] | None:
     """Get names of functions modified in a file based on diff analysis.
+
+    Args:
+        file_path: Path to the Python file.
+        base_branch: Base branch name for local diffs.
+        repo_root: Repository root path.
+        github_pr_info: Optional GitHub PR info for API calls.
+        pr_diffs_cache: Optional pre-fetched diff cache.
+        is_checkout: Whether local git diff fallback is allowed in PR mode.
+        new_source: Optional new-revision source for AST line mapping.
+        old_source: Optional base-revision source for AST line mapping.
+        new_tree: Optional pre-parsed new-revision AST module.
+        old_tree: Optional pre-parsed base-revision AST module.
 
     Returns:
         Set of modified function names, or None if diff retrieval failed.
@@ -4303,7 +5266,14 @@ def _get_modified_function_names(
             relative_path = str(file_path)
         cached = pr_diffs_cache.get(relative_path)
         if cached is not None:
-            return _parse_diff_for_functions(diff_content=cached)
+            return _parse_diff_for_functions(
+                diff_content=cached,
+                new_source=new_source,
+                old_source=old_source,
+                new_tree=new_tree,
+                old_tree=old_tree,
+                file_path=file_path,
+            )
 
     # Use GitHub API if available
     if github_pr_info:
@@ -4318,7 +5288,14 @@ def _get_modified_function_names(
 
         diff_content = get_pr_file_diff(repo=repo, pr_number=pr_number, file_path=str(relative_path), token=token)
         if diff_content:
-            return _parse_diff_for_functions(diff_content=diff_content)
+            return _parse_diff_for_functions(
+                diff_content=diff_content,
+                new_source=new_source,
+                old_source=old_source,
+                new_tree=new_tree,
+                old_tree=old_tree,
+                file_path=file_path,
+            )
         if not is_checkout:
             return None  # Remote mode: no local fallback
         # Checkout mode: fall through to local git diff
@@ -4333,17 +5310,67 @@ def _get_modified_function_names(
             timeout=10,
         )
         if result.returncode == 0:
-            return _parse_diff_for_functions(diff_content=result.stdout)
+            return _parse_diff_for_functions(
+                diff_content=result.stdout,
+                new_source=new_source,
+                old_source=old_source,
+                new_tree=new_tree,
+                old_tree=old_tree,
+                file_path=file_path,
+            )
         return None  # git diff failed
-    except (subprocess.SubprocessError, OSError) as e:  # fmt: skip
-        logger.info(msg="Error getting modified function names", extra={"file": str(file_path), "error": str(e)})
+    except (subprocess.SubprocessError, OSError) as exc:  # fmt: skip
+        logger.info(msg="Error getting modified function names", extra={"file": str(file_path), "error": str(exc)})
         return None  # Diff retrieval failed
 
 
-def _parse_diff_for_functions(diff_content: str) -> set[str]:
-    """Parse unified diff to extract modified function names."""
-    modified = set()
-    current_function = None
+def _collect_function_line_ranges(
+    source: str | None = None,
+    tree: ast.Module | None = None,
+    file_path: Path | None = None,
+) -> list[tuple[int, int, str]] | None:
+    """Return ``(start_line, end_line, name)`` ranges for top-level functions.
+
+    ``start_line`` includes decorator lines so decorator edits map directly to
+    their decorated function.
+
+    Args:
+        source: Python source text, or ``None`` when unavailable.
+        tree: Optional pre-parsed module AST; used directly without re-parsing
+            ``source`` when provided.
+        file_path: Optional file path for logging parse errors.
+
+    Returns:
+        List of ``(start_line, end_line, name)`` tuples for each top-level
+        ``def`` / ``async def`` in the module, or ``None`` when neither
+        ``tree`` nor parsable ``source`` is available.
+    """
+    parsed_tree = tree if tree is not None else _parse_module(source=source, file_path=file_path)
+    if parsed_tree is None:
+        return None
+    ranges: list[tuple[int, int, str]] = []
+    for node in parsed_tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start_line = (
+                min(decorator.lineno for decorator in node.decorator_list) if node.decorator_list else node.lineno
+            )
+            end_line = node.end_lineno or node.lineno
+            ranges.append((start_line, end_line, node.name))
+    return ranges
+
+
+def _parse_diff_for_functions_from_hunks(diff_content: str) -> set[str]:
+    """Parse unified diff hunks heuristically to extract modified function names.
+
+    Args:
+        diff_content: Unified diff text.
+
+    Returns:
+        Set of modified function names inferred from diff hunk headers and
+        changed/context lines.
+    """
+    modified: set[str] = set()
+    current_function: str | None = None
     has_changes_in_function = False
     pending_decorator_change = False
 
@@ -4385,20 +5412,101 @@ def _parse_diff_for_functions(diff_content: str) -> set[str]:
                         has_changes_in_function = True
                         pending_decorator_change = False
                     has_changes_in_function = True
-        elif pending_decorator_change and line.startswith(" "):
-            # Context line (unchanged) following a decorator change —
-            # bind pending decorator to the function on this context line
-            context_stripped = line[1:].strip()
-            context_func = re.match(pattern=r"(?:async\s+)?def\s+(\w+)\s*\(", string=context_stripped)
+        elif line.startswith(" "):
+            context_content = line[1:]
+            context_func = re.match(pattern=r"^(?:async\s+)?def\s+(\w+)\s*\(", string=context_content)
+            if context_func is None and pending_decorator_change:
+                context_func = re.match(pattern=r"(?:async\s+)?def\s+(\w+)\s*\(", string=context_content.strip())
             if context_func:
                 if current_function and has_changes_in_function:
                     modified.add(current_function)
                 current_function = context_func.group(1)
-                has_changes_in_function = True
+                has_changes_in_function = pending_decorator_change
                 pending_decorator_change = False
 
     if current_function and (has_changes_in_function or pending_decorator_change):
         modified.add(current_function)
+
+    return modified
+
+
+def _parse_diff_for_functions(
+    diff_content: str,
+    new_source: str | None = None,
+    old_source: str | None = None,
+    new_tree: ast.Module | None = None,
+    old_tree: ast.Module | None = None,
+    file_path: Path | None = None,
+) -> set[str]:
+    """Parse unified diff to extract modified top-level function names.
+
+    Uses AST function line ranges from ``new_tree``/``new_source`` and
+    ``old_tree``/``old_source`` when available so diff lines map accurately to
+    their enclosing top-level definitions.  Falls back to (or unions with)
+    hunk-based scanning whenever the relevant side's source is unavailable or
+    unparsable.
+
+    Args:
+        diff_content: Unified diff text.
+        new_source: Optional new-revision source for mapping ``+`` lines.
+        old_source: Optional base-revision source for mapping ``-`` lines.
+        new_tree: Optional pre-parsed new-revision AST module.
+        old_tree: Optional pre-parsed base-revision AST module.
+        file_path: Optional file path for logging parse errors.
+
+    Returns:
+        Set of modified top-level function names.
+    """
+    new_ranges = _collect_function_line_ranges(source=new_source, tree=new_tree, file_path=file_path)
+    old_ranges = _collect_function_line_ranges(source=old_source, tree=old_tree, file_path=file_path)
+    if new_ranges is None and old_ranges is None:
+        return _parse_diff_for_functions_from_hunks(diff_content=diff_content)
+
+    modified: set[str] = set()
+    old_line_number = 0
+    new_line_number = 0
+    in_hunk = False
+    has_unmapped_additions = False
+    has_unmapped_deletions = False
+    hunk_pattern = re.compile(pattern=r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+    for line in diff_content.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@"):
+            hunk_match = hunk_pattern.match(string=line)
+            if hunk_match:
+                old_line_number = int(hunk_match.group(1))
+                new_line_number = int(hunk_match.group(2))
+                in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("+"):
+            if new_ranges is None:
+                has_unmapped_additions = True
+            else:
+                for start_line, end_line, func_name in new_ranges:
+                    if start_line <= new_line_number <= end_line:
+                        modified.add(func_name)
+            new_line_number += 1
+        elif line.startswith("-"):
+            if old_ranges is None:
+                has_unmapped_deletions = True
+            else:
+                for start_line, end_line, func_name in old_ranges:
+                    if start_line <= old_line_number <= end_line:
+                        modified.add(func_name)
+            old_line_number += 1
+        else:
+            old_line_number += 1
+            new_line_number += 1
+
+    if has_unmapped_additions or has_unmapped_deletions:
+        modified |= _parse_diff_for_functions_from_hunks(diff_content=diff_content)
 
     return modified
 
@@ -4563,17 +5671,18 @@ def _collect_test_function_calls(
     test_file: Path,
     test_name: str,
 ) -> set[str] | None:
-    """Collect function call names from a test function body.
+    """Collect function call and symbol reference names from a test function.
 
-    Used to determine if a test actually calls specific imported functions,
-    enabling narrowing away file-level imports that only sibling tests use.
+    Used to determine if a test actually calls or references specific imported
+    symbols, enabling narrowing away file-level imports that only sibling tests
+    use.
 
     Args:
         test_file: Path to the test file.
         test_name: Test name, possibly in ClassName::test_name format.
 
     Returns:
-        Set of called function names, or None if the test function
+        Set of called or referenced symbol names, or None if the test function
         cannot be found (conservative fallback).
     """
     try:
@@ -4594,7 +5703,7 @@ def _collect_test_function_calls(
 
     call_visitor = FunctionCallVisitor()
     call_visitor.visit(node=target_node)
-    return call_visitor.function_calls
+    return call_visitor.function_calls | call_visitor.referenced_symbols
 
 
 class MarkerTestAnalyzer:
@@ -5185,13 +6294,22 @@ class MarkerTestAnalyzer:
 
         New symbols (functions, constants, fixtures) added by the PR are
         excluded from impact analysis since they cannot break existing tests.
+
+        Args:
+            changed_files: List of repository file paths modified in the
+                change set being analyzed.
+
+        Returns:
+            ``AnalysisResult`` indicating whether tests should run, the
+            reason summary, marker expression, affected test entries, changed
+            files list, and total marked test count.
         """
         affected_tests: list[dict[str, Any]] = []
         should_run = False
         reasons: list[str] = []
 
         # Convert changed files to set for faster lookup
-        changed_set = {f.resolve() for f in changed_files}
+        changed_set = {path.resolve() for path in changed_files}
 
         # Pre-fetch all PR file diffs and file statuses in a single API pass
         # to avoid N separate paginated API calls (O(N^2) -> O(N)).
@@ -5215,6 +6333,8 @@ class MarkerTestAnalyzer:
         # analysis (O(N_tests) -> O(1) per changed file).
         modified_symbols_cache: dict[Path, SymbolClassification | None] = {}
         conftest_modified_items_cache: dict[Path, tuple[set[str] | None, set[str] | None]] = {}
+        runtime_docstring_cache: dict[Path, bool] = {}
+        sources_by_file: dict[Path, SourcesCache] = {}
         for changed_file in changed_set:
             if changed_file.suffix != ".py":
                 continue
@@ -5226,6 +6346,19 @@ class MarkerTestAnalyzer:
                     rel = str(changed_file)
                 file_status = pr_file_statuses.get(rel)
 
+            allow_docstring_stripping = not _dependent_modules_use_runtime_docstrings(
+                changed_file=changed_file,
+                marked_tests=self.marked_tests,
+                cache=runtime_docstring_cache,
+                changed_set=changed_set,
+                repo_root=self.repo_root,
+                github_pr_info=self.github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=self.is_checkout,
+                sources_by_file=sources_by_file,
+            )
+
+            file_sources = sources_by_file.setdefault(changed_file, {})
             if changed_file.name == "conftest.py":
                 conftest_modified_items_cache[changed_file] = _extract_modified_items_from_conftest(
                     changed_file=changed_file,
@@ -5236,6 +6369,8 @@ class MarkerTestAnalyzer:
                     file_status=file_status,
                     is_checkout=self.is_checkout,
                     pr_head_ref=pr_head_ref,
+                    allow_docstring_stripping=allow_docstring_stripping,
+                    sources_cache=file_sources,
                 )
             else:
                 modified_symbols_cache[changed_file] = _extract_modified_symbols(
@@ -5247,6 +6382,8 @@ class MarkerTestAnalyzer:
                     file_status=file_status,
                     pr_head_ref=pr_head_ref,
                     is_checkout=self.is_checkout,
+                    sources_cache=file_sources,
+                    allow_docstring_stripping=allow_docstring_stripping,
                 )
 
         # Check each marked test for dependency matches in parallel using ThreadPoolExecutor
