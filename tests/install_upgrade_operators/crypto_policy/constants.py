@@ -176,6 +176,11 @@ CURVE_PROPAGATION_PENDING = {
 # openssl s_client probe (no client cert) can't be verified against it.
 VIRT_OBSERVABILITY_CONTROLLER_METRICS_SERVICE = "virt-observability-controller-metrics"
 
+# Deployed only when deployVmConsoleProxy is enabled (off by default), so it is not part
+# of CURVE_PROPAGATION_PENDING or discovered by cnv_services_with_template; it gets its
+# own fixtures in conftest.py (enabled_vm_console_proxy, vm_console_proxy_service).
+VM_CONSOLE_PROXY_SERVICE = "vm-console-proxy"
+
 # Classical (non-PQC) curve names, as used by both the TLSSecurityProfile `groups`
 # field and openssl's `-groups` argument.
 TLS_GROUP_SECP256R1 = "secp256r1"

@@ -10,6 +10,7 @@ from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError
 from ocp_resources.hyperconverged import HyperConverged
 from ocp_resources.node import Node
+from ocp_resources.pod import Pod
 from ocp_resources.resource import Resource, ResourceEditor
 from ocp_resources.service import Service
 from packaging.version import Version
@@ -345,6 +346,32 @@ def get_node_available_tls_groups(utility_pods: list, node: Node) -> list[str]:
         command="openssl list -tls-groups",
     )
     return [group.strip() for group in output.strip().split(":") if group.strip()]
+
+
+def detect_pod_tls_runtime(pod: Pod) -> str:
+    """Detects whether a pod's main process links OpenSSL or uses Go's native TLS stack.
+
+    Captures grep's own exit code before `if` consumes it, so a check failure (file
+    unreadable, no grep in the image) is distinguishable from a genuine Go service
+    (grep rc=1, pattern not found).
+
+    Args:
+        pod: Pod to run the in-pod check against.
+
+    Returns:
+        str: "openssl", "go", or "unknown" if the in-pod check itself failed.
+    """
+    output = pod.execute(
+        command=[
+            "sh",
+            "-c",
+            (
+                "grep -q libssl /proc/1/maps; rc=$?; "
+                "if [ $rc -eq 0 ]; then echo openssl; elif [ $rc -eq 1 ]; then echo go; else echo unknown; fi"
+            ),
+        ]
+    )
+    return output.strip()
 
 
 def compose_openssl_probe_command(service: Service, groups: str, connect_timeout: int = TIMEOUT_10SEC) -> str:

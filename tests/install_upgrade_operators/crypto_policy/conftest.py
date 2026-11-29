@@ -45,9 +45,11 @@ from tests.install_upgrade_operators.crypto_policy.constants import (
     TLS_PROPAGATION_CUSTOM_GROUPS,
     TLS_PROPAGATION_CUSTOM_PROFILE,
     VIRT_OBSERVABILITY_CONTROLLER_METRICS_SERVICE,
+    VM_CONSOLE_PROXY_SERVICE,
 )
 from tests.install_upgrade_operators.crypto_policy.utils import (
     CurvePropagationExpectation,
+    detect_pod_tls_runtime,
     get_node_available_tls_groups,
     get_resource_crypto_policy,
     get_services_pqc_status,
@@ -67,6 +69,7 @@ from utilities.constants.hco import TLS_SECURITY_PROFILE
 from utilities.constants.timeouts import TIMEOUT_60MIN
 from utilities.exceptions import MissingResourceException
 from utilities.hco import (
+    ResourceEditorValidateHCOReconcile,
     enabled_aaq_in_hco,
     wait_for_hco_conditions,
 )
@@ -181,39 +184,26 @@ def cnv_services_with_template(hco_namespace, admin_client):
     return services_list
 
 
-@pytest.fixture(scope="module")
-def services_tls_runtime(cnv_services_with_template, admin_client, hco_namespace, fips_enabled_cluster):
+@pytest.fixture(scope="class")
+def services_tls_runtime(cnv_services_with_vm_console_proxy, admin_client, hco_namespace, fips_enabled_cluster):
     """Detects TLS runtime (Go or OpenSSL) for each service's backing pod. Only runs on FIPS clusters."""
     if not fips_enabled_cluster:
         return {}
     runtime_map: dict[str, str] = {}
-    for service in cnv_services_with_template:
+    for service in cnv_services_with_vm_console_proxy:
         service_name = service.name
         if service_name == VIRT_OBSERVABILITY_CONTROLLER_METRICS_SERVICE:
             continue
         label_selector = ",".join(f"{key}={value}" for key, value in service.instance.spec.selector.items())
         pods = list(Pod.get(client=admin_client, namespace=hco_namespace.name, label_selector=label_selector))
         try:
-            # Captures grep's own exit code before `if` consumes it, so a check failure
-            # (file unreadable, no grep in image) prints "unknown" instead of being
-            # indistinguishable from a genuine Go service (grep rc=1, pattern not found).
-            output = pods[0].execute(
-                command=[
-                    "sh",
-                    "-c",
-                    (
-                        "grep -q libssl /proc/1/maps; rc=$?; "
-                        "if [ $rc -eq 0 ]; then echo openssl; elif [ $rc -eq 1 ]; then echo go; else echo unknown; fi"
-                    ),
-                ]
-            )
+            runtime = detect_pod_tls_runtime(pod=pods[0])
         except ExecOnPodError, ApiException:
             # Leave service_name out of runtime_map rather than guessing a runtime:
             # curve_propagation_expectations already asserts every probed service is
             # present here and raises a clear, service-scoped error when it is not.
             LOGGER.exception(f"Failed to detect TLS runtime for service {service_name}")
             continue
-        runtime = output.strip()
         if runtime == "unknown":
             # Same reasoning as the except block above: an inconclusive check is not a
             # runtime, so leave it out rather than risk it being read as "go".
@@ -325,6 +315,49 @@ def custom_curve_profile_applied(
         yield
 
 
+@pytest.fixture(scope="class")
+def enabled_vm_console_proxy(
+    admin_client: DynamicClient,
+    hyperconverged_resource_scope_class: HyperConverged,
+    custom_curve_profile_applied: None,
+) -> Generator[None]:
+    """Enables deployVmConsoleProxy so vm-console-proxy's TLS curve propagation can be probed.
+
+    Requests custom_curve_profile_applied so the Custom curve profile is already in place
+    before SSP provisions vm-console-proxy, instead of racing a later reconcile (CNV-99599).
+    """
+    with ResourceEditorValidateHCOReconcile(
+        admin_client=admin_client,
+        patches={hyperconverged_resource_scope_class: {"spec": {"deployment": {"deployVmConsoleProxy": True}}}},
+        wait_for_reconcile_post_update=True,
+        list_resource_reconcile=[SSP],
+    ):
+        yield
+
+
+@pytest.fixture(scope="class")
+def vm_console_proxy_service(admin_client: DynamicClient, hco_namespace, enabled_vm_console_proxy: None) -> Service:
+    """The vm-console-proxy Service, once deployVmConsoleProxy is enabled."""
+    service = Service(name=VM_CONSOLE_PROXY_SERVICE, namespace=hco_namespace.name, client=admin_client)
+    if service.exists:
+        return service
+    raise MissingResourceException(f"Service {VM_CONSOLE_PROXY_SERVICE}")
+
+
+@pytest.fixture(scope="class")
+def cnv_services_with_vm_console_proxy(
+    cnv_services_with_template: list[Service], vm_console_proxy_service: Service
+) -> list[Service]:
+    """cnv_services_with_template plus vm-console-proxy.
+
+    vm-console-proxy is feature-gated and not discovered by cnv_services_with_template, so
+    it is appended here instead - every downstream per-service computation (runtime
+    detection, expected curves, pending-Jira gate) then covers it the same way it covers
+    every other service, with no vm-console-proxy-specific logic of its own.
+    """
+    return [*cnv_services_with_template, vm_console_proxy_service]
+
+
 @pytest.fixture(scope="module")
 def probe_groups(fips_enabled_cluster):
     """TLS groups probed by the curve propagation test.
@@ -358,7 +391,7 @@ def worker_exec(workers_utility_pods: list[Pod], worker_node1: Node) -> ExecComm
 
 
 @pytest.fixture(scope="class")
-def pending_jira_by_service(cnv_services_with_template: list[Service]) -> dict[str, str | None]:
+def pending_jira_by_service(cnv_services_with_vm_console_proxy: list[Service]) -> dict[str, str | None]:
     """Resolves the curve-propagation pending-Jira gate for each CNV service.
 
     A service's Jira is cleared to None once that Jira is no longer open, so the
@@ -366,7 +399,7 @@ def pending_jira_by_service(cnv_services_with_template: list[Service]) -> dict[s
     """
     jira_open_by_id: dict[str, bool] = {}
     pending_by_service: dict[str, str | None] = {}
-    for service in cnv_services_with_template:
+    for service in cnv_services_with_vm_console_proxy:
         pending_jira = CURVE_PROPAGATION_PENDING.get(service.name)
         if pending_jira:
             if pending_jira not in jira_open_by_id:
@@ -379,11 +412,11 @@ def pending_jira_by_service(cnv_services_with_template: list[Service]) -> dict[s
 
 @pytest.fixture(scope="class")
 def expected_negotiable_curves_by_service(
-    cnv_services_with_template: list[Service], fips_enabled_cluster: bool, services_tls_runtime: dict[str, str]
+    cnv_services_with_vm_console_proxy: list[Service], fips_enabled_cluster: bool, services_tls_runtime: dict[str, str]
 ) -> dict[str, set[str]]:
     """Computes the TLS curve set each CNV service is expected to negotiate under the Custom profile."""
     expected_by_service: dict[str, set[str]] = {}
-    for service in cnv_services_with_template:
+    for service in cnv_services_with_vm_console_proxy:
         service_name = service.name
         if service_name == VIRT_OBSERVABILITY_CONTROLLER_METRICS_SERVICE:
             continue
@@ -405,7 +438,7 @@ def expected_negotiable_curves_by_service(
 
 @pytest.fixture(scope="class")
 def curve_propagation_expectations(
-    cnv_services_with_template: list[Service],
+    cnv_services_with_vm_console_proxy: list[Service],
     fips_enabled_cluster: bool,
     pending_jira_by_service: dict[str, str | None],
     expected_negotiable_curves_by_service: dict[str, set[str]],
@@ -424,6 +457,6 @@ def curve_propagation_expectations(
             "expected_negotiable": expected_negotiable_curves_by_service[service.name],
             "pending_jira": pending_jira_by_service[service.name],
         }
-        for service in cnv_services_with_template
+        for service in cnv_services_with_vm_console_proxy
         if service.name != VIRT_OBSERVABILITY_CONTROLLER_METRICS_SERVICE
     }
