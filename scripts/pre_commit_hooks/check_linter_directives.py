@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
-from ast import Module, dump, parse, stmt, walk
-from collections import Counter
+from ast import (
+    AsyncFunctionDef,
+    ClassDef,
+    ExceptHandler,
+    FunctionDef,
+    TryStar,
+    dump,
+    match_case,
+    parse,
+    stmt,
+    walk,
+)
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path, PurePosixPath
 from re import IGNORECASE, compile, fullmatch
-from tokenize import COMMENT, generate_tokens
+from tokenize import COMMENT, DEDENT, ENCODING, ENDMARKER, INDENT, NAME, NEWLINE, NL, OP, generate_tokens
 from tomllib import TOMLDecodeError, loads
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -17,8 +30,12 @@ from urllib.parse import urlparse
 from scripts.pre_commit_hooks.policy_types import PolicyViolation
 
 if TYPE_CHECKING:
+    from ast import Module
     from collections.abc import Collection, Mapping
+    from tokenize import TokenInfo
     from typing import Any
+
+    _FingerprintNode = stmt | ExceptHandler | match_case
 
 EXCEPTIONS_PATH = Path("scripts/pre_commit_hooks/exceptions.toml")
 _DIRECTIVE_PATTERNS = {
@@ -27,6 +44,10 @@ _DIRECTIVE_PATTERNS = {
     "pylint-disable": compile(pattern=r"#\s*pylint\s*:\s*disable\b", flags=IGNORECASE),
 }
 _PLACEHOLDER_VALUES = frozenset({"", "-", ".", "n/a", "none", "tba", "tbd"})
+_SUITE_FIELDS = ("body", "orelse", "handlers", "finalbody", "cases")
+_CLAUSE_HEADER_FIELDS = frozenset({"handlers", "cases"})
+_LAYOUT_TOKEN_TYPES = frozenset({INDENT, DEDENT, ENCODING, ENDMARKER})
+_CLAUSE_LINE_TOKENS = frozenset({((NAME, "else"), (OP, ":")), ((NAME, "finally"), (OP, ":"))})
 
 
 class ExceptionManifestError(ValueError):
@@ -74,40 +95,236 @@ def _rule_for_directive(directive: str) -> str:
     return matches[0]
 
 
-def _statement_fingerprint_source(tree: Module, line_number: int) -> str:
-    statements = [
-        node
-        for node in walk(tree)
-        if isinstance(node, stmt)
-        and node.lineno <= line_number <= (getattr(node, "end_lineno", node.lineno) or node.lineno)
-    ]
-    if not statements:
-        return "comment"
-    statement = min(
-        statements,
-        key=lambda node: ((getattr(node, "end_lineno", node.lineno) or node.lineno) - node.lineno, -node.col_offset),
+def _last_line(node: stmt | ExceptHandler) -> int:
+    return node.end_lineno or node.lineno
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenScan:
+    """Result of one ``tokenize`` pass over a source file."""
+
+    code_tokens_by_line: dict[int, list[TokenInfo]]
+    continued_code_lines: dict[int, int]
+    case_positions: list[tuple[int, int]]
+    at_positions: list[tuple[int, int]]
+    comments: list[tuple[int, str]]
+
+
+def _token_scan(source: str) -> _TokenScan:
+    r"""Tokenize ``source`` once into the per-line and per-keyword data fingerprints need.
+
+    Universal-newline splitting matches ``ast.parse`` (``\r``, ``\r\n``, and
+    ``\n``) without splitting on ``\x0c`` or ``\u2028``. Tokens that carry no
+    code are dropped, multiline tokens count on every line they span, and
+    comment-only or blank lines inside an active logical line map back to the
+    preceding code line of that logical line.
+
+    Args:
+        source: Complete Python source.
+
+    Returns:
+        Code tokens per one-based line, continuation-line mappings, sorted
+        ``case`` and ``@`` positions, and comment tokens.
+    """
+    code_tokens_by_line: dict[int, list[TokenInfo]] = defaultdict(list)
+    continued_code_lines: dict[int, int] = {}
+    case_positions: list[tuple[int, int]] = []
+    at_positions: list[tuple[int, int]] = []
+    comments: list[tuple[int, str]] = []
+    logical_line_code_line: int | None = None
+    for token in generate_tokens(readline=StringIO(initial_value=source, newline=None).readline):
+        if token.type in {COMMENT, NEWLINE, NL}:
+            if token.type == COMMENT:
+                comments.append((token.start[0], token.string))
+            if logical_line_code_line is not None and not code_tokens_by_line.get(token.start[0]):
+                continued_code_lines[token.start[0]] = logical_line_code_line
+            if token.type == NEWLINE:
+                logical_line_code_line = None
+            continue
+        if token.type == NAME and token.string == "case":
+            case_positions.append(token.start)
+        elif token.type == OP and token.string == "@":
+            at_positions.append(token.start)
+        if token.type in _LAYOUT_TOKEN_TYPES:
+            continue
+        for code_line in range(token.start[0], token.end[0] + 1):
+            code_tokens_by_line[code_line].append(token)
+        logical_line_code_line = token.end[0]
+    return _TokenScan(
+        code_tokens_by_line=dict(code_tokens_by_line),
+        continued_code_lines=continued_code_lines,
+        case_positions=case_positions,
+        at_positions=at_positions,
+        comments=comments,
     )
-    return dump(node=statement, annotate_fields=True, include_attributes=False)
 
 
-def _compute_source_fingerprint(
-    tree: Module,
-    line_number: int,
-    directive: str,
-    rule: str,
-) -> str:
+def _node_bounds(node: _FingerprintNode, scan: _TokenScan, include_decorators: bool = True) -> tuple[int, int, int]:
+    """Return the inclusive line span and start column of ``node``.
+
+    When ``include_decorators`` is true, decorators belong to the decorated
+    function or class header, beginning at the ``@`` token before the first
+    decorator expression so multiline parenthesized decorators stay bound to
+    the header. ``match_case`` has no ``lineno``, and a multiline pattern
+    starts after its ``case`` keyword, so its bounds begin at the last ``case``
+    token before the pattern.
+
+    Args:
+        node: Candidate enclosing node.
+        scan: Token scan containing sorted ``case`` and ``@`` positions.
+        include_decorators: Whether decorated functions and classes include
+            their decorator lines in the returned span.
+
+    Returns:
+        First line, last line, and start column of ``node``.
+
+    Raises:
+        ValueError: If an expected preceding ``case`` or ``@`` token is absent
+            from ``scan``.
+    """
+    if isinstance(node, match_case):
+        case_index = bisect_left(a=scan.case_positions, x=(node.pattern.lineno, node.pattern.col_offset))
+        if case_index == 0:
+            raise ValueError(
+                f"missing 'case' token before match pattern at {node.pattern.lineno}:{node.pattern.col_offset}"
+            )
+        start_line, col_offset = scan.case_positions[case_index - 1]
+        return start_line, max(_last_line(statement) for statement in node.body), col_offset
+    if include_decorators and isinstance(node, (FunctionDef, AsyncFunctionDef, ClassDef)) and node.decorator_list:
+        first_decorator = node.decorator_list[0]
+        at_index = bisect_left(a=scan.at_positions, x=(first_decorator.lineno, first_decorator.col_offset))
+        if at_index == 0:
+            raise ValueError(
+                f"missing '@' token before decorator at {first_decorator.lineno}:{first_decorator.col_offset}"
+            )
+        start_line = scan.at_positions[at_index - 1][0]
+        return start_line, _last_line(node), node.col_offset
+    return node.lineno, _last_line(node), node.col_offset
+
+
+def _is_compound(node: _FingerprintNode) -> bool:
+    return any(field in node._fields for field in _SUITE_FIELDS)
+
+
+def _header_node(node: _FingerprintNode) -> _FingerprintNode:
+    """Copy ``node`` without its suite bodies, so body edits cannot change its header.
+
+    ``except`` and ``case`` clause headers are kept, so widening a handler or
+    changing a case pattern still invalidates the enclosing header.
+    """
+    header = copy(node)
+    for field in _SUITE_FIELDS:
+        if field not in header._fields:
+            continue
+        children = getattr(node, field)
+        setattr(header, field, [_header_node(child) for child in children] if field in _CLAUSE_HEADER_FIELDS else [])
+    return header
+
+
+def _first_child_line(node: _FingerprintNode, scan: _TokenScan) -> int:
+    child_starts = [
+        _node_bounds(node=child, scan=scan, include_decorators=True)[0]
+        for field in _SUITE_FIELDS
+        if field in node._fields
+        for child in getattr(node, field)
+    ]
+    return min(child_starts)
+
+
+def _fingerprint_source(tree: Module, line_number: int, rule: str, scan: _TokenScan) -> str:
+    effective_line = (
+        line_number
+        if rule == "pylint-disable" or scan.code_tokens_by_line.get(line_number)
+        else scan.continued_code_lines.get(line_number, line_number)
+    )
+    is_standalone_pylint = rule == "pylint-disable" and not scan.code_tokens_by_line.get(line_number)
+    include_decorators = not is_standalone_pylint
+    candidates: list[tuple[int, int, _FingerprintNode]] = []
+    star_handlers: set[ExceptHandler] = set()
+    for node in walk(tree):
+        if isinstance(node, TryStar):
+            star_handlers.update(node.handlers)
+        if not isinstance(node, (stmt, ExceptHandler, match_case)):
+            continue
+        if is_standalone_pylint and not _is_compound(node):
+            continue
+        start_line, end_line, col_offset = _node_bounds(
+            node=node,
+            scan=scan,
+            include_decorators=include_decorators,
+        )
+        if start_line <= effective_line <= end_line:
+            candidates.append((end_line - start_line, -col_offset, node))
+    if not candidates:
+        if not scan.code_tokens_by_line or effective_line < min(scan.code_tokens_by_line):
+            return "file-comment"
+        return "comment"
+    node = min(candidates, key=lambda candidate: candidate[:2])[2]
+    prefix = "except*:" if isinstance(node, ExceptHandler) and node in star_handlers else ""
+    if rule == "pylint-disable":
+        if isinstance(node, (FunctionDef, AsyncFunctionDef, ClassDef)) and effective_line < node.lineno:
+            return f"decorator:{dump(node=node, annotate_fields=True, include_attributes=False)}"
+        return f"{prefix}{dump(node=node, annotate_fields=True, include_attributes=False)}"
+    if not _is_compound(node):
+        return f"{prefix}{dump(node=node, annotate_fields=True, include_attributes=False)}"
+    # A standalone comment-only line (outside logical-line continuations and
+    # parenthesized headers) is never part of a header, whether between
+    # decorators or in a suite.
+    if not scan.code_tokens_by_line.get(effective_line):
+        return "compound-comment"
+    header_dump = f"{prefix}{dump(node=_header_node(node=node), annotate_fields=True, include_attributes=False)}"
+    if effective_line < _first_child_line(node=node, scan=scan):
+        return header_dump
+    line_tokens = tuple((token.type, token.string) for token in scan.code_tokens_by_line[effective_line])
+    if line_tokens in _CLAUSE_LINE_TOKENS:
+        return f"{line_tokens[0][1]}:{header_dump}"
+    return f"{prefix}{dump(node=node, annotate_fields=True, include_attributes=False)}"
+
+
+def _compute_source_fingerprint(tree: Module, line_number: int, directive: str, rule: str, scan: _TokenScan) -> str:
     normalized = _normalized_directive(comment=directive)
-    statement = _statement_fingerprint_source(tree=tree, line_number=line_number)
-    digest = sha256(f"{rule}\0{normalized}\0{statement}".encode()).hexdigest()
+    fingerprint_source = _fingerprint_source(tree=tree, line_number=line_number, rule=rule, scan=scan)
+    digest = sha256(f"{rule}\0{normalized}\0{fingerprint_source}".encode()).hexdigest()
     return f"sha256:{digest}"
 
 
 def compute_source_fingerprint(source: str, line_number: int, directive: str) -> str:
     """Return the stable fingerprint used by ``exceptions.toml``.
 
-    The SHA-256 input is the directive rule, normalized directive comment, and
-    the smallest enclosing statement's attribute-free AST. Standalone comments
-    use a stable sentinel, so line moves do not change fingerprints.
+    The SHA-256 input is the directive rule, the normalized directive comment,
+    and the fingerprint source of the smallest enclosing node. For ``noqa`` and
+    ``type-ignore`` (not ``pylint-disable``), a continuation comment-only line
+    (backslash-continued or inside open brackets) resolves to the preceding
+    code line of its logical line before the per-construct rules below apply:
+
+    - simple statements and single-line suites (``if cond: stmt  # noqa``)
+      contribute the complete attribute-free AST of the smallest enclosing
+      statement (rightmost inline statement on semicolon-separated or
+      single-line-suite lines);
+    - ``noqa`` and ``type-ignore`` on a multi-line compound header (including
+      decorators, parenthesized multiline headers/decorators, and nested
+      ``except``/``except*``/``case`` headers, with ``except*`` distinguished
+      from ``except``) contribute only the header; ``else:``/``finally:`` lines
+      contribute that clause plus the enclosing header; any other code line at
+      or after the first child falls back to the complete enclosing node AST;
+    - ``pylint-disable`` contributes the complete AST of the smallest enclosing
+      statement or ``except``/``except*``/``case`` clause (with ``except*``
+      distinguished from ``except``), with inline decorator lines prefixed
+      separately and standalone comment-only lines before ``def``/``class``
+      resolving to their enclosing block (statement, class, or module) scope
+      rather than the decorated function or class; comment-only lines inside
+      parenthesized simple statements, inside multiline/backslash-continued
+      decorators, or after backslash-continued statements are not remapped via
+      logical-line continuations, skip non-compound statements, and resolve to
+      their enclosing compound block or module scope rather than colliding with
+      inline statement or decorator directives;
+    - standalone comment-only lines outside any logical-line continuation use
+      distinct sentinels — ``"file-comment"`` before the first code token in
+      the file, ``"comment"`` for post-code module-level comments outside any
+      node, and ``"compound-comment"`` for ``noqa``/``type-ignore``
+      comment-only lines whose smallest enclosing node is compound or an
+      ``except``/``except*``/``case`` clause (not inside a multiline simple
+      statement or parenthesized header/decorator).
 
     Args:
         source: Complete Python source containing the directive.
@@ -128,19 +345,19 @@ def compute_source_fingerprint(source: str, line_number: int, directive: str) ->
         line_number=line_number,
         directive=normalized,
         rule=_rule_for_directive(directive=normalized),
+        scan=_token_scan(source=source),
     )
 
 
 def _directives(source: str) -> list[_Directive]:
     tree = parse(source=source)
+    scan = _token_scan(source=source)
     directives: list[_Directive] = []
-    for token in generate_tokens(readline=StringIO(source).readline):
-        if token.type != COMMENT:
-            continue
-        normalized = _normalized_directive(comment=token.string)
+    for line_number, comment in scan.comments:
+        normalized = _normalized_directive(comment=comment)
         matching_rules = [rule for rule, pattern in _DIRECTIVE_PATTERNS.items() if pattern.search(string=normalized)]
         if len(matching_rules) > 1:
-            raise _InvalidDirectiveError(line_number=token.start[0], directive=normalized)
+            raise _InvalidDirectiveError(line_number=line_number, directive=normalized)
         if not matching_rules:
             continue
         rule = matching_rules[0]
@@ -148,12 +365,13 @@ def _directives(source: str) -> list[_Directive]:
             _Directive(
                 rule=rule,
                 text=normalized,
-                line_number=token.start[0],
+                line_number=line_number,
                 fingerprint=_compute_source_fingerprint(
                     tree=tree,
-                    line_number=token.start[0],
+                    line_number=line_number,
                     directive=normalized,
                     rule=rule,
+                    scan=scan,
                 ),
             )
         )
