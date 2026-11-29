@@ -76,7 +76,7 @@ class TestVMIMetricsLinuxVms:
         )
 
     @pytest.mark.manual
-    def test_kubevirt_vmi_info_has_panic_device_true(self):
+    def test_kubevirt_vmi_info_has_panic_device_true_linux(self):
         """
         Test that kubevirt_vmi_info reports has_panic_device="true" for a virtual machine
         configured with a panic device.
@@ -93,7 +93,7 @@ class TestVMIMetricsLinuxVms:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
 
-    test_kubevirt_vmi_info_has_panic_device_true.__test__ = False
+    test_kubevirt_vmi_info_has_panic_device_true_linux.__test__ = False
 
 
 @pytest.mark.tier3
