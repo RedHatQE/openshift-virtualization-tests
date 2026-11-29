@@ -243,6 +243,7 @@ def vm_b(
 def running_vm_a(vm_a):
     vm_a.start(wait=True)
     vm_a.wait_for_agent_connected()
+    kmp_utils.wait_for_vm_network_readiness(vm=vm_a)
     return vm_a
 
 
@@ -250,6 +251,7 @@ def running_vm_a(vm_a):
 def running_vm_b(vm_b):
     vm_b.start(wait=True)
     vm_b.wait_for_agent_connected()
+    kmp_utils.wait_for_vm_network_readiness(vm=vm_b)
     return vm_b
 
 

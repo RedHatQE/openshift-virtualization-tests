@@ -3,8 +3,12 @@ from collections import namedtuple
 from ipaddress import ip_interface
 
 from libs.net.ip import random_ipv4_address
+from libs.net.vmspec import lookup_iface_status
 from tests.network.libs.connectivity import ARP_ISOLATION_SYSCTL_CMD
-from utilities.network import cloud_init_network_data, get_vmi_mac_address_by_iface_name
+from utilities.network import (
+    cloud_init_network_data,
+    get_vmi_mac_address_by_iface_name,
+)
 from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
@@ -141,3 +145,28 @@ def assert_macs_preseved(vm):
 
 def assert_manual_mac_configured(vm, iface_config):
     assert iface_config.mac_address == get_vmi_mac_address_by_iface_name(vmi=vm.vmi, iface_name=iface_config.name)
+
+
+def wait_for_vm_network_readiness(vm: VirtualMachineWithMultipleAttachments) -> None:
+    """
+    Wait for the guest agent to report every VM interface in the VMI status: the masquerade
+    (pod-network) interface and each secondary bridged interface with its expected IP address.
+
+    Args:
+        vm: VM with network attachments whose interfaces are awaited.
+
+    Raises:
+        VMInterfaceStatusNotFoundError: If an interface was not reported in the VMI status
+            within the lookup timeout.
+    """
+    lookup_iface_status(vm=vm, iface_name="default")
+    for iface_config in vm.iface_config.values():
+        expected_ip = str(iface_config.ip_address)
+        lookup_iface_status(
+            vm=vm,
+            iface_name=iface_config.name,
+            predicate=lambda iface_status: (
+                "guest-agent" in iface_status.get("infoSource", "")
+                and expected_ip in iface_status.get("ipAddresses", [])
+            ),
+        )
