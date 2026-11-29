@@ -11,6 +11,7 @@ from ocp_resources.resource import Resource
 from ocp_resources.virtual_machine_export import VirtualMachineExport
 
 from tests.storage.constants import TEST_FILE_CONTENT, TEST_FILE_NAME
+from utilities.constants.timeouts import TIMEOUT_10MIN
 from utilities.infra import run_virtctl_command
 from utilities.storage import run_command_on_vm_and_check_output
 from utilities.virt import running_vm
