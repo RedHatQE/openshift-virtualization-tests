@@ -11,7 +11,6 @@ from ocp_resources.resource import Resource
 from ocp_resources.virtual_machine_export import VirtualMachineExport
 
 from tests.storage.constants import TEST_FILE_CONTENT, TEST_FILE_NAME
-from tests.storage.stop_status_utils import wait_for_vm_data_volumes_no_progress
 from utilities.infra import run_virtctl_command
 from utilities.storage import run_command_on_vm_and_check_output
 from utilities.virt import running_vm
