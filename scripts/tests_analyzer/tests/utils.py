@@ -24,6 +24,14 @@ def init_git_repo(repo_path: Path) -> Path:
         The initialized repository root path.
     """
     run_command(command=["git", "init", "-q", "-b", "main"], cwd=repo_path, check=True, verify_stderr=False)
+    empty_hooks_dir = repo_path / ".git" / "empty-hooks"
+    empty_hooks_dir.mkdir(exist_ok=True)
+    run_command(
+        command=["git", "config", "core.hooksPath", str(empty_hooks_dir)],
+        cwd=repo_path,
+        check=True,
+        verify_stderr=False,
+    )
     run_command(
         command=["git", "config", "commit.gpgsign", "false"],
         cwd=repo_path,
