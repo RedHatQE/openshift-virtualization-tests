@@ -30,11 +30,13 @@ if TYPE_CHECKING:
 
 @mark.unit
 class TestGetWindowsOsProperties:
-    @mark.parametrize("version", ["2019", "2022", "2025"])
-    def test_reads_operating_system_properties(self, mock_vm: MagicMock, version: str) -> None:
+    def test_reads_operating_system_properties(self, mock_vm: MagicMock) -> None:
         expected = {
-            "Caption": f"Microsoft Windows Server {version} Standard",
             "CSName": "test-host",
+            "BuildNumber": "19042",
+            "Caption": "Microsoft Windows Server 2019 Standard",
+            "Version": "10.0.19042",
+            "OSArchitecture": "64-bit",
         }
         output = json.dumps(expected)
         with patch("utilities.windows.run_ssh_commands", return_value=[output]) as remote_command:
@@ -213,7 +215,16 @@ class TestGetWindowsTimezone:
         "get_standard_name,expected,script",
         [
             (False, "UTC", "Get-TimeZone"),
-            (True, "StandardName: UTC", 'Get-TimeZone | findstr "StandardName"'),
+            (
+                True,
+                "StandardName : UTC\r\n",
+                "[Console]::WriteLine('StandardName : {0}', (Get-TimeZone).StandardName)",
+            ),
+            (
+                True,
+                "StandardName : New Zealand Standard Time\r\n",
+                "[Console]::WriteLine('StandardName : {0}', (Get-TimeZone).StandardName)",
+            ),
         ],
     )
     @patch("utilities.windows.run_ssh_commands")
@@ -292,13 +303,20 @@ class TestGetWindowsOsInfo:
             with raises(ValueError, match="Unsupported Windows OS version or registry product name format"):
                 get_windows_os_info(ssh_exec=mock_vm.ssh_exec)
 
+    @mark.parametrize("version", ["2019", "2022", "2025"])
     @patch("utilities.windows.get_windows_timezone")
     @patch("utilities.windows.get_reg_product_name")
     @patch("utilities.windows.get_ga_version")
     @patch("utilities.windows.get_windows_os_properties")
     @patch("utilities.windows.guest_agent_version_parser")
     def test_get_windows_os_info_success(
-        self, mock_parser: MagicMock, mock_cim: MagicMock, mock_ga: MagicMock, mock_reg: MagicMock, mock_tz: MagicMock
+        self,
+        mock_parser: MagicMock,
+        mock_cim: MagicMock,
+        mock_ga: MagicMock,
+        mock_reg: MagicMock,
+        mock_tz: MagicMock,
+        version: str,
     ) -> None:
         """Test successful extraction of Windows OS info"""
         mock_ssh_exec = MagicMock()
@@ -306,13 +324,13 @@ class TestGetWindowsOsInfo:
         mock_cim.return_value = {
             "CSName": "test-host",
             "BuildNumber": "19042",
-            "Caption": "Microsoft Windows Server 2019",
+            "Caption": f"Microsoft Windows Server {version} Standard",
             "Version": "10.0.19042",
             "OSArchitecture": "64-bit",
         }
         mock_ga.return_value = "7.4.0"
         mock_parser.return_value = "7.4.0"
-        mock_reg.return_value = "REG_SZ    Windows Server 2019 Standard\r\n"
+        mock_reg.return_value = f"REG_SZ    Windows Server {version} Standard\r\n"
         mock_tz.return_value = "UTC"
 
         result = get_windows_os_info(mock_ssh_exec)
@@ -324,9 +342,9 @@ class TestGetWindowsOsInfo:
             "os": {
                 "name": "Microsoft Windows",
                 "kernelRelease": "19042",
-                "version": "Microsoft Windows Server 2019",
-                "prettyName": "Windows Server 2019 Standard",
-                "versionId": "2019",
+                "version": f"Microsoft Windows Server {version}",
+                "prettyName": f"Windows Server {version} Standard",
+                "versionId": version,
                 "kernelVersion": "10.0",
                 "machine": "x86_64",
                 "id": "mswindows",

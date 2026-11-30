@@ -52,12 +52,17 @@ def get_windows_timezone(ssh_exec: Host, get_standard_name: bool = False) -> str
 
     Args:
         ssh_exec: SSH connection to the Windows guest.
-        get_standard_name: Return only the line containing StandardName.
+        get_standard_name: Return a single ``StandardName : <value>`` line.
 
     Returns:
-        PowerShell timezone output, optionally filtered to StandardName.
+        The full PowerShell timezone output or a single labeled StandardName line.
     """
-    script = 'Get-TimeZone | findstr "StandardName"' if get_standard_name else "Get-TimeZone"
+    # Write the property directly to avoid PowerShell display-width formatting.
+    script = (
+        "[Console]::WriteLine('StandardName : {0}', (Get-TimeZone).StandardName)"
+        if get_standard_name
+        else "Get-TimeZone"
+    )
     return run_ssh_commands(host=ssh_exec, commands=powershell_command(script=script), tcp_timeout=TCP_TIMEOUT_30SEC)[0]
 
 
