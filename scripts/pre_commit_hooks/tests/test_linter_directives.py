@@ -856,14 +856,14 @@ def test_multiline_string_closing_on_compound_header_line_fingerprints_as_header
         line_number=3,
         directive="# noqa: E501",
     )
-    standalone_comment_fingerprint = compute_source_fingerprint(
-        source="# noqa: E501\n",
+    header_fingerprint = compute_source_fingerprint(
+        source=source,
         line_number=1,
         directive="# noqa: E501",
     )
 
-    assert directive_fingerprint != standalone_comment_fingerprint, (
-        "a header directive after a multiline string must not degrade to the standalone comment sentinel"
+    assert directive_fingerprint == header_fingerprint, (
+        "a header directive after a multiline string must fingerprint as the function header"
     )
 
 
@@ -2360,3 +2360,394 @@ def test_parenthesized_comment_pylint_disable_invalidates_on_enclosing_function_
     )
     assert violations[0].line_number == 4, "the invalidated directive should report its source line"
     assert "pylint-disable" in violations[0].message, "the violation should identify the invalidated pylint-disable"
+
+
+@mark.parametrize(
+    argnames="head_source, indexed_source",
+    argvalues=[
+        (
+            "def outer() -> None:\n    work()\n    # noqa: E501\n    cleanup()\n",
+            "def outer() -> None:\n    work()\n    # noqa: E501\n",
+        ),
+        (
+            "def outer() -> None:\n    work()\n    # noqa: E501\n    cleanup()\nother = 1\n",
+            "def outer() -> None:\n    work()\n    # noqa: E501\nother = 1\n",
+        ),
+        (
+            dedent(
+                """\
+                class Container:
+                    def method(self) -> None:
+                        work()
+                    # noqa: E501
+                    def other(self) -> None:
+                        pass
+                """
+            ),
+            dedent(
+                """\
+                class Container:
+                    def method(self) -> None:
+                        work()
+                    # noqa: E501
+                """
+            ),
+        ),
+    ],
+    ids=["function-eof", "function-followed-by-top-level", "class-suite-trailing"],
+)
+def test_trailing_indented_comment_directive_stays_stable_when_final_statement_removed(
+    head_source: str,
+    indexed_source: str,
+) -> None:
+    """Removing the final statement keeps an indented trailing standalone comment inside its suite."""
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=indexed_source,
+        head_source=head_source,
+        exceptions=(),
+    )
+
+    assert violations == [], "removing the final statement must keep an indented trailing directive in its suite"
+
+
+@mark.parametrize(
+    argnames="directive",
+    argvalues=["# noqa: E501", "# type: ignore"],
+    ids=["noqa", "type-ignore"],
+)
+def test_dedenting_trailing_suite_comment_to_module_level_is_rejected(directive: str) -> None:
+    """Moving an indented trailing comment out of a function suite to column 0 is rejected."""
+    head_source = f"def outer() -> None:\n    work()\n    {directive}\n"
+    indexed_source = f"def outer() -> None:\n    work()\n{directive}\n"
+
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=indexed_source,
+        head_source=head_source,
+        exceptions=(),
+    )
+
+    assert len(violations) == 1, "dedenting a trailing suite comment to module level must be rejected"
+    assert violations[0].line_number == 3, "the rejected directive should report the dedented line"
+    assert directive in violations[0].message, "the violation should identify the dedented directive"
+
+
+def test_indented_comment_between_top_level_statements_fingerprints_as_module_comment() -> None:
+    """An indented comment outside any open suite fingerprints as a module-level comment."""
+    indented_source = "value = 1\n    # noqa: E501\nother = 2\n"
+    module_source = "value = 1\n# noqa: E501\nother = 2\n"
+    compound_source = "def outer() -> None:\n    work()\n    # noqa: E501\n"
+
+    indented_fingerprint = compute_source_fingerprint(
+        source=indented_source,
+        line_number=2,
+        directive="# noqa: E501",
+    )
+    module_fingerprint = compute_source_fingerprint(
+        source=module_source,
+        line_number=2,
+        directive="# noqa: E501",
+    )
+    compound_fingerprint = compute_source_fingerprint(
+        source=compound_source,
+        line_number=3,
+        directive="# noqa: E501",
+    )
+
+    assert indented_fingerprint == module_fingerprint, (
+        "an indented comment outside any open suite must match the module-level comment fingerprint"
+    )
+    assert indented_fingerprint != compound_fingerprint, (
+        "an indented comment outside any open suite must not fingerprint as a compound-body comment"
+    )
+
+
+@mark.parametrize(
+    argnames="directive",
+    argvalues=["# noqa: E501", "# type: ignore[misc]"],
+    ids=["noqa", "type-ignore"],
+)
+@mark.parametrize(
+    argnames="head_template, indexed_template, expected_line",
+    argvalues=[
+        (
+            "@decorate  {directive}\ndef target() -> int:\n    return 1\n",
+            "@decorate\ndef target() -> int:  {directive}\n    return 1\n",
+            2,
+        ),
+        (
+            "@decorate\ndef target() -> int:  {directive}\n    return 1\n",
+            "@decorate  {directive}\ndef target() -> int:\n    return 1\n",
+            1,
+        ),
+        (
+            "@decorate  {directive}\nclass Target:\n    value = 1\n",
+            "@decorate\nclass Target:  {directive}\n    value = 1\n",
+            2,
+        ),
+        (
+            "@decorate\nclass Target:  {directive}\n    value = 1\n",
+            "@decorate  {directive}\nclass Target:\n    value = 1\n",
+            1,
+        ),
+        (
+            "@(  {directive}\n    deco\n)\ndef target() -> int:\n    return 1\n",
+            "@(\n    deco\n)\ndef target() -> int:  {directive}\n    return 1\n",
+            4,
+        ),
+        (
+            "@decorate  {directive}\nasync def target() -> int:\n    return 1\n",
+            "@decorate\nasync def target() -> int:  {directive}\n    return 1\n",
+            2,
+        ),
+        (
+            "@decorate\nasync def target() -> int:  {directive}\n    return 1\n",
+            "@decorate  {directive}\nasync def target() -> int:\n    return 1\n",
+            1,
+        ),
+    ],
+    ids=[
+        "decorator-to-def",
+        "def-to-decorator",
+        "decorator-to-class",
+        "class-to-decorator",
+        "parenthesized-decorator-to-def",
+        "decorator-to-async-def",
+        "async-def-to-decorator",
+    ],
+)
+def test_moving_directive_between_decorator_and_compound_header_is_rejected(
+    directive: str,
+    head_template: str,
+    indexed_template: str,
+    expected_line: int,
+) -> None:
+    """Relocating a noqa or type-ignore directive between a decorator and its header is rejected."""
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=indexed_template.format(directive=directive),
+        head_source=head_template.format(directive=directive),
+        exceptions=(),
+    )
+
+    assert len(violations) == 1, "relocating a directive between a decorator and its compound header must be rejected"
+    assert violations[0].line_number == expected_line, "the rejected directive should report its relocated line"
+    assert directive in violations[0].message, "the violation should identify the relocated directive"
+
+
+@mark.parametrize(
+    argnames="directive",
+    argvalues=["# noqa: E501", "# type: ignore[arg-type]", "# pylint: disable=too-many-arguments"],
+    ids=["noqa", "type-ignore", "pylint-disable"],
+)
+@mark.parametrize(
+    argnames="head_template, indexed_template, expected_line",
+    argvalues=[
+        (
+            "@first_decorator  {directive}\n@second_decorator\ndef target() -> int:\n    return 1\n",
+            "@first_decorator\n@second_decorator  {directive}\ndef target() -> int:\n    return 1\n",
+            2,
+        ),
+        (
+            "@first_decorator\n@second_decorator  {directive}\ndef target() -> int:\n    return 1\n",
+            "@first_decorator  {directive}\n@second_decorator\ndef target() -> int:\n    return 1\n",
+            1,
+        ),
+        (
+            "@first_decorator  {directive}\n@second_decorator\nclass Target:\n    value = 1\n",
+            "@first_decorator\n@second_decorator  {directive}\nclass Target:\n    value = 1\n",
+            2,
+        ),
+        (
+            "@first_decorator\n@second_decorator  {directive}\nclass Target:\n    value = 1\n",
+            "@first_decorator  {directive}\n@second_decorator\nclass Target:\n    value = 1\n",
+            1,
+        ),
+        (
+            "@(\n    first_decorator  {directive}\n)\n@second_decorator\ndef target() -> int:\n    return 1\n",
+            "@(\n    first_decorator\n)\n@second_decorator  {directive}\ndef target() -> int:\n    return 1\n",
+            4,
+        ),
+        (
+            "@(\n    first_decorator\n)\n@second_decorator  {directive}\ndef target() -> int:\n    return 1\n",
+            "@(  {directive}\n    first_decorator\n)\n@second_decorator\ndef target() -> int:\n    return 1\n",
+            1,
+        ),
+        (
+            "@(\n    first_decorator  {directive}\n)\n@second_decorator\nclass Target:\n    value = 1\n",
+            "@(\n    first_decorator\n)\n@second_decorator  {directive}\nclass Target:\n    value = 1\n",
+            4,
+        ),
+    ],
+    ids=[
+        "def-first-to-second",
+        "def-second-to-first",
+        "class-first-to-second",
+        "class-second-to-first",
+        "parenthesized-def-first-to-second",
+        "parenthesized-def-second-to-first",
+        "parenthesized-class-first-to-second",
+    ],
+)
+def test_moving_directive_between_stacked_decorators_is_rejected(
+    directive: str,
+    head_template: str,
+    indexed_template: str,
+    expected_line: int,
+) -> None:
+    """Relocating a directive between stacked decorators on the same def or class is rejected."""
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=indexed_template.format(directive=directive),
+        head_source=head_template.format(directive=directive),
+        exceptions=(),
+    )
+
+    assert len(violations) == 1, "relocating a directive between stacked decorators must be rejected"
+    assert violations[0].line_number == expected_line, "the rejected directive should report its relocated line"
+    assert directive in violations[0].message, "the violation should identify the relocated directive"
+
+
+@mark.parametrize(
+    argnames="directive",
+    argvalues=["# noqa: E501", "# type: ignore[arg-type]", "# pylint: disable=too-many-arguments"],
+    ids=["noqa", "type-ignore", "pylint-disable"],
+)
+def test_reformatting_decorator_onto_multiple_lines_preserves_fingerprint(directive: str) -> None:
+    """Reformatting a decorator onto multiple lines preserves its decorator index and fingerprint."""
+    single_line_source = f"@deco(1)  {directive}\ndef target() -> int:\n    return 1\n"
+    multiline_opening_source = f"@(  {directive}\n    deco(1)\n)\ndef target() -> int:\n    return 1\n"
+    multiline_expr_source = f"@(\n    deco(1)  {directive}\n)\ndef target() -> int:\n    return 1\n"
+    stacked_single_source = f"@outer\n@deco(1)  {directive}\ndef target() -> int:\n    return 1\n"
+    stacked_multiline_source = f"@outer\n@(\n    deco(1)  {directive}\n)\ndef target() -> int:\n    return 1\n"
+
+    single_line_fingerprint = compute_source_fingerprint(
+        source=single_line_source,
+        line_number=1,
+        directive=directive,
+    )
+    multiline_opening_fingerprint = compute_source_fingerprint(
+        source=multiline_opening_source,
+        line_number=1,
+        directive=directive,
+    )
+    multiline_expr_fingerprint = compute_source_fingerprint(
+        source=multiline_expr_source,
+        line_number=2,
+        directive=directive,
+    )
+    stacked_single_fingerprint = compute_source_fingerprint(
+        source=stacked_single_source,
+        line_number=2,
+        directive=directive,
+    )
+    stacked_multiline_fingerprint = compute_source_fingerprint(
+        source=stacked_multiline_source,
+        line_number=3,
+        directive=directive,
+    )
+
+    assert single_line_fingerprint == multiline_opening_fingerprint, (
+        "wrapping a decorator onto multiple lines with the directive on '@(' must preserve its fingerprint"
+    )
+    assert single_line_fingerprint == multiline_expr_fingerprint, (
+        "wrapping a decorator onto multiple lines with the directive on its expression must preserve its fingerprint"
+    )
+    assert stacked_single_fingerprint == stacked_multiline_fingerprint, (
+        "wrapping a stacked decorator onto multiple lines must preserve its decorator index and fingerprint"
+    )
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=multiline_expr_source,
+        head_source=single_line_source,
+        exceptions=(),
+    )
+
+    assert violations == [], (
+        "reformatting a single decorator onto multiple lines without AST changes must stay approved"
+    )
+
+
+@mark.parametrize(
+    argnames="directive",
+    argvalues=["# noqa: E501", "# type: ignore[arg-type]"],
+    ids=["noqa", "type-ignore"],
+)
+@mark.parametrize(
+    argnames="head_template, indexed_template",
+    argvalues=[
+        (
+            "@first_decorator  {directive}\n@second_decorator\ndef target() -> int:\n    return 1\n",
+            "@first_decorator  {directive}\n@second_decorator\ndef target() -> int:\n    return 2\n",
+        ),
+        (
+            "@first_decorator\n@second_decorator  {directive}\ndef target() -> int:\n    return 1\n",
+            "@first_decorator\n@second_decorator  {directive}\ndef target() -> int:\n    return 2\n",
+        ),
+        (
+            "@first_decorator\n@second_decorator  {directive}\nclass Target:\n    value = 1\n",
+            "@first_decorator\n@second_decorator  {directive}\nclass Target:\n    value = 2\n",
+        ),
+    ],
+    ids=["def-first-decorator", "def-second-decorator", "class-second-decorator"],
+)
+def test_stacked_decorator_directive_survives_body_only_edit(
+    directive: str,
+    head_template: str,
+    indexed_template: str,
+) -> None:
+    """Body-only edits leave unchanged stacked-decorator noqa and type-ignore directives approved."""
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=indexed_template.format(directive=directive),
+        head_source=head_template.format(directive=directive),
+        exceptions=(),
+    )
+
+    assert violations == [], "editing only the decorated body must keep stacked-decorator directives approved"
+
+
+def test_form_feed_before_suite_indent_keeps_trailing_comment_directive_approved() -> None:
+    """A form feed before suite indentation does not overcount suite width for trailing comments."""
+    head_source = "def outer() -> None:\n\x0c    work()\n    # noqa: E501\n    cleanup()\n"
+    indexed_source = "def outer() -> None:\n\x0c    work()\n    # noqa: E501\n"
+
+    violations = check_linter_directives(
+        file_path=Path("utilities/example.py"),
+        indexed_source=indexed_source,
+        head_source=head_source,
+        exceptions=(),
+    )
+
+    assert violations == [], "removing cleanup() must keep a trailing comment inside a form-feed-indented suite"
+
+
+def test_form_feed_resetting_comment_to_column_zero_fingerprints_as_module_comment() -> None:
+    """A comment lexically reset to column 0 by a form feed fingerprints as a module-level comment."""
+    source = "def outer() -> None:\n    work()\n    \x0c# noqa: E501\n"
+    module_source = "value = 1\n# noqa: E501\n"
+    compound_source = "def outer() -> None:\n    work()\n    # noqa: E501\n"
+
+    form_feed_fingerprint = compute_source_fingerprint(
+        source=source,
+        line_number=3,
+        directive="# noqa: E501",
+    )
+    module_fingerprint = compute_source_fingerprint(
+        source=module_source,
+        line_number=2,
+        directive="# noqa: E501",
+    )
+    compound_fingerprint = compute_source_fingerprint(
+        source=compound_source,
+        line_number=3,
+        directive="# noqa: E501",
+    )
+
+    assert form_feed_fingerprint == module_fingerprint, (
+        "a comment reset to column 0 by a form feed must match the module-level comment fingerprint"
+    )
+    assert form_feed_fingerprint != compound_fingerprint, (
+        "a comment reset to column 0 by a form feed must not fingerprint as an in-suite compound-comment"
+    )

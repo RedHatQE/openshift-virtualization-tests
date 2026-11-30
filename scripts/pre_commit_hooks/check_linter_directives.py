@@ -14,7 +14,7 @@ from ast import (
     stmt,
     walk,
 )
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from copy import copy
 from dataclasses import dataclass
@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 from scripts.pre_commit_hooks.policy_types import PolicyViolation
 
 if TYPE_CHECKING:
-    from ast import Module
+    from ast import Module, expr
     from collections.abc import Collection, Mapping
     from tokenize import TokenInfo
     from typing import Any
@@ -46,7 +46,7 @@ _DIRECTIVE_PATTERNS = {
 _PLACEHOLDER_VALUES = frozenset({"", "-", ".", "n/a", "none", "tba", "tbd"})
 _SUITE_FIELDS = ("body", "orelse", "handlers", "finalbody", "cases")
 _CLAUSE_HEADER_FIELDS = frozenset({"handlers", "cases"})
-_LAYOUT_TOKEN_TYPES = frozenset({INDENT, DEDENT, ENCODING, ENDMARKER})
+_LAYOUT_TOKEN_TYPES = frozenset({ENCODING, ENDMARKER})
 _CLAUSE_LINE_TOKENS = frozenset({((NAME, "else"), (OP, ":")), ((NAME, "finally"), (OP, ":"))})
 
 
@@ -108,6 +108,11 @@ class _TokenScan:
     case_positions: list[tuple[int, int]]
     at_positions: list[tuple[int, int]]
     comments: list[tuple[int, str]]
+    indented_suite_comment_lines: frozenset[int]
+
+
+def _indent_column(prefix: str) -> int:
+    return len(prefix.rpartition("\f")[2].expandtabs(8))
 
 
 def _token_scan(source: str) -> _TokenScan:
@@ -115,28 +120,47 @@ def _token_scan(source: str) -> _TokenScan:
 
     Universal-newline splitting matches ``ast.parse`` (``\r``, ``\r\n``, and
     ``\n``) without splitting on ``\x0c`` or ``\u2028``. Tokens that carry no
-    code are dropped, multiline tokens count on every line they span, and
+    code are dropped, multiline tokens count on every line they span,
     comment-only or blank lines inside an active logical line map back to the
-    preceding code line of that logical line.
+    preceding code line of that logical line, and standalone comment-only lines
+    indented within a lexical compound suite are recorded in
+    ``indented_suite_comment_lines``.
 
     Args:
         source: Complete Python source.
 
     Returns:
         Code tokens per one-based line, continuation-line mappings, sorted
-        ``case`` and ``@`` positions, and comment tokens.
+        ``case`` and ``@`` positions, comment tokens, and
+        ``indented_suite_comment_lines``.
     """
     code_tokens_by_line: dict[int, list[TokenInfo]] = defaultdict(list)
     continued_code_lines: dict[int, int] = {}
     case_positions: list[tuple[int, int]] = []
     at_positions: list[tuple[int, int]] = []
     comments: list[tuple[int, str]] = []
+    indent_stack: list[int] = [0]
+    indented_suite_comment_lines: set[int] = set()
     logical_line_code_line: int | None = None
     for token in generate_tokens(readline=StringIO(initial_value=source, newline=None).readline):
+        if token.type == INDENT:
+            indent_stack.append(_indent_column(prefix=token.string))
+            continue
+        if token.type == DEDENT:
+            indent_stack.pop()
+            continue
         if token.type in {COMMENT, NEWLINE, NL}:
+            line_has_code = bool(code_tokens_by_line.get(token.start[0]))
             if token.type == COMMENT:
                 comments.append((token.start[0], token.string))
-            if logical_line_code_line is not None and not code_tokens_by_line.get(token.start[0]):
+                if (
+                    logical_line_code_line is None
+                    and not line_has_code
+                    and len(indent_stack) > 1
+                    and _indent_column(prefix=token.line[: token.start[1]]) >= indent_stack[1]
+                ):
+                    indented_suite_comment_lines.add(token.start[0])
+            if logical_line_code_line is not None and not line_has_code:
                 continued_code_lines[token.start[0]] = logical_line_code_line
             if token.type == NEWLINE:
                 logical_line_code_line = None
@@ -156,7 +180,27 @@ def _token_scan(source: str) -> _TokenScan:
         case_positions=case_positions,
         at_positions=at_positions,
         comments=comments,
+        indented_suite_comment_lines=frozenset(indented_suite_comment_lines),
     )
+
+
+def _decorator_at_line(decorator: expr, scan: _TokenScan) -> int:
+    at_index = bisect_left(a=scan.at_positions, x=(decorator.lineno, decorator.col_offset))
+    if at_index == 0:
+        raise ValueError(f"missing '@' token before decorator at {decorator.lineno}:{decorator.col_offset}")
+    return scan.at_positions[at_index - 1][0]
+
+
+def _decorator_index(
+    node: FunctionDef | AsyncFunctionDef | ClassDef,
+    effective_line: int,
+    scan: _TokenScan,
+) -> int:
+    decorator_lines = [_decorator_at_line(decorator=decorator, scan=scan) for decorator in node.decorator_list]
+    index = bisect_right(a=decorator_lines, x=effective_line) - 1
+    if index < 0:
+        raise ValueError(f"line {effective_line} precedes all decorators of {node.name}")
+    return index
 
 
 def _node_bounds(node: _FingerprintNode, scan: _TokenScan, include_decorators: bool = True) -> tuple[int, int, int]:
@@ -191,13 +235,7 @@ def _node_bounds(node: _FingerprintNode, scan: _TokenScan, include_decorators: b
         start_line, col_offset = scan.case_positions[case_index - 1]
         return start_line, max(_last_line(statement) for statement in node.body), col_offset
     if include_decorators and isinstance(node, (FunctionDef, AsyncFunctionDef, ClassDef)) and node.decorator_list:
-        first_decorator = node.decorator_list[0]
-        at_index = bisect_left(a=scan.at_positions, x=(first_decorator.lineno, first_decorator.col_offset))
-        if at_index == 0:
-            raise ValueError(
-                f"missing '@' token before decorator at {first_decorator.lineno}:{first_decorator.col_offset}"
-            )
-        start_line = scan.at_positions[at_index - 1][0]
+        start_line = _decorator_at_line(decorator=node.decorator_list[0], scan=scan)
         return start_line, _last_line(node), node.col_offset
     return node.lineno, _last_line(node), node.col_offset
 
@@ -258,12 +296,15 @@ def _fingerprint_source(tree: Module, line_number: int, rule: str, scan: _TokenS
     if not candidates:
         if not scan.code_tokens_by_line or effective_line < min(scan.code_tokens_by_line):
             return "file-comment"
+        if rule != "pylint-disable" and effective_line in scan.indented_suite_comment_lines:
+            return "compound-comment"
         return "comment"
     node = min(candidates, key=lambda candidate: candidate[:2])[2]
     prefix = "except*:" if isinstance(node, ExceptHandler) and node in star_handlers else ""
     if rule == "pylint-disable":
         if isinstance(node, (FunctionDef, AsyncFunctionDef, ClassDef)) and effective_line < node.lineno:
-            return f"decorator:{dump(node=node, annotate_fields=True, include_attributes=False)}"
+            decorator_index = _decorator_index(node=node, effective_line=effective_line, scan=scan)
+            return f"decorator[{decorator_index}]:{dump(node=node, annotate_fields=True, include_attributes=False)}"
         return f"{prefix}{dump(node=node, annotate_fields=True, include_attributes=False)}"
     if not _is_compound(node):
         return f"{prefix}{dump(node=node, annotate_fields=True, include_attributes=False)}"
@@ -273,6 +314,9 @@ def _fingerprint_source(tree: Module, line_number: int, rule: str, scan: _TokenS
     if not scan.code_tokens_by_line.get(effective_line):
         return "compound-comment"
     header_dump = f"{prefix}{dump(node=_header_node(node=node), annotate_fields=True, include_attributes=False)}"
+    if isinstance(node, (FunctionDef, AsyncFunctionDef, ClassDef)) and effective_line < node.lineno:
+        decorator_index = _decorator_index(node=node, effective_line=effective_line, scan=scan)
+        header_dump = f"decorator[{decorator_index}]:{header_dump}"
     if effective_line < _first_child_line(node=node, scan=scan):
         return header_dump
     line_tokens = tuple((token.type, token.string) for token in scan.code_tokens_by_line[effective_line])
@@ -304,27 +348,37 @@ def compute_source_fingerprint(source: str, line_number: int, directive: str) ->
     - ``noqa`` and ``type-ignore`` on a multi-line compound header (including
       decorators, parenthesized multiline headers/decorators, and nested
       ``except``/``except*``/``case`` headers, with ``except*`` distinguished
-      from ``except``) contribute only the header; ``else:``/``finally:`` lines
-      contribute that clause plus the enclosing header; any other code line at
-      or after the first child falls back to the complete enclosing node AST;
+      from ``except``) contribute only the header, with decorator lines before
+      ``def``/``async def``/``class`` carrying a per-decorator indexed
+      ``decorator[<index>]:`` prefix so directives cannot silently relocate
+      between stacked decorators or between a decorator and
+      ``def``/``async def``/``class``; ``else:``/``finally:`` lines contribute
+      that clause plus the enclosing header; any other code line at or after
+      the first child falls back to the complete enclosing node AST;
     - ``pylint-disable`` contributes the complete AST of the smallest enclosing
       statement or ``except``/``except*``/``case`` clause (with ``except*``
-      distinguished from ``except``), with inline decorator lines prefixed
-      separately and standalone comment-only lines before ``def``/``class``
-      resolving to their enclosing block (statement, class, or module) scope
-      rather than the decorated function or class; comment-only lines inside
-      parenthesized simple statements, inside multiline/backslash-continued
-      decorators, or after backslash-continued statements are not remapped via
-      logical-line continuations, skip non-compound statements, and resolve to
-      their enclosing compound block or module scope rather than colliding with
-      inline statement or decorator directives;
+      distinguished from ``except``), with inline decorator lines carrying a
+      per-decorator indexed ``decorator[<index>]:`` prefix (so directives
+      cannot relocate between stacked decorators or between a decorator and
+      ``def``/``async def``/``class``) and standalone comment-only lines before
+      ``def``/``class`` resolving to their enclosing block (statement, class,
+      or module) scope rather than the decorated function or class;
+      comment-only lines inside parenthesized simple statements, inside
+      multiline/backslash-continued decorators, or after backslash-continued
+      statements are not remapped via logical-line continuations, skip
+      non-compound statements, and resolve to their enclosing compound block or
+      module scope rather than colliding with inline statement or decorator
+      directives;
     - standalone comment-only lines outside any logical-line continuation use
       distinct sentinels — ``"file-comment"`` before the first code token in
       the file, ``"comment"`` for post-code module-level comments outside any
-      node, and ``"compound-comment"`` for ``noqa``/``type-ignore``
-      comment-only lines whose smallest enclosing node is compound or an
+      node (including dedented comments after a compound suite), and
+      ``"compound-comment"`` for ``noqa``/``type-ignore`` comment-only lines
+      whose smallest enclosing node is compound or an
       ``except``/``except*``/``case`` clause (not inside a multiline simple
-      statement or parenthesized header/decorator).
+      statement or parenthesized header/decorator) as well as indented trailing
+      standalone comments inside a lexical compound suite even after the
+      suite's last AST statement.
 
     Args:
         source: Complete Python source containing the directive.
