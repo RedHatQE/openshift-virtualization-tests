@@ -93,6 +93,7 @@ from utilities.constants import (
     SANITY_TESTS_FAILURE,
     TIMEOUT_1MIN,
     TIMEOUT_2MIN,
+    TIMEOUT_3MIN,
     TIMEOUT_4MIN,
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
@@ -1363,7 +1364,7 @@ def get_node_audit_log_entries(log, node, log_entry):
         shell=True,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=TIMEOUT_3MIN,
     )
     lines = result.stdout.splitlines()
     has_errors = any(error_patterns.search(line) for line in lines)
