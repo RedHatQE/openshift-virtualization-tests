@@ -290,7 +290,9 @@ def get_pr_file_diff(
         file_path: Path to the file to get diff for.
         token: Optional GitHub token.
         expected_head_sha: Optional PR head SHA that the file patch's
-            ``contents_url`` ``ref`` query parameter must match when present.
+            ``contents_url`` ``ref`` query parameter must match when present
+            (exempting ``status == "removed"`` entries, whose ``contents_url``
+            points to the base SHA).
 
     Returns:
         The unified diff content as a string (patch field from GitHub API),
@@ -328,7 +330,9 @@ def get_pr_file_diff(
 
                 for file in files:
                     if file["filename"] == file_path:
-                        if expected_head_sha is not None:
+                        # Removed files do not exist at PR head, so GitHub's API
+                        # sets their contents_url ref to the base SHA.
+                        if expected_head_sha is not None and file.get("status") != "removed":
                             patch_ref = _extract_ref_from_contents_url(contents_url=file.get("contents_url"))
                             if patch_ref is not None and patch_ref != expected_head_sha:
                                 logger.warning(
@@ -375,8 +379,10 @@ def _prefetch_pr_diffs(
         repo: Repository in owner/repo format.
         pr_number: PR number.
         token: Optional GitHub token for authentication.
-        expected_head_sha: Optional PR head SHA that every returned file's
-            ``contents_url`` ``ref`` query parameter must match when present.
+        expected_head_sha: Optional PR head SHA that every non-removed file's
+            ``contents_url`` ``ref`` query parameter must match when present
+            (exempting ``status == "removed"`` entries, whose ``contents_url``
+            points to the base SHA).
         previous_filenames_out: Optional dictionary populated in place with
             ``{filename: previous_filename}`` entries for files with
             ``status == "renamed"``.
@@ -417,7 +423,9 @@ def _prefetch_pr_diffs(
                 files = json.loads(response.read().decode())
                 for file_data in files:
                     filename = file_data["filename"]
-                    if expected_head_sha is not None:
+                    # Removed files do not exist at PR head, so GitHub's API
+                    # sets their contents_url ref to the base SHA.
+                    if expected_head_sha is not None and file_data.get("status") != "removed":
                         patch_ref = _extract_ref_from_contents_url(contents_url=file_data.get("contents_url"))
                         if patch_ref is not None and patch_ref != expected_head_sha:
                             logger.warning(
@@ -2829,6 +2837,30 @@ def _resolve_strip_docstrings(
     )
 
 
+def _git_commit_exists(repo_root: Path, ref: str) -> bool:
+    """Return whether ``ref`` resolves to a local commit object.
+
+    Args:
+        repo_root: Repository root path.
+        ref: Git ref or commit SHA to verify.
+
+    Returns:
+        ``True`` if ``ref^{commit}`` exists locally, ``False`` otherwise.
+    """
+    try:
+        succeeded, _, _ = run_command(
+            command=["git", "cat-file", "-e", f"{ref}^{{commit}}"],
+            verify_stderr=False,
+            timeout=10,
+            check=False,
+            log_errors=False,
+            cwd=repo_root,
+        )
+    except subprocess.SubprocessError, OSError:
+        return False
+    return bool(succeeded)
+
+
 def _file_uses_runtime_docstrings(
     file_path: Path,
     cache: dict[Path, bool],
@@ -2842,14 +2874,23 @@ def _file_uses_runtime_docstrings(
 ) -> bool:
     """Return whether a Python file reads docstrings at runtime, with caching.
 
-    Reads the file at the pinned analysis revision (``pr_head_ref`` in PR mode
-    or ``local_head_ref or "HEAD"`` via ``git show`` in local mode through
-    ``_read_new_file_source``) on demand when invoked lazily for dependent
-    modules.  When ``file_path`` is in ``changed_set`` and ``sources_by_file``
-    is provided, the new-side source is shared with later analysis stages to
-    avoid duplicate fetches.  Fails closed (returns ``True``) whenever the file
-    cannot be read or parsed, preventing unsafe docstring stripping across
-    module boundaries.
+    Reads the file at the pinned analysis revision on demand when invoked lazily
+    for dependent modules:
+
+    - In PR mode with ``is_checkout=True`` for unchanged dependent files (where
+      ``analyze_impact`` already verified local ``HEAD == pr_head_ref``), reads
+      locally via ``git show <pr_head_ref>:<relative_path>`` to avoid HTTP
+      fanout.
+    - Otherwise in PR mode, fetches via ``_fetch_file_at_ref_with_status`` at
+      ``pr_head_ref``.
+    - In local mode, reads via ``git show <local_head_ref or "HEAD">:<path>``.
+
+    When ``file_path`` is in ``changed_set`` and ``sources_by_file`` is
+    provided, any cached non-``None`` new-side source is reused and fetched
+    sources are stored for later analysis stages.  Files absent at the target
+    revision (HTTP 404 or git missing-path error) return ``False`` because a
+    nonexistent file cannot read docstrings; any other read, transport, git, or
+    parse failure fails closed (returns ``True``).
 
     Args:
         file_path: Path to the Python module to inspect.
@@ -2869,30 +2910,93 @@ def _file_uses_runtime_docstrings(
 
     Returns:
         ``True`` if the file uses runtime docstrings or cannot be verified,
-        ``False`` otherwise.
+        ``False`` if it does not read docstrings or does not exist at the
+        target revision.
     """
     resolved_path = file_path.resolve()
     if resolved_path in cache:
         return cache[resolved_path]
 
-    file_sources = (
-        sources_by_file.setdefault(resolved_path, {})
-        if sources_by_file is not None and resolved_path in changed_set
-        else None
+    cached_sources = (
+        sources_by_file.get(resolved_path) if sources_by_file is not None and resolved_path in changed_set else None
     )
-    if file_sources is not None and "new" in file_sources:
-        source = file_sources["new"]
-    else:
-        source = _read_new_file_source(
-            file_path=resolved_path,
-            repo_root=repo_root,
-            github_pr_info=github_pr_info,
-            pr_head_ref=pr_head_ref,
-            is_checkout=is_checkout,
-            local_head_ref=local_head_ref,
-        )
-        if file_sources is not None:
-            file_sources["new"] = source
+    source: str | None = cached_sources.get("new") if cached_sources is not None else None
+
+    if source is None:
+        target_ref: str | None = None
+        if github_pr_info is not None:
+            if pr_head_ref is None:
+                logger.info(
+                    msg="PR head ref unavailable for runtime docstring check — failing closed",
+                    extra={"file": str(resolved_path), "is_checkout": is_checkout},
+                )
+                cache[resolved_path] = True
+                return True
+            if is_checkout and resolved_path not in changed_set:
+                # analyze_impact already verified checkout HEAD == pr_head_ref, so
+                # unchanged dependent files can be read locally without HTTP calls.
+                target_ref = pr_head_ref
+            else:
+                source, not_found = _fetch_file_at_ref_with_status(
+                    file_path=resolved_path,
+                    repo_root=repo_root,
+                    repo=github_pr_info["repo"],
+                    ref=pr_head_ref,
+                    token=github_pr_info.get("token"),
+                )
+                if not_found:
+                    cache[resolved_path] = False
+                    return False
+                if source is None:
+                    cache[resolved_path] = True
+                    return True
+        else:
+            target_ref = local_head_ref or "HEAD"
+
+        if target_ref is not None:
+            repo_rel_path = _repo_relative_path(file_path=resolved_path, repo_root=repo_root)
+            if repo_rel_path is None:
+                logger.warning(
+                    msg="File path is outside repository root for runtime docstring check — failing closed",
+                    extra={"file": str(resolved_path), "repo_root": str(repo_root)},
+                )
+                cache[resolved_path] = True
+                return True
+            relative_path = repo_rel_path.as_posix()
+            try:
+                succeeded, stdout, stderr = run_command(
+                    command=["git", "show", f"{target_ref}:{relative_path}"],
+                    verify_stderr=False,
+                    timeout=10,
+                    check=False,
+                    log_errors=False,
+                    cwd=repo_root,
+                    encoding="utf-8",
+                )
+            except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    msg="Error running git show for runtime docstring check — failing closed",
+                    extra={"file": relative_path, "ref": target_ref, "error": str(exc)},
+                )
+                cache[resolved_path] = True
+                return True
+            if not succeeded:
+                if _is_git_missing_path_error(stderr=stderr) and _git_commit_exists(
+                    repo_root=repo_root,
+                    ref=target_ref,
+                ):
+                    cache[resolved_path] = False
+                    return False
+                logger.warning(
+                    msg="git show failed for runtime docstring check — failing closed",
+                    extra={"file": relative_path, "ref": target_ref, "stderr": stderr.strip()},
+                )
+                cache[resolved_path] = True
+                return True
+            source = stdout
+
+        if resolved_path in changed_set and sources_by_file is not None and source is not None:
+            sources_by_file.setdefault(resolved_path, {})["new"] = source
 
     if source is None:
         cache[resolved_path] = True
@@ -3016,12 +3120,23 @@ def _has_runtime_docstring_change(
     file_status: str | None = None,
     has_deletions: bool = False,
 ) -> bool:
-    """Return whether any runtime-observable leading docstring changed.
+    """Return whether a runtime-observable leading docstring changed and needs file-level fallback.
 
-    Covers module, class, and function docstrings whenever docstring stripping
-    is disabled (for example when a constant such as ``DOCS = helper.__doc__``
-    reads a function's docstring at runtime), while returning ``False`` for
-    comment-only, formatting-only, or non-docstring logic edits.
+    When both ``old_module`` and ``new_module`` are available and
+    ``strip_docstrings`` is ``False``:
+
+    - If the module itself reads docstrings at runtime (for example
+      ``DOCS = helper.__doc__``), any module, class, or function docstring
+      change returns ``True`` so callers importing derived constants are
+      flagged.
+    - If the module itself does not read docstrings (stripping was disabled
+      externally by a dependent module or a fail-closed read), only a leading
+      module docstring change returns ``True``; modified function and class
+      docstrings already remain in ``modified_symbols``, and brand-new unused
+      definitions stay in ``new_symbols``.
+
+    Returns ``False`` for comment-only, formatting-only, or non-docstring logic
+    edits.
 
     Args:
         old_module: Parsed base module, or ``None`` when unavailable.
@@ -3035,12 +3150,17 @@ def _has_runtime_docstring_change(
 
     Returns:
         ``True`` when ``strip_docstrings`` is ``False`` and a leading docstring
-        changed (or may have been deleted) between revisions.
+        changed (or may have been deleted) in a way requiring file-level
+        fallback.
     """
     if strip_docstrings or file_status == "added":
         return False
     if old_module is not None and new_module is not None:
-        return _collect_scope_docstrings(tree=old_module) != _collect_scope_docstrings(tree=new_module)
+        old_docstrings = _collect_scope_docstrings(tree=old_module)
+        new_docstrings = _collect_scope_docstrings(tree=new_module)
+        if _uses_runtime_docstrings(tree=old_module) or _uses_runtime_docstrings(tree=new_module):
+            return old_docstrings != new_docstrings
+        return old_docstrings.get(("<module>",)) != new_docstrings.get(("<module>",))
     if old_module is not None and new_module is None:
         return bool(_collect_scope_docstrings(tree=old_module))
     if old_module is None and new_module is not None:
