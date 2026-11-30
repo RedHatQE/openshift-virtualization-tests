@@ -117,14 +117,14 @@ def windows_data_sources(
 
 
 @fixture
-def shared_iscsi_vms(
+def created_shared_iscsi_vms(
     admin_client: DynamicClient,
     namespace: Namespace,
     shared_iscsi_workers: list[Node],
     shared_iscsi_luns: list[PersistentVolumeClaim],
     windows_data_sources: dict[str, DataSource],
 ) -> Iterator[list[VirtualMachineForTests]]:
-    """Start the three Windows guests on separate workers with both LUNs attached."""
+    """Create the three Windows VMs with both LUNs attached and own their cleanup."""
     with ExitStack() as stack:
         vms = []
         for (name, (version, preference)), worker in zip(WINDOWS_VMS.items(), shared_iscsi_workers, strict=True):
@@ -171,5 +171,11 @@ def shared_iscsi_vms(
                     vm_preference=VirtualMachineClusterPreference(client=admin_client, name=preference),
                 )
             )
-            vms.append(running_vm(vm=vm, check_ssh_connectivity=False))
+            vms.append(vm)
         yield vms
+
+
+@fixture
+def started_shared_iscsi_vms(created_shared_iscsi_vms: list[VirtualMachineForTests]) -> list[VirtualMachineForTests]:
+    """Start the Windows VMs and wait until they are running."""
+    return [running_vm(vm=vm, check_ssh_connectivity=False) for vm in created_shared_iscsi_vms]

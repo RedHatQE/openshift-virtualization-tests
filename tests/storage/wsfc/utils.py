@@ -6,6 +6,8 @@ from json import loads
 from re import search
 from typing import TYPE_CHECKING
 
+from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
+from ocp_resources.node import Node
 from pyhelper_utils.shell import run_ssh_commands
 
 from tests.storage.wsfc.constants import (
@@ -28,11 +30,11 @@ from tests.storage.wsfc.constants import (
     WINDOWS_INVENTORY_COMMAND,
 )
 from utilities.constants.timeouts import TCP_TIMEOUT_30SEC, TIMEOUT_1MIN, TIMEOUT_25MIN
+from utilities.exceptions import UtilityPodNotFoundError
 from utilities.infra import ExecCommandOnPod
 
 if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
-    from ocp_resources.node import Node
     from ocp_resources.pod import Pod
 
     from utilities.virt import VirtualMachineForTests
@@ -65,39 +67,73 @@ def verify_iscsi_worker_prerequisites(worker: Node, utility_pods: list[Pod]) -> 
     )
 
 
-# This function verifies the multipath LUN is attached to the VM and returns the WWID of the attached multipath LUN.
-# It checks if the LUN is attached to the VM and if the multipath LUN is healthy.
-# It returns the WWID of the attached multipath LUN.
 def verify_vm_lun_multipath(
     vm: VirtualMachineForTests,
     lun_name: str,
     admin_client: DynamicClient,
     utility_pods: list[Pod],
 ) -> str:
-    """Return the WWID of the attached multipath LUN after checking its iSCSI paths."""
-    vmi = vm.vmi
-    worker = vmi.get_node(privileged_client=admin_client)
-    pod = vmi.get_virt_launcher_pod(privileged_client=admin_client)
-    disks = vmi.get_xml_dict(privileged_client=admin_client)["domain"]["devices"]["disk"]
+    """Return the WWID of the attached multipath LUN after checking its iSCSI paths.
+
+    Raises:
+        LookupError: A VM resource or a field needed to locate the LUN is missing.
+    """
+    context = f"VM {vm.name}, LUN {lun_name}"
+    try:
+        vmi = vm.vmi
+        node_name = (vmi.instance.get("status") or {}).get("nodeName")
+    except (NotFoundError, ResourceNotFoundError) as error:
+        raise LookupError(f"{context}: VMI not found") from error
+    if not node_name:
+        raise LookupError(f"{context}: VMI does not report a node name")
+
+    try:
+        pod = vmi.get_virt_launcher_pod(privileged_client=admin_client)
+        xml = vmi.get_xml_dict(privileged_client=admin_client)
+    except ResourceNotFoundError as error:
+        raise LookupError(f"{context}: virt-launcher pod not found") from error
+    except NotFoundError as error:
+        raise LookupError(f"{context}: VMI or virt-launcher pod disappeared during libvirt lookup") from error
+
+    devices = (xml.get("domain") or {}).get("devices") or {}
+    disks = devices.get("disk") or []
+    if isinstance(disks, dict):
+        disks = [disks]
     alias = f"{LIBVIRT_USER_DISK_ALIAS_PREFIX}{lun_name}"
-    sources = [disk["source"].get("@dev") for disk in disks if disk["alias"]["@name"] == alias]
-    assert len(sources) == 1 and sources[0], (
-        f"{vm.name}: expected one live block source for LUN {lun_name}, got {sources}"
-    )
+    sources = [
+        (disk.get("source") or {}).get("@dev")
+        for disk in disks
+        if ((disk or {}).get("alias") or {}).get("@name") == alias
+    ]
+    if len(sources) != 1 or not sources[0]:
+        raise LookupError(f"{context}: expected one libvirt block source for {alias}, got {sources}")
+    source = sources[0]
 
     # The device number links the launcher device to the same block device on the worker.
-    device = pod.execute(
-        command=[*BLOCK_DEVICE_NUMBER_COMMAND, sources[0]], container=VIRT_LAUNCHER_COMPUTE_CONTAINER
-    ).strip()
-    major, minor = (int(part, base=16) for part in device.split(BLOCK_DEVICE_NUMBER_SEPARATOR))
-    executor = ExecCommandOnPod(utility_pods=utility_pods, node=worker)
-    uuid = executor.exec(command=MULTIPATH_UUID_COMMAND.format(major=major, minor=minor), ignore_rc=True)
-    assert uuid.startswith(MULTIPATH_UUID_PREFIX), (
-        f"{vm.name} on {worker.name}: {sources[0]} (device {major}:{minor}) is not a multipath map: {uuid!r}"
-    )
+    try:
+        device = pod.execute(
+            command=[*BLOCK_DEVICE_NUMBER_COMMAND, source], container=VIRT_LAUNCHER_COMPUTE_CONTAINER
+        ).strip()
+        major, minor = (int(part, base=16) for part in device.split(BLOCK_DEVICE_NUMBER_SEPARATOR))
+    except (NotFoundError, ResourceNotFoundError) as error:
+        raise LookupError(f"{context}: virt-launcher pod {pod.name} disappeared while reading {source}") from error
+    except ValueError as error:
+        raise LookupError(f"{context}: could not read a device number for {source}") from error
+
+    try:
+        worker = Node(client=admin_client, name=node_name)
+        executor = ExecCommandOnPod(utility_pods=utility_pods, node=worker)
+        uuid = executor.exec(command=MULTIPATH_UUID_COMMAND.format(major=major, minor=minor), ignore_rc=True)
+        if not uuid:
+            raise LookupError(f"{context}: no device-mapper UUID for {source} on {node_name}")
+        assert uuid.startswith(MULTIPATH_UUID_PREFIX), (
+            f"{context} on {node_name}: {source} (device {major}:{minor}) is not a multipath map: {uuid!r}"
+        )
+        paths = executor.exec(command=MULTIPATH_PATHS_COMMAND)
+    except (NotFoundError, ResourceNotFoundError, UtilityPodNotFoundError) as error:
+        raise LookupError(f"{context}: could not access the utility pod on {node_name}") from error
     wwid = uuid.removeprefix(MULTIPATH_UUID_PREFIX)
 
-    paths = executor.exec(command=MULTIPATH_PATHS_COMMAND)
     lun_paths = [
         line.split(MULTIPATH_FIELD_SEPARATOR)
         for line in paths.splitlines()
