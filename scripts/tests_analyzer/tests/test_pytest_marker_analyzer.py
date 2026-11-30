@@ -45,6 +45,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _extract_modified_items_from_conftest,
     _extract_modified_symbols,
     _fetch_old_file_source,
+    _file_uses_runtime_docstrings,
     _format_repo_relative_path,
     _get_modified_function_names,
     _is_fixture_decorator_standalone,
@@ -8489,6 +8490,208 @@ class TestCrossModuleRuntimeDocstrings:
             f"unresolved MarkedTest.file_path under {repo_root_kind} repo_root must match changed_set and read HEAD"
         )
 
+    @pytest.mark.parametrize(
+        argnames=("fetch_result", "expected_uses_docstrings"),
+        argvalues=[
+            pytest.param((None, True), False, id="http-404-absent-returns-false"),
+            pytest.param((None, False), True, id="non-404-error-fails-closed"),
+        ],
+    )
+    def test_file_uses_runtime_docstrings_remote_pr_mode_404_vs_error(
+        self,
+        tmp_path: Path,
+        fetch_result: tuple[str | None, bool],
+        expected_uses_docstrings: bool,
+    ) -> None:
+        """Remote PR mode caches False on HTTP 404 absence and fails closed (True) on non-404 errors."""
+        target_file = tmp_path / "dep.py"
+        cache: dict[Path, bool] = {}
+        github_pr_info = {"repo": "owner/repo", "pr_number": 7, "token": "token"}
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_file_at_ref_with_status",
+            return_value=fetch_result,
+        ) as fetch_mock:
+            first_result = _file_uses_runtime_docstrings(
+                file_path=target_file,
+                cache=cache,
+                changed_set=set(),
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_head_ref="headsha",
+                is_checkout=False,
+            )
+            cached_result = _file_uses_runtime_docstrings(
+                file_path=target_file,
+                cache=cache,
+                changed_set=set(),
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_head_ref="headsha",
+                is_checkout=False,
+            )
+
+        assert first_result is expected_uses_docstrings, (
+            f"remote PR mode with fetch_result={fetch_result!r} must return {expected_uses_docstrings}, "
+            f"got {first_result}"
+        )
+        assert cached_result is expected_uses_docstrings, (
+            f"cached remote PR mode lookup must return {expected_uses_docstrings}, got {cached_result}"
+        )
+        assert cache[target_file.resolve()] is expected_uses_docstrings, (
+            f"cache must store {expected_uses_docstrings} for {target_file.resolve()}, got {cache}"
+        )
+        assert fetch_mock.call_count == 1, (
+            f"second lookup must hit cache without re-fetching, got call_count={fetch_mock.call_count}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("run_results", "expected_commands", "expected_uses_docstrings"),
+        argvalues=[
+            pytest.param(
+                [(True, "def helper() -> int:\n    return 1\n", "")],
+                [["git", "show", "headsha:dep.py"]],
+                False,
+                id="git-show-plain-source",
+            ),
+            pytest.param(
+                [
+                    (False, "", "fatal: path 'dep.py' does not exist in 'headsha'"),
+                    (True, "", ""),
+                ],
+                [
+                    ["git", "show", "headsha:dep.py"],
+                    ["git", "cat-file", "-e", "headsha^{commit}"],
+                ],
+                False,
+                id="git-missing-path-returns-false",
+            ),
+            pytest.param(
+                [
+                    (False, "", "fatal: path 'dep.py' does not exist in 'headsha'"),
+                    (False, "", ""),
+                ],
+                [
+                    ["git", "show", "headsha:dep.py"],
+                    ["git", "cat-file", "-e", "headsha^{commit}"],
+                ],
+                True,
+                id="git-missing-path-with-missing-commit-fails-closed",
+            ),
+            pytest.param(
+                [(False, "", "fatal: bad object headsha\n")],
+                [["git", "show", "headsha:dep.py"]],
+                True,
+                id="git-unexpected-error-fails-closed",
+            ),
+        ],
+    )
+    def test_file_uses_runtime_docstrings_checkout_mode_uses_git_show(
+        self,
+        tmp_path: Path,
+        run_results: list[tuple[bool, str, str]],
+        expected_commands: list[list[str]],
+        expected_uses_docstrings: bool,
+    ) -> None:
+        """Checkout mode reads unchanged dependents via git show without remote HTTP fetches."""
+        target_file = tmp_path / "dep.py"
+        cache: dict[Path, bool] = {}
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                side_effect=run_results,
+            ) as run_cmd_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_file_at_ref_with_status",
+                side_effect=AssertionError(
+                    "checkout mode must not call _fetch_file_at_ref_with_status for unchanged dependents"
+                ),
+            ),
+        ):
+            result = _file_uses_runtime_docstrings(
+                file_path=target_file,
+                cache=cache,
+                changed_set=set(),
+                repo_root=tmp_path,
+                github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+                pr_head_ref="headsha",
+                is_checkout=True,
+            )
+
+        assert result is expected_uses_docstrings, (
+            f"checkout mode git command results {run_results!r} must return {expected_uses_docstrings}, got {result}"
+        )
+        assert cache[target_file.resolve()] is expected_uses_docstrings, (
+            f"checkout mode must cache {expected_uses_docstrings} for {target_file.resolve()}, got {cache}"
+        )
+        actual_commands = [call.kwargs["command"] for call in run_cmd_mock.call_args_list]
+        assert actual_commands == expected_commands, (
+            f"checkout mode must execute {expected_commands}, got {actual_commands}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("head_source", "expected_modified", "expected_new", "expected_runtime_docstring_change"),
+        argvalues=[
+            pytest.param(
+                '"""Old module docs."""\n\n\n'
+                'def helper() -> int:\n    """Old helper docs."""\n    return 1\n\n\n'
+                'def unused_helper() -> int:\n    """Brand new docs."""\n    return 2\n',
+                set(),
+                {"unused_helper"},
+                False,
+                id="new-unused-function-with-docstring",
+            ),
+            pytest.param(
+                '"""Old module docs."""\n\n\ndef helper() -> int:\n    """New helper docs."""\n    return 1\n',
+                {"helper"},
+                set(),
+                False,
+                id="edited-existing-function-docstring",
+            ),
+            pytest.param(
+                '"""New module docs."""\n\n\ndef helper() -> int:\n    """Old helper docs."""\n    return 1\n',
+                set(),
+                set(),
+                True,
+                id="edited-module-leading-docstring",
+            ),
+        ],
+    )
+    def test_external_strip_docstrings_false_scopes_runtime_docstring_change(
+        self,
+        git_repo: Path,
+        head_source: str,
+        expected_modified: set[str],
+        expected_new: set[str],
+        expected_runtime_docstring_change: bool,
+    ) -> None:
+        """External allow_docstring_stripping=False flags module docstring edits without widening function edits."""
+        base_source = '"""Old module docs."""\n\n\ndef helper() -> int:\n    """Old helper docs."""\n    return 1\n'
+        commit_repo_files(repo_path=git_repo, files={"utils.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"utils.py": head_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["utils.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+            allow_docstring_stripping=False,
+        )
+
+        assert classification is not None, (
+            "extracting symbols with allow_docstring_stripping=False must return a SymbolClassification"
+        )
+        assert classification.has_runtime_docstring_change is expected_runtime_docstring_change, (
+            f"expected has_runtime_docstring_change={expected_runtime_docstring_change}, got {classification}"
+        )
+        assert classification.modified_symbols == expected_modified, (
+            f"expected modified_symbols={expected_modified}, got {classification.modified_symbols}"
+        )
+        assert classification.new_symbols == expected_new, (
+            f"expected new_symbols={expected_new}, got {classification.new_symbols}"
+        )
+
 
 class TestPrModeHeadShaMismatch:
     """PR mode must fall back conservatively when head SHA or contents_url ref mismatches."""
@@ -8941,6 +9144,82 @@ class TestPrModeHeadShaMismatch:
             assert any("tests/old/conftest.py" in dep for dep in entry["dependencies"]), (
                 f"conservative fallback dependencies must preserve tests/old/conftest.py, got {entry['dependencies']}"
             )
+
+    def test_removed_file_base_ref_accepted_while_modified_mismatch_rejected(self) -> None:
+        """Removed files with base-SHA contents_url ?ref= pass while mismatched modified files are rejected."""
+        removed_patch = "@@ -1 +0,0 @@\n-old\n"
+        modified_patch = "@@ -1 +1 @@\n-old\n+new\n"
+        accepted_payload = [
+            {
+                "filename": "deleted.py",
+                "status": "removed",
+                "patch": removed_patch,
+                "contents_url": "https://api.github.com/repos/owner/repo/contents/deleted.py?ref=basesha",
+            },
+            {
+                "filename": "utils.py",
+                "status": "modified",
+                "patch": modified_patch,
+                "contents_url": "https://api.github.com/repos/owner/repo/contents/utils.py?ref=headsha",
+            },
+        ]
+        mismatched_payload = [
+            accepted_payload[0],
+            {
+                "filename": "utils.py",
+                "status": "modified",
+                "patch": modified_patch,
+                "contents_url": "https://api.github.com/repos/owner/repo/contents/utils.py?ref=stalesha",
+            },
+        ]
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+            side_effect=[
+                build_pr_files_response(files_payload=accepted_payload),
+                build_pr_files_response(files_payload=accepted_payload),
+                build_pr_files_response(files_payload=mismatched_payload),
+                build_pr_files_response(files_payload=mismatched_payload),
+            ],
+        ):
+            accepted_diffs, accepted_statuses = _prefetch_pr_diffs(
+                repo="owner/repo",
+                pr_number=7,
+                expected_head_sha="headsha",
+            )
+            removed_diff = get_pr_file_diff(
+                repo="owner/repo",
+                pr_number=7,
+                file_path="deleted.py",
+                expected_head_sha="headsha",
+            )
+            rejected_prefetch = _prefetch_pr_diffs(
+                repo="owner/repo",
+                pr_number=7,
+                expected_head_sha="headsha",
+            )
+            rejected_diff = get_pr_file_diff(
+                repo="owner/repo",
+                pr_number=7,
+                file_path="utils.py",
+                expected_head_sha="headsha",
+            )
+
+        assert accepted_diffs == {"deleted.py": removed_patch, "utils.py": modified_patch}, (
+            f"_prefetch_pr_diffs must accept removed file with base-SHA ref, got {accepted_diffs}"
+        )
+        assert accepted_statuses == {"deleted.py": "removed", "utils.py": "modified"}, (
+            f"_prefetch_pr_diffs must preserve statuses for removed and modified files, got {accepted_statuses}"
+        )
+        assert removed_diff == removed_patch, (
+            f"get_pr_file_diff must accept removed file with base-SHA ref, got {removed_diff!r}"
+        )
+        assert rejected_prefetch == (None, None), (
+            f"_prefetch_pr_diffs must reject modified file with mismatched ref, got {rejected_prefetch}"
+        )
+        assert rejected_diff is None, (
+            f"get_pr_file_diff must reject modified file with mismatched ref, got {rejected_diff!r}"
+        )
 
 
 class TestAstEquivalenceAndConftestEdgeCases:
