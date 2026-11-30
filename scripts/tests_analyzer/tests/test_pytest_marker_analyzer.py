@@ -13,6 +13,7 @@ import difflib
 import json
 import textwrap
 from pathlib import Path
+from subprocess import run as subprocess_run
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -45,6 +46,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _extract_modified_items_from_conftest,
     _extract_modified_symbols,
     _fetch_old_file_source,
+    _format_repo_relative_path,
     _get_modified_function_names,
     _is_fixture_decorator_standalone,
     _iter_diff_statements,
@@ -53,6 +55,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _parse_diff_for_functions,
     _prefetch_pr_diffs,
     _read_new_file_source,
+    _resolve_local_head_sha,
     get_pr_file_diff,
     main,
     run_github_mode,
@@ -88,7 +91,7 @@ def isolated_revision_cache() -> Iterator[None]:
 @pytest.fixture()
 def git_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Initialize a clean temporary git repository on branch main."""
-    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR"):
         monkeypatch.delenv(name=variable, raising=False)
     return init_git_repo(repo_path=tmp_path)
 
@@ -5519,11 +5522,11 @@ class TestRenamedFileHandling:
         assert result.modified_symbols == set(), "Renamed file should have no modified symbols"
         assert result.new_symbols == set(), "Renamed file with no content changes should have no new symbols"
 
-    def test_extract_modified_items_from_conftest_renamed_returns_empty(self, tmp_path: Path) -> None:
-        """Renamed conftest.py should not flag any fixtures or functions as modified."""
+    def test_extract_modified_items_from_conftest_renamed_returns_none_tuple(self, tmp_path: Path) -> None:
+        """Renamed conftest.py should return (None, None) because moving changes directory scope."""
         conftest = tmp_path / "conftest.py"
         conftest.write_text(
-            textwrap.dedent("""\
+            data=textwrap.dedent("""\
             import pytest
 
             @pytest.fixture()
@@ -5536,7 +5539,8 @@ class TestRenamedFileHandling:
 
             def helper():
                 pass
-        """)
+        """),
+            encoding="utf-8",
         )
 
         modified_fixtures, modified_functions = _extract_modified_items_from_conftest(
@@ -5547,8 +5551,10 @@ class TestRenamedFileHandling:
             file_status="renamed",
         )
 
-        assert modified_fixtures == set(), "Renamed conftest should not flag any fixtures"
-        assert modified_functions == set(), "Renamed conftest should not flag any functions"
+        assert (modified_fixtures, modified_functions) == (None, None), (
+            f"Renamed conftest must return (None, None) because directory scope changed, "
+            f"got {(modified_fixtures, modified_functions)}"
+        )
 
 
 class TestImportVisitorTypeChecking:
@@ -8631,4 +8637,813 @@ class TestPrModeHeadShaMismatch:
 
         assert result.should_run_tests is True, (
             f"PR head SHA mismatch on {changed_filename} must fall back conservatively and run affected tests"
+        )
+
+
+class TestAstEquivalenceAndConftestEdgeCases:
+    """Regression tests for AST equivalence, docstring sensitivity, and conftest edge cases."""
+
+    def test_local_mode_pins_head_sha_once_across_git_diff_and_git_show(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        git_repo: Path,
+    ) -> None:
+        """Local mode resolves HEAD SHA once and uses it instead of HEAD across git diff and git show."""
+        analyzer, _ = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source="def helper() -> int:\n    return 1\n",
+            new_utils_source="def helper() -> int:\n    return 2\n",
+            test_source=(
+                "import pytest\n"
+                "from utils import helper\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_helper():\n"
+                "    assert helper() == 1\n"
+            ),
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+        )
+        _, head_stdout, _ = run_command(
+            command=["git", "rev-parse", "HEAD"],
+            cwd=git_repo,
+            check=True,
+            verify_stderr=False,
+        )
+        expected_sha = head_stdout.strip()
+        monkeypatch.chdir(git_repo)
+        args = argparse.Namespace(markers="smoke", base="main", files=None)
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.MarkerTestAnalyzer",
+                return_value=analyzer,
+            ),
+            patch.object(target=analyzer, attribute="discover_marked_tests"),
+            patch.object(target=analyzer, attribute="analyze_dependencies"),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._resolve_local_head_sha",
+                wraps=_resolve_local_head_sha,
+            ) as mock_resolve_head,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.subprocess.run",
+                wraps=subprocess_run,
+            ) as mock_subprocess_run,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                wraps=run_command,
+            ) as mock_run_command,
+        ):
+            result, exit_code = run_local_mode(args=args)
+
+        assert exit_code == 0, f"run_local_mode must exit 0, got {exit_code}"
+        assert result is not None and result.should_run_tests is True, (
+            f"modified helper must trigger dependent test in local mode, got {result}"
+        )
+        assert mock_resolve_head.call_count == 1, (
+            f"_resolve_local_head_sha must be called once in local mode, got {mock_resolve_head.call_count}"
+        )
+
+        diff_commands = [
+            call.args[0]
+            for call in mock_subprocess_run.call_args_list
+            if call.args and isinstance(call.args[0], list) and call.args[0][:2] == ["git", "diff"]
+        ]
+        assert len(diff_commands) >= 2, f"expected git diff calls for changed files and file diff, got {diff_commands}"
+        for command in diff_commands:
+            assert f"main...{expected_sha}" in command, f"git diff must use pinned SHA {expected_sha}, got {command}"
+            assert all("HEAD" not in argument for argument in command), (
+                f"git diff must not pass literal HEAD when pinned SHA is available, got {command}"
+            )
+
+        show_commands = [
+            call.kwargs["command"]
+            for call in mock_run_command.call_args_list
+            if call.kwargs.get("command", [])[:2] == ["git", "show"]
+        ]
+        assert show_commands, f"expected at least one git show invocation, got {mock_run_command.call_args_list}"
+        for command in show_commands:
+            assert command[2].startswith(f"{expected_sha}:"), (
+                f"git show must read pinned SHA {expected_sha}, got {command}"
+            )
+            assert not command[2].startswith("HEAD:"), (
+                f"git show must not pass literal HEAD when pinned SHA is available, got {command}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("new_utils_source", "expected_should_run"),
+        argvalues=[
+            pytest.param(
+                'def helper():\n    """New."""\n    return 1\n\nDOCS = helper.__doc__\n',
+                True,
+                id="function-docstring-change-triggers-docs-importer",
+            ),
+            pytest.param(
+                'def helper():\n    """Old."""\n    # comment only\n    return 1\n\nDOCS = helper.__doc__\n',
+                False,
+                id="comment-only-edit-skips-docs-importer",
+            ),
+        ],
+    )
+    def test_runtime_function_docstring_read_in_same_module(
+        self,
+        git_repo: Path,
+        new_utils_source: str,
+        expected_should_run: bool,
+    ) -> None:
+        """Changing helper.__doc__ triggers tests importing DOCS; comment-only edits skip."""
+        old_utils_source = 'def helper():\n    """Old."""\n    return 1\n\nDOCS = helper.__doc__\n'
+        test_source = (
+            "import pytest\n"
+            "from utils import DOCS\n\n"
+            "@pytest.mark.smoke\n"
+            "def test_helper():\n"
+            '    assert DOCS == "Old."\n'
+        )
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"DOCS"},
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is expected_should_run, (
+            f"expected should_run_tests={expected_should_run} for DOCS-only importer, got {result.should_run_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="added_default",
+        argvalues=[
+            pytest.param("trigger[0]", id="subscript-default"),
+            pytest.param("obj.attr", id="attribute-default"),
+            pytest.param("a | b", id="bitor-default"),
+            pytest.param("{trigger}", id="set-non-constant-default"),
+            pytest.param("{trigger: 1}", id="dict-non-constant-key-default"),
+        ],
+    )
+    def test_inserting_impure_default_function_before_helper_keeps_helper_modified(
+        self,
+        git_repo: Path,
+        added_default: str,
+    ) -> None:
+        """Inserting a function with an impure default keeps a subsequent helper modified."""
+        base_source = textwrap.dedent("""\
+            settings = [1, 2]
+            trigger = [10]
+            obj = object()
+            a = 1
+            b = 2
+
+
+            def helper(value=tuple(settings)):
+                \"\"\"Old.\"\"\"
+                return value
+        """)
+        head_source = textwrap.dedent(f"""\
+            settings = [1, 2]
+            trigger = [10]
+            obj = object()
+            a = 1
+            b = 2
+
+
+            def added(value={added_default}):
+                return value
+
+
+            def helper(value=tuple(settings)):
+                \"\"\"New.\"\"\"
+                return value
+        """)
+        commit_repo_files(repo_path=git_repo, files={"utils.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"utils.py": head_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["utils.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, (
+            f"classification must not be None when inserting added(value={added_default}) before helper"
+        )
+        assert "helper" in classification.modified_symbols, (
+            f"helper must remain in modified_symbols when added(value={added_default}) precedes it, "
+            f"got {classification.modified_symbols}"
+        )
+
+    def test_removed_conftest_with_pytest_plugins_flags_in_scope_and_skips_sibling(self, git_repo: Path) -> None:
+        """Removed conftest.py not in marked_test.dependencies flags in-scope tests and skips siblings."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "tests/pkg_a/conftest.py": 'pytest_plugins = ["some_plugin"]\n',
+                "tests/pkg_a/test_in_scope.py": (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_in_scope():\n    assert True\n"
+                ),
+                "tests/pkg_b/test_sibling.py": (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_sibling():\n    assert True\n"
+                ),
+            },
+            message="base",
+        )
+        removed_conftest = remove_repo_file_on_branch(
+            repo_path=git_repo,
+            relative_path="tests/pkg_a/conftest.py",
+        )
+        assert not removed_conftest.exists(), f"removed conftest must not exist on disk: {removed_conftest}"
+
+        in_scope_test = base_paths["tests/pkg_a/test_in_scope.py"].resolve()
+        sibling_test = base_paths["tests/pkg_b/test_sibling.py"].resolve()
+
+        in_scope_analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        in_scope_analyzer.marked_tests = {
+            "tests/pkg_a/test_in_scope.py::test_in_scope": MarkedTest(
+                file_path=in_scope_test,
+                test_name="test_in_scope",
+                node_id="tests/pkg_a/test_in_scope.py::test_in_scope",
+                dependencies=set(),
+                fixtures=set(),
+            )
+        }
+        in_scope_result = in_scope_analyzer.analyze_impact(changed_files=[removed_conftest])
+
+        sibling_analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        sibling_analyzer.marked_tests = {
+            "tests/pkg_b/test_sibling.py::test_sibling": MarkedTest(
+                file_path=sibling_test,
+                test_name="test_sibling",
+                node_id="tests/pkg_b/test_sibling.py::test_sibling",
+                dependencies=set(),
+                fixtures=set(),
+            )
+        }
+        sibling_result = sibling_analyzer.analyze_impact(changed_files=[removed_conftest])
+
+        assert in_scope_result.should_run_tests is True, (
+            "removed conftest.py declaring pytest_plugins must trigger tests in its former directory scope"
+        )
+        assert sibling_result.should_run_tests is False, (
+            "removed conftest.py must not trigger tests in a sibling directory outside its former scope"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="working_subdir",
+        argvalues=[
+            pytest.param(None, id="from-repo-root"),
+            pytest.param("tests", id="from-tests-subdir"),
+        ],
+    )
+    def test_renamed_conftest_in_pr_flags_previous_and_destination_scopes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        working_subdir: str | None,
+    ) -> None:
+        """Renamed conftest.py in PR files flags tests in both previous and destination directories."""
+        prev_test = tmp_path / "tests" / "prev" / "test_prev.py"
+        dest_test = tmp_path / "tests" / "dest" / "test_dest.py"
+        other_test = tmp_path / "tests" / "other" / "test_other.py"
+        dest_conftest = tmp_path / "tests" / "dest" / "conftest.py"
+        for file_path, content in (
+            (prev_test, "def test_prev():\n    assert True\n"),
+            (dest_test, "def test_dest():\n    assert True\n"),
+            (other_test, "def test_other():\n    assert True\n"),
+            (dest_conftest, "import pytest\n\n@pytest.fixture()\ndef moved_fix():\n    return 1\n"),
+        ):
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(data=content, encoding="utf-8")
+
+        if working_subdir is not None:
+            monkeypatch.chdir(tmp_path / working_subdir)
+
+        analyzer = MarkerTestAnalyzer(
+            marker_expression="smoke",
+            repo_root=tmp_path,
+            base_branch="main",
+            github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+        )
+        prev_node_id = "tests/prev/test_prev.py::test_prev"
+        dest_node_id = "tests/dest/test_dest.py::test_dest"
+        other_node_id = "tests/other/test_other.py::test_other"
+        analyzer.marked_tests = {
+            prev_node_id: MarkedTest(
+                file_path=prev_test.resolve(),
+                test_name="test_prev",
+                node_id=prev_node_id,
+                dependencies=set(),
+                fixtures=set(),
+            ),
+            dest_node_id: MarkedTest(
+                file_path=dest_test.resolve(),
+                test_name="test_dest",
+                node_id=dest_node_id,
+                dependencies=set(),
+                fixtures=set(),
+            ),
+            other_node_id: MarkedTest(
+                file_path=other_test.resolve(),
+                test_name="test_other",
+                node_id=other_node_id,
+                dependencies=set(),
+                fixtures=set(),
+            ),
+        }
+        pr_response = build_pr_files_response(
+            files_payload=[
+                {
+                    "filename": "tests/dest/conftest.py",
+                    "previous_filename": "tests/prev/conftest.py",
+                    "status": "renamed",
+                    "patch": "",
+                    "contents_url": (
+                        "https://api.github.com/repos/owner/repo/contents/tests/dest/conftest.py?ref=headsha"
+                    ),
+                }
+            ]
+        )
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
+                return_value="headsha",
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                return_value=pr_response,
+            ),
+        ):
+            result = analyzer.analyze_impact(changed_files=[dest_conftest])
+
+        affected_node_ids = {entry["node_id"] for entry in result.affected_tests}
+        assert result.should_run_tests is True, "renamed conftest.py must trigger affected tests"
+        assert prev_node_id in affected_node_ids, (
+            f"test in previous conftest directory must be flagged, got {affected_node_ids}"
+        )
+        assert dest_node_id in affected_node_ids, (
+            f"test in destination conftest directory must be flagged, got {affected_node_ids}"
+        )
+        assert other_node_id not in affected_node_ids, (
+            f"test outside both previous and destination directories must not be flagged, got {affected_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="new_source",
+        argvalues=[
+            pytest.param(None, id="unreadable-none-source"),
+            pytest.param("def broken(:\n    pass\n", id="syntax-invalid-source"),
+        ],
+    )
+    def test_added_conftest_unreadable_or_syntax_invalid_returns_none_tuple(
+        self,
+        tmp_path: Path,
+        new_source: str | None,
+    ) -> None:
+        """Added conftest.py with None or syntax-invalid source returns (None, None)."""
+        conftest = tmp_path / "conftest.py"
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+            return_value=new_source,
+        ):
+            modified_items = _extract_modified_items_from_conftest(
+                changed_file=conftest,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+                file_status="added",
+            )
+
+        assert modified_items == (None, None), (
+            f"added conftest with new_source={new_source!r} must return (None, None), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("new_source", "expected_items"),
+        argvalues=[
+            pytest.param("def pytest_configure(config):\n    pass\n", (None, None), id="pytest-hook-added"),
+            pytest.param(
+                "import pytest\n\n@pytest.fixture()\ndef unused_fixture():\n    return 1\n",
+                (set(), set()),
+                id="unused-fixture-added",
+            ),
+        ],
+    )
+    def test_added_conftest_pytest_hook_vs_unused_fixture(
+        self,
+        tmp_path: Path,
+        new_source: str,
+        expected_items: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Added conftest.py with pytest_configure returns (None, None); unused fixture returns empty sets."""
+        conftest = tmp_path / "conftest.py"
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+            return_value=new_source,
+        ):
+            modified_items = _extract_modified_items_from_conftest(
+                changed_file=conftest,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+                file_status="added",
+            )
+
+        assert modified_items == expected_items, f"added conftest expected {expected_items}, got {modified_items}"
+
+    @pytest.mark.parametrize(
+        argnames=("edited_body_replacement", "expected_items"),
+        argvalues=[
+            pytest.param(("return 1", "return 2"), (None, None), id="transitive-autouse-leaf-modified"),
+            pytest.param(("return 10", "return 20"), ({"unrelated"}, set()), id="unrelated-fixture-modified"),
+        ],
+    )
+    def test_transitive_autouse_dependency_chain(
+        self,
+        git_repo: Path,
+        edited_body_replacement: tuple[str, str],
+        expected_items: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Transitive autouse chain returns (None, None); unrelated fixture outside chain returns itself."""
+        old_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def setup(middle):
+                return middle
+
+
+            @pytest.fixture()
+            def middle(leaf):
+                return leaf
+
+
+            @pytest.fixture()
+            def leaf():
+                return 1
+
+
+            @pytest.fixture()
+            def unrelated():
+                return 10
+        """)
+        old_snippet, new_snippet = edited_body_replacement
+        new_source = old_source.replace(old_snippet, new_snippet, 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == expected_items, (
+            f"expected {expected_items} for replacement {edited_body_replacement}, got {modified_items}"
+        )
+
+    def test_pr_changed_file_list_mismatch_adds_new_file_and_forces_file_level(self, tmp_path: Path) -> None:
+        """Newly pushed file in pr_file_statuses forces file-level tracking for conftest hooks."""
+        unrelated_file = tmp_path / "unrelated.py"
+        utils_file = tmp_path / "utils.py"
+        conftest_file = tmp_path / "tests" / "conftest.py"
+        test_file = tmp_path / "tests" / "test_sample.py"
+        for file_path, content in (
+            (unrelated_file, "VALUE = 1\n"),
+            (utils_file, "def configure():\n    return 1\n"),
+            (conftest_file, "from utils import configure\n\ndef pytest_configure(config):\n    configure()\n"),
+            (test_file, "def test_sample():\n    assert True\n"),
+        ):
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(data=content, encoding="utf-8")
+
+        analyzer = MarkerTestAnalyzer(
+            marker_expression="smoke",
+            repo_root=tmp_path,
+            base_branch="main",
+            github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+        )
+        node_id = "tests/test_sample.py::test_sample"
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_file.resolve(),
+                test_name="test_sample",
+                node_id=node_id,
+                dependencies={conftest_file.resolve(), utils_file.resolve()},
+                fixtures=set(),
+                symbol_imports={},
+            )
+        }
+        analyzer.conftest_symbol_imports = {conftest_file.resolve(): {utils_file.resolve(): {"configure"}}}
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
+                return_value="headsha",
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
+                return_value=(
+                    {
+                        "unrelated.py": "@@ -1 +1 @@\n-VALUE = 1\n+VALUE = 2\n",
+                        "utils.py": "@@ -1 +1 @@\n-# old\n+# new\n",
+                    },
+                    {"unrelated.py": "modified", "utils.py": "modified"},
+                ),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._extract_modified_symbols",
+                side_effect=AssertionError("_extract_modified_symbols must not run when PR file list mismatches"),
+            ),
+        ):
+            result = analyzer.analyze_impact(changed_files=[unrelated_file])
+
+        assert result.should_run_tests is True, (
+            "PR file-list mismatch must add the newly pushed file and force file-level tracking for dependent tests"
+        )
+        affected_node_ids = {entry["node_id"] for entry in result.affected_tests}
+        assert node_id in affected_node_ids, (
+            f"test depending on utils.py via conftest pytest_configure must be flagged, got {affected_node_ids}"
+        )
+
+    def test_force_file_level_flags_conftest_named_import_used_in_pytest_configure(self, tmp_path: Path) -> None:
+        """force_file_level=True flags tests when conftest calls named import in pytest_configure."""
+        utils_file = tmp_path / "utils.py"
+        conftest_file = tmp_path / "tests" / "conftest.py"
+        test_file = tmp_path / "tests" / "test_sample.py"
+        for file_path, content in (
+            (utils_file, "def configure():\n    return 1\n"),
+            (conftest_file, "from utils import configure\n\ndef pytest_configure(config):\n    configure()\n"),
+            (test_file, "def test_sample():\n    assert True\n"),
+        ):
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(data=content, encoding="utf-8")
+
+        node_id = "tests/test_sample.py::test_sample"
+        marked_test = MarkedTest(
+            file_path=test_file.resolve(),
+            test_name="test_sample",
+            node_id=node_id,
+            dependencies={conftest_file.resolve(), utils_file.resolve()},
+            fixtures=set(),
+            symbol_imports={},
+        )
+
+        impact = _check_test_impact(
+            node_id=node_id,
+            marked_test=marked_test,
+            changed_set={utils_file.resolve()},
+            modified_symbols_cache={utils_file.resolve(): None},
+            conftest_modified_items_cache={},
+            conftest_symbol_imports={conftest_file.resolve(): {utils_file.resolve(): {"configure"}}},
+            conftest_opaque_deps={},
+            fixtures_dict={},
+            base_branch="main",
+            repo_root=tmp_path.resolve(),
+            github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+            force_file_level=True,
+        )
+
+        assert impact is not None, (
+            "force_file_level=True must flag tests whose conftest calls a named import in pytest_configure"
+        )
+        assert impact["node_id"] == node_id, f"expected node_id {node_id}, got {impact['node_id']}"
+
+    def test_committed_external_symlink_formats_lexically_in_changed_files(
+        self,
+        tmp_path_factory: pytest.TempPathFactory,
+        git_repo: Path,
+    ) -> None:
+        """Committed symlink pointing outside repo_root formats lexically without ValueError."""
+        external_dir = tmp_path_factory.mktemp("external_symlink_target")
+        external_file = external_dir / "outside.py"
+        external_file.write_text(data="VALUE = 1\n", encoding="utf-8")
+
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={"tests/test_sample.py": "def test_sample():\n    assert True\n"},
+            message="base",
+        )
+        run_command(command=["git", "checkout", "-qb", "feature"], cwd=git_repo, check=True, verify_stderr=False)
+        symlink_path = git_repo / "ext_link.py"
+        symlink_path.symlink_to(target=external_file)
+        run_command(command=["git", "add", "ext_link.py"], cwd=git_repo, check=True, verify_stderr=False)
+        run_command(
+            command=["git", "commit", "-qm", "add external symlink"], cwd=git_repo, check=True, verify_stderr=False
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        node_id = "tests/test_sample.py::test_sample"
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_sample.py"].resolve(),
+                test_name="test_sample",
+                node_id=node_id,
+                dependencies=set(),
+                fixtures=set(),
+            )
+        }
+
+        result = analyzer.analyze_impact(changed_files=[symlink_path])
+
+        assert result.changed_files == ["ext_link.py"], (
+            f"external symlink must format lexically as ['ext_link.py'], got {result.changed_files}"
+        )
+
+    def test_run_github_mode_checkout_uses_run_command_timeout_60_and_continues_on_nonzero(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """--checkout fetches base branch via run_command(timeout=60) and survives failure."""
+        expected_result = MagicMock()
+        mock_analyzer = MagicMock()
+        mock_analyzer.marked_tests = {"tests/test_sample.py::test_sample": MagicMock()}
+        mock_analyzer.analyze_impact.return_value = expected_result
+
+        args = argparse.Namespace(
+            repo="org/repo",
+            pr=42,
+            github_token="fake-token",
+            checkout=True,
+            workdir=tmp_path,
+            work_dir=None,
+            markers="smoke",
+        )
+
+        with (
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.cleanup_temp_dir"),
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.checkout_pr"),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_changed_files",
+                return_value=["some_file.py"],
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_info",
+                return_value={"base_ref": "main", "head_ref": "feature-branch"},
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                return_value=(False, "", "fatal: couldn't find remote ref main"),
+            ) as mock_run_command,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.MarkerTestAnalyzer",
+                return_value=mock_analyzer,
+            ),
+        ):
+            result, exit_code = run_github_mode(args=args)
+
+        assert exit_code == 0, f"run_github_mode must continue cleanly after fetch failure, got exit code {exit_code}"
+        assert result is expected_result, f"run_github_mode must return analyzer result, got {result}"
+        assert mock_run_command.call_count == 1, (
+            f"run_command must be called once for base branch fetch, got {mock_run_command.call_count}"
+        )
+        fetch_kwargs = mock_run_command.call_args.kwargs
+        assert fetch_kwargs["command"] == ["git", "-C", str(tmp_path.resolve()), "fetch", "origin", "main:main"], (
+            f"unexpected git fetch command: {fetch_kwargs['command']}"
+        )
+        assert fetch_kwargs["timeout"] == 60, (
+            f"base branch fetch must pass timeout=60 to run_command, got {fetch_kwargs.get('timeout')}"
+        )
+        assert fetch_kwargs["check"] is False, (
+            f"base branch fetch must pass check=False so non-zero exit does not abort, got {fetch_kwargs.get('check')}"
+        )
+        assert mock_analyzer.analyze_impact.call_count == 1, (
+            f"analyze_impact must still run after fetch failure, got {mock_analyzer.analyze_impact.call_count}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_source", "new_source"),
+        argvalues=[
+            pytest.param(
+                "import pytest\n\n@pytest.fixture()\ndef keep_fixture():\n    return 1\n",
+                (
+                    "import pytest\n\n"
+                    "@pytest.fixture()\n"
+                    "def keep_fixture():\n"
+                    "    return 1\n\n"
+                    "def pytest_configure(config):\n"
+                    "    pass\n"
+                ),
+                id="added-pytest-configure",
+            ),
+            pytest.param(
+                "def pytest_configure(config):\n    return 1\n",
+                "def pytest_configure(config):\n    return 2\n",
+                id="edited-pytest-configure",
+            ),
+        ],
+    )
+    def test_local_mode_adding_or_editing_pytest_configure_returns_none_tuple(
+        self,
+        git_repo: Path,
+        old_source: str,
+        new_source: str,
+    ) -> None:
+        """Local mode (file_status=None) adding or editing pytest_configure in conftest.py returns (None, None)."""
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"adding or editing pytest_configure in local mode must return (None, None), got {modified_items}"
+        )
+
+    def test_transitive_autouse_dependency_through_top_level_constant_returns_none_tuple(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Transitive autouse fixture dependency through a top-level constant returns (None, None)."""
+        old_source = textwrap.dedent("""\
+            import pytest
+
+
+            def leaf_fn():
+                return 1
+
+
+            CONFIG = [leaf_fn]
+
+
+            @pytest.fixture(autouse=True)
+            def setup():
+                return CONFIG
+        """)
+        new_source = old_source.replace("return 1", "return 2")
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"modifying leaf_fn referenced via top-level constant CONFIG from autouse fixture "
+            f"must return (None, None), got {modified_items}"
+        )
+
+    def test_adding_docstringless_helper_with_runtime_doc_read_keeps_docstring_flag_false(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Adding a docstring-less helper when a module reads __doc__ leaves has_runtime_docstring_change False."""
+        base_source = 'def helper():\n    """Keep."""\n    return 1\n\nDOCS = helper.__doc__\n'
+        head_source = (
+            'def helper():\n    """Keep."""\n    return 1\n\nDOCS = helper.__doc__\n\n'
+            "def extra_helper():\n    return 2\n"
+        )
+        commit_repo_files(repo_path=git_repo, files={"utils.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"utils.py": head_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["utils.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, "adding a docstring-less helper must produce a SymbolClassification"
+        assert classification.has_runtime_docstring_change is False, (
+            "adding a docstring-less helper when __doc__ is read at runtime must not set "
+            f"has_runtime_docstring_change=True, got {classification}"
+        )
+        assert classification.new_symbols == {"extra_helper"}, (
+            f"expected extra_helper to be classified as a new symbol, got {classification.new_symbols}"
+        )
+
+    def test_path_traversal_rejected_by_read_new_source_and_format_relative_path(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Path traversal outside repo_root is rejected by _read_new_file_source and not formatted relatively."""
+        traversal_path = tmp_path / ".." / ".." / "etc" / "passwd"
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+            side_effect=AssertionError("git show must not run for paths escaping repo_root"),
+        ):
+            source = _read_new_file_source(
+                file_path=traversal_path,
+                repo_root=tmp_path,
+                github_pr_info=None,
+                pr_head_ref=None,
+            )
+
+        formatted = _format_repo_relative_path(file_path=traversal_path, repo_root=tmp_path)
+
+        assert source is None, f"path traversal {traversal_path} must be rejected with None, got {source!r}"
+        assert formatted != "../../etc/passwd", (
+            f"path traversal must not produce '../../etc/passwd' from _format_repo_relative_path, got {formatted!r}"
+        )
+        assert formatted == traversal_path.as_posix(), (
+            f"path traversal must fall back to full path {traversal_path.as_posix()!r}, got {formatted!r}"
         )

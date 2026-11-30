@@ -364,6 +364,7 @@ def _prefetch_pr_diffs(
     pr_number: int,
     token: str | None = None,
     expected_head_sha: str | None = None,
+    previous_filenames_out: dict[str, str] | None = None,
 ) -> tuple[dict[str, str] | None, dict[str, str] | None]:
     """Pre-fetch all file diffs and statuses from a PR in a single paginated API call.
 
@@ -376,6 +377,9 @@ def _prefetch_pr_diffs(
         token: Optional GitHub token for authentication.
         expected_head_sha: Optional PR head SHA that every returned file's
             ``contents_url`` ``ref`` query parameter must match when present.
+        previous_filenames_out: Optional dictionary populated in place with
+            ``{filename: previous_filename}`` entries for files with
+            ``status == "renamed"``.
 
     Returns:
         Tuple of ``(diffs, statuses)`` where ``diffs`` maps file path to unified
@@ -425,11 +429,18 @@ def _prefetch_pr_diffs(
                                     "patch_ref": patch_ref,
                                 },
                             )
+                            if previous_filenames_out is not None:
+                                previous_filenames_out.clear()
                             return None, None
                     patch = file_data.get("patch", "")
                     if patch:
                         diffs[filename] = patch
-                    statuses[filename] = file_data.get("status", "modified")
+                    status = file_data.get("status", "modified")
+                    statuses[filename] = status
+                    if previous_filenames_out is not None and status == "renamed":
+                        previous_filename = file_data.get("previous_filename")
+                        if isinstance(previous_filename, str) and previous_filename:
+                            previous_filenames_out[filename] = previous_filename
 
                 if len(files) < per_page:
                     break
@@ -796,11 +807,12 @@ class SymbolClassification:
     to file-level dependency tracking.
     """
     has_runtime_docstring_change: bool = False
-    """True when a runtime-observable leading module docstring changed.
+    """True when a runtime-observable leading docstring (module, class, or function) changed.
 
     Indicates that the module or a dependent module may read docstrings at
-    runtime and the module's leading docstring changed, so callers must fall
-    back to file-level impact tracking even when no named symbol changed.
+    runtime and a leading docstring (module, class, or function) changed, so
+    callers must fall back to file-level impact tracking even when no named
+    symbol changed.
     """
 
 
@@ -1431,22 +1443,149 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
     )
 
 
-_OLD_REVISION_CACHE: dict[tuple[str, str, int, str], str | None] = {}
+_OLD_REVISION_CACHE: dict[tuple[str, str, int, str, str], str | None] = {}
 
 
-def _resolve_git_merge_base(base_branch: str, repo_root: Path) -> str | None:
-    """Return the local merge base of ``base_branch`` and ``HEAD``.
+def _repo_relative_path(file_path: Path, repo_root: Path) -> Path | None:
+    """Return ``file_path`` relative to ``repo_root`` without dereferencing symlinks.
+
+    Normalizes ``..`` segments lexically via ``os.path.normpath`` before
+    checking containment against both the lexically normalized ``repo_root``
+    and ``repo_root.resolve()``, falling back to ``file_path.resolve()`` only
+    when lexical containment fails.  Rejects any candidate whose relative path
+    still contains ``".."`` segments.
+
+    Args:
+        file_path: Relative or absolute file path.
+        repo_root: Repository root path.
+
+    Returns:
+        Relative ``Path`` within ``repo_root``, or ``None`` when ``file_path``
+        lies outside ``repo_root``.
+    """
+    resolved_root = repo_root.resolve()
+    norm_repo_root = Path(os.path.normpath(repo_root if repo_root.is_absolute() else Path.cwd().resolve() / repo_root))
+    candidate = (
+        Path(os.path.normpath(file_path))
+        if file_path.is_absolute()
+        else Path(os.path.normpath(Path.cwd().resolve() / file_path))
+    )
+    for root_candidate in (norm_repo_root, resolved_root):
+        if candidate.is_relative_to(root_candidate):
+            relative_path = candidate.relative_to(root_candidate)
+            if ".." not in relative_path.parts:
+                return relative_path
+    resolved_file = file_path.resolve()
+    if resolved_file.is_relative_to(resolved_root):
+        relative_path = resolved_file.relative_to(resolved_root)
+        if ".." not in relative_path.parts:
+            return relative_path
+    return None
+
+
+def _format_repo_relative_path(file_path: Path, repo_root: Path) -> str:
+    """Format a file path relative to ``repo_root`` lexically without crashing.
+
+    Preserves symlink paths lexically (matching Git paths) instead of
+    dereferencing symlinks that may point outside ``repo_root``.
+
+    Args:
+        file_path: File path to format.
+        repo_root: Repository root path.
+
+    Returns:
+        POSIX-formatted path relative to ``repo_root``, or
+        ``file_path.as_posix()`` when ``file_path`` lies outside ``repo_root``.
+    """
+    relative_path = _repo_relative_path(file_path=file_path, repo_root=repo_root)
+    if relative_path is not None:
+        return relative_path.as_posix()
+    return file_path.as_posix()
+
+
+def _normalize_repo_path(file_path: Path, repo_root: Path) -> Path:
+    """Normalize a repository path while preserving lexical symlink paths.
+
+    Args:
+        file_path: Relative or absolute file path.
+        repo_root: Repository root path.
+
+    Returns:
+        Path anchored lexically under ``repo_root`` when ``file_path`` is a
+        symlink or traverses a symlink pointing outside ``repo_root``,
+        otherwise the resolved path.
+    """
+    resolved_root = repo_root.resolve()
+    if not file_path.is_absolute():
+        cwd_candidate = Path(os.path.normpath(Path.cwd().resolve() / file_path))
+        candidate = (
+            cwd_candidate
+            if cwd_candidate.is_relative_to(resolved_root)
+            else Path(os.path.normpath(resolved_root / file_path))
+        )
+    else:
+        candidate = Path(os.path.normpath(file_path))
+    relative_lexical = _repo_relative_path(file_path=candidate, repo_root=repo_root)
+    if relative_lexical is not None:
+        if candidate.is_symlink() or not candidate.resolve().is_relative_to(resolved_root):
+            return resolved_root / relative_lexical
+        return candidate.resolve()
+    return file_path.resolve() if file_path.is_absolute() else candidate.resolve()
+
+
+def _resolve_local_head_sha(repo_root: Path) -> str | None:
+    """Resolve the local repository's current ``HEAD`` commit SHA.
+
+    Args:
+        repo_root: Repository root path.
+
+    Returns:
+        Stripped commit SHA string, or ``None`` when ``HEAD`` cannot be
+        resolved.
+    """
+    try:
+        succeeded, stdout, stderr = run_command(
+            command=["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            timeout=10,
+            check=False,
+            verify_stderr=False,
+            log_errors=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.warning(
+            msg="Failed to resolve local HEAD commit SHA",
+            extra={"repo_root": str(repo_root), "error": str(exc)},
+        )
+        return None
+    if not succeeded:
+        logger.warning(
+            msg="git rev-parse HEAD failed",
+            extra={"repo_root": str(repo_root), "stderr": stderr.strip()},
+        )
+        return None
+    return stdout.strip() or None
+
+
+def _resolve_git_merge_base(
+    base_branch: str,
+    repo_root: Path,
+    local_head_ref: str | None = None,
+) -> str | None:
+    """Return the local merge base of ``base_branch`` and ``target_ref``.
 
     Args:
         base_branch: Base branch or ref to compare against.
         repo_root: Repository root path.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
         Merge-base commit SHA, or ``None`` when git cannot resolve it.
     """
+    target_ref = local_head_ref or "HEAD"
     try:
         result = subprocess.run(
-            ["git", "merge-base", base_branch, "HEAD"],
+            ["git", "merge-base", base_branch, target_ref],
             capture_output=True,
             text=True,
             cwd=repo_root,
@@ -1519,6 +1658,7 @@ def _resolve_old_revision(
     repo_root: Path,
     github_pr_info: dict[str, Any] | None,
     pr_head_ref: str | None = None,
+    local_head_ref: str | None = None,
 ) -> str | None:
     """Resolve the revision the changed-file diff is computed against.
 
@@ -1535,6 +1675,8 @@ def _resolve_old_revision(
             ``token`` keys for GitHub API access.
         pr_head_ref: Optional pinned PR head commit SHA forwarded to
             ``_fetch_merge_base_sha`` and included in the cache key.
+        local_head_ref: Optional pinned local commit SHA forwarded to
+            ``_resolve_git_merge_base`` and included in the cache key.
 
     Returns:
         Merge-base revision, or ``None`` when it cannot be resolved — callers
@@ -1545,6 +1687,7 @@ def _resolve_old_revision(
         base_branch,
         github_pr_info.get("pr_number", 0) if github_pr_info else 0,
         pr_head_ref or "",
+        local_head_ref or "",
     )
     if cache_key not in _OLD_REVISION_CACHE:
         _OLD_REVISION_CACHE[cache_key] = (
@@ -1554,7 +1697,11 @@ def _resolve_old_revision(
                 pr_head_ref=pr_head_ref,
             )
             if github_pr_info
-            else _resolve_git_merge_base(base_branch=base_branch, repo_root=repo_root)
+            else _resolve_git_merge_base(
+                base_branch=base_branch,
+                repo_root=repo_root,
+                local_head_ref=local_head_ref,
+            )
         )
     return _OLD_REVISION_CACHE[cache_key]
 
@@ -1565,6 +1712,7 @@ def _fetch_old_file_source(
     repo_root: Path,
     github_pr_info: dict[str, Any] | None,
     pr_head_ref: str | None = None,
+    local_head_ref: str | None = None,
 ) -> str | None:
     """Fetch the version of a file the changed-file diff is computed against.
 
@@ -1582,6 +1730,8 @@ def _fetch_old_file_source(
             ``token`` keys for GitHub API access.
         pr_head_ref: Optional pinned PR head commit SHA used to resolve the
             merge base consistently with prefetched diffs.
+        local_head_ref: Optional pinned local commit SHA used to resolve the
+            merge base consistently with local diffs and ``git show``.
 
     Returns:
         The file content at the merge base, or ``None`` when it cannot be
@@ -1600,6 +1750,7 @@ def _fetch_old_file_source(
         repo_root=repo_root,
         github_pr_info=github_pr_info,
         pr_head_ref=pr_head_ref,
+        local_head_ref=local_head_ref,
     )
     if old_revision is None:
         return None
@@ -2225,6 +2376,7 @@ def _get_diff_content(
     github_pr_info: dict[str, Any] | None,
     pr_diffs_cache: dict[str, str] | None = None,
     pr_head_ref: str | None = None,
+    local_head_ref: str | None = None,
 ) -> str | None:
     """Retrieve unified diff content for a file.
 
@@ -2241,6 +2393,7 @@ def _get_diff_content(
             to their unified diff content.
         pr_head_ref: Optional PR head commit SHA used to verify GitHub API
             patch refs when falling back to ``get_pr_file_diff``.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
         Diff content string, or ``None`` if retrieval fails.
@@ -2274,9 +2427,10 @@ def _get_diff_content(
         )
         return diff_content or None
 
+    target_ref = local_head_ref or "HEAD"
     try:
         result = subprocess.run(
-            ["git", "diff", "-U0", f"{base_branch}...HEAD", "--", str(file_path)],
+            ["git", "diff", "-U0", f"{base_branch}...{target_ref}", "--", str(file_path)],
             capture_output=True,
             text=True,
             cwd=repo_root,
@@ -2284,10 +2438,10 @@ def _get_diff_content(
         )
         if result.returncode == 0 and result.stdout:
             return result.stdout
-    except (subprocess.SubprocessError, OSError) as e:  # fmt: skip
+    except (subprocess.SubprocessError, OSError) as exc:  # fmt: skip
         logger.info(
             msg="Error getting diff content",
-            extra={"file": str(file_path), "error": str(e)},
+            extra={"file": str(file_path), "error": str(exc)},
         )
 
     return None
@@ -2392,6 +2546,7 @@ def _read_new_file_source(
     github_pr_info: dict[str, Any] | None,
     pr_head_ref: str | None,
     is_checkout: bool = False,
+    local_head_ref: str | None = None,
 ) -> str | None:
     """Read the new-side revision of a file so it matches the diff revision.
 
@@ -2401,9 +2556,10 @@ def _read_new_file_source(
     edits cannot diverge from the PR diff (callers fall back conservatively to
     file-level handling).
 
-    In local mode (``github_pr_info is None``) the file is read from ``HEAD``
-    via ``git show HEAD:<relative_path>`` so uncommitted working-tree edits
-    cannot diverge from ``git diff <base>...HEAD``.
+    In local mode (``github_pr_info is None``) the file is read from
+    ``local_head_ref or "HEAD"`` via ``git show <ref>:<relative_path>`` so
+    uncommitted working-tree edits and concurrent local commits cannot diverge
+    from ``git diff <base>...<ref>``.
 
     Args:
         file_path: Absolute path to the file in the repository.
@@ -2412,6 +2568,7 @@ def _read_new_file_source(
         pr_head_ref: Optional PR head commit SHA used in PR mode.
         is_checkout: Whether the analyzer was invoked in checkout mode;
             retained for caller compatibility and diagnostic logging.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
         File content of the diff's new-side revision, or ``None`` when that
@@ -2435,18 +2592,19 @@ def _read_new_file_source(
         )
         return None
 
-    try:
-        relative_path = file_path.resolve().relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
+    repo_rel_path = _repo_relative_path(file_path=file_path, repo_root=repo_root)
+    if repo_rel_path is None:
         logger.warning(
             msg="File path is outside repository root, cannot read HEAD version",
             extra={"file": str(file_path), "repo_root": str(repo_root)},
         )
         return None
+    relative_path = repo_rel_path.as_posix()
 
+    target_ref = local_head_ref or "HEAD"
     try:
         succeeded, stdout, stderr = run_command(
-            command=["git", "show", f"HEAD:{relative_path}"],
+            command=["git", "show", f"{target_ref}:{relative_path}"],
             verify_stderr=False,
             timeout=10,
             check=False,
@@ -2457,14 +2615,14 @@ def _read_new_file_source(
     except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
         logger.warning(
             msg="Error running git show for HEAD file version",
-            extra={"file": relative_path, "error": str(exc)},
+            extra={"file": relative_path, "ref": target_ref, "error": str(exc)},
         )
         return None
 
     if not succeeded:
         logger.warning(
             msg="git show failed for HEAD file version",
-            extra={"file": relative_path, "stderr": stderr.strip()},
+            extra={"file": relative_path, "ref": target_ref, "stderr": stderr.strip()},
         )
         return None
     return stdout
@@ -2547,30 +2705,44 @@ def _module_level_strip_docstrings(
     return not (_uses_runtime_docstrings(tree=old_module) or _uses_runtime_docstrings(tree=new_module))
 
 
-def _collect_leading_docstrings(tree: ast.AST) -> list[str | None]:
-    """Collect leading docstring strings (or ``None``) for all docstring-bearing nodes.
+def _collect_scope_docstrings(tree: ast.AST) -> dict[tuple[str, ...], list[str]]:
+    """Collect non-``None`` leading docstrings keyed by qualified scope path.
+
+    Walks ``Module``, ``ClassDef``, ``FunctionDef``, and ``AsyncFunctionDef``
+    nodes recursively, recording only scopes whose first body statement is a
+    plain string constant.  Omitting docstring-less scopes ensures that adding
+    or deleting an unrelated function without a docstring never registers as a
+    docstring change.
 
     Args:
         tree: Parsed AST node to inspect.
 
     Returns:
-        Ordered list of leading docstring values (or ``None`` when absent) for
-        every ``Module``, ``ClassDef``, ``FunctionDef``, and
-        ``AsyncFunctionDef`` visited by ``ast.walk(tree)``.
+        Mapping from qualified scope path tuple to ordered list of leading
+        docstring strings observed at that scope path.
     """
-    docstrings: list[str | None] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    docstrings: dict[tuple[str, ...], list[str]] = {}
+
+    def visit_node(node: ast.AST, scope: tuple[str, ...]) -> None:
+        current_scope = scope
+        if isinstance(node, ast.Module):
+            current_scope = (*scope, "<module>")
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            current_scope = (*scope, node.name)
+
         if (
-            node.body
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body
             and isinstance(node.body[0], ast.Expr)
             and isinstance(node.body[0].value, ast.Constant)
             and isinstance(node.body[0].value.value, str)
         ):
-            docstrings.append(node.body[0].value.value)
-        else:
-            docstrings.append(None)
+            docstrings.setdefault(current_scope, []).append(node.body[0].value.value)
+
+        for child in ast.iter_child_nodes(node=node):
+            visit_node(node=child, scope=current_scope)
+
+    visit_node(node=tree, scope=())
     return docstrings
 
 
@@ -2610,7 +2782,7 @@ def _resolve_strip_docstrings(
         check_external_docstring_readers is not None
         and old_module is not None
         and new_module is not None
-        and _collect_leading_docstrings(tree=old_module) != _collect_leading_docstrings(tree=new_module)
+        and _collect_scope_docstrings(tree=old_module) != _collect_scope_docstrings(tree=new_module)
         and check_external_docstring_readers()
     )
 
@@ -2624,11 +2796,12 @@ def _file_uses_runtime_docstrings(
     pr_head_ref: str | None,
     is_checkout: bool = False,
     sources_by_file: dict[Path, SourcesCache] | None = None,
+    local_head_ref: str | None = None,
 ) -> bool:
     """Return whether a Python file reads docstrings at runtime, with caching.
 
     Reads the file at the pinned analysis revision (``pr_head_ref`` in PR mode
-    or ``HEAD`` via ``git show`` in local mode through
+    or ``local_head_ref or "HEAD"`` via ``git show`` in local mode through
     ``_read_new_file_source``) on demand when invoked lazily for dependent
     modules.  When ``file_path`` is in ``changed_set`` and ``sources_by_file``
     is provided, the new-side source is shared with later analysis stages to
@@ -2650,6 +2823,7 @@ def _file_uses_runtime_docstrings(
         sources_by_file: Optional per-file ``SourcesCache`` mapping populated
             when fetching a changed file's new-side source so later analysis
             stages reuse it without a second fetch.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
         ``True`` if the file uses runtime docstrings or cannot be verified,
@@ -2673,6 +2847,7 @@ def _file_uses_runtime_docstrings(
             github_pr_info=github_pr_info,
             pr_head_ref=pr_head_ref,
             is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
         )
         if file_sources is not None:
             file_sources["new"] = source
@@ -2701,6 +2876,7 @@ def _dependent_modules_use_runtime_docstrings(
     pr_head_ref: str | None,
     is_checkout: bool = False,
     sources_by_file: dict[Path, SourcesCache] | None = None,
+    local_head_ref: str | None = None,
 ) -> bool:
     """Return whether any dependent module of ``changed_file`` reads docstrings.
 
@@ -2716,6 +2892,7 @@ def _dependent_modules_use_runtime_docstrings(
         is_checkout: Whether the analyzer is running in checkout mode.
         sources_by_file: Optional per-file ``SourcesCache`` mapping shared with
             symbol/conftest extraction to avoid duplicate fetches.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
         ``True`` if any dependent ``.py`` module (excluding ``changed_file``)
@@ -2742,6 +2919,7 @@ def _dependent_modules_use_runtime_docstrings(
             pr_head_ref=pr_head_ref,
             is_checkout=is_checkout,
             sources_by_file=sources_by_file,
+            local_head_ref=local_head_ref,
         ):
             return True
     return False
@@ -2788,29 +2966,7 @@ def _standalone_comment_lines(source: str, file_path: Path | None = None) -> set
     return {line_number for line_number, token_types in types_per_line.items() if token_types == {tokenize.COMMENT}}
 
 
-def _module_docstring_value(module: ast.Module | None) -> str | None:
-    """Return the string value of a module's leading docstring, or ``None``.
-
-    Args:
-        module: Parsed module, or ``None`` when the source is unavailable.
-
-    Returns:
-        The leading docstring value when ``module.body[0]`` is a plain string
-        constant expression, otherwise ``None``.
-    """
-    if module is None or not module.body:
-        return None
-    first_statement = module.body[0]
-    if (
-        isinstance(first_statement, ast.Expr)
-        and isinstance(first_statement.value, ast.Constant)
-        and isinstance(first_statement.value.value, str)
-    ):
-        return first_statement.value.value
-    return None
-
-
-def _has_runtime_module_docstring_change(
+def _has_runtime_docstring_change(
     old_module: ast.Module | None,
     new_module: ast.Module | None,
     strip_docstrings: bool,
@@ -2818,7 +2974,12 @@ def _has_runtime_module_docstring_change(
     file_status: str | None = None,
     has_deletions: bool = False,
 ) -> bool:
-    """Return whether a runtime-observable module docstring changed.
+    """Return whether any runtime-observable leading docstring changed.
+
+    Covers module, class, and function docstrings whenever docstring stripping
+    is disabled (for example when a constant such as ``DOCS = helper.__doc__``
+    reads a function's docstring at runtime), while returning ``False`` for
+    comment-only, formatting-only, or non-docstring logic edits.
 
     Args:
         old_module: Parsed base module, or ``None`` when unavailable.
@@ -2828,28 +2989,35 @@ def _has_runtime_module_docstring_change(
             used when ``old_module`` is unavailable.
         file_status: Optional file status (e.g. ``"added"``, ``"removed"``).
         has_deletions: Whether the diff contains deleted lines, used when
-            ``old_module`` is unavailable and ``new_module`` has no leading
-            docstring.
+            ``old_module`` is unavailable.
 
     Returns:
-        ``True`` when ``strip_docstrings`` is ``False`` and the module's leading
-        docstring changed (or may have been deleted) between revisions.
+        ``True`` when ``strip_docstrings`` is ``False`` and a leading docstring
+        changed (or may have been deleted) between revisions.
     """
     if strip_docstrings or file_status == "added":
         return False
     if old_module is not None and new_module is not None:
-        return _module_docstring_value(module=old_module) != _module_docstring_value(module=new_module)
+        return _collect_scope_docstrings(tree=old_module) != _collect_scope_docstrings(tree=new_module)
     if old_module is not None and new_module is None:
-        return _module_docstring_value(module=old_module) is not None
+        return bool(_collect_scope_docstrings(tree=old_module))
     if old_module is None and new_module is not None:
-        new_docstring = _module_docstring_value(module=new_module)
-        if has_deletions and new_docstring is None:
+        if has_deletions:
             return True
-        if new_docstring is not None and changed_lines:
-            first_stmt = new_module.body[0]
-            doc_start = first_stmt.lineno
-            doc_end = first_stmt.end_lineno or first_stmt.lineno
-            return any(doc_start <= line_num <= doc_end for line_num in changed_lines)
+        if changed_lines:
+            for node in ast.walk(new_module):
+                if (
+                    isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.body
+                    and isinstance(node.body[0], ast.Expr)
+                    and isinstance(node.body[0].value, ast.Constant)
+                    and isinstance(node.body[0].value.value, str)
+                ):
+                    first_stmt = node.body[0]
+                    doc_start = first_stmt.lineno
+                    doc_end = first_stmt.end_lineno or first_stmt.lineno
+                    if any(doc_start <= line_num <= doc_end for line_num in changed_lines):
+                        return True
     return False
 
 
@@ -3211,19 +3379,21 @@ def _statement_skeleton(
     return skeleton
 
 
-def _is_name_attribute_chain(expr: ast.expr) -> bool:
-    """Return whether ``expr`` is a ``Name`` or an attribute chain rooted at ``Name``.
+def _is_hash_pure_constant(expr: ast.expr) -> bool:
+    """Return whether an expression can be hashed without user-defined side effects.
 
     Args:
-        expr: AST expression node to inspect.
+        expr: AST expression used as a set element or dict key.
 
     Returns:
-        ``True`` when ``expr`` is a bare name or attribute accesses on a bare name.
+        ``True`` only for ``ast.Constant`` or ``ast.Tuple`` of hash-pure
+        constant elements.
     """
-    current = expr
-    while isinstance(current, ast.Attribute):
-        current = current.value
-    return isinstance(current, ast.Name)
+    if isinstance(expr, ast.Constant):
+        return True
+    if isinstance(expr, ast.Tuple):
+        return all(_is_hash_pure_constant(expr=element) for element in expr.elts)
+    return False
 
 
 def _is_pure_definition_expr(expr: ast.expr) -> bool:
@@ -3233,22 +3403,18 @@ def _is_pure_definition_expr(expr: ast.expr) -> bool:
         expr: Default value or type annotation AST expression.
 
     Returns:
-        ``True`` only for constants, names, name-rooted attribute chains,
-        subscripts of pure expressions, bitwise-OR union types of pure
-        expressions, and tuple/list/set/dict literals of pure expressions.
+        ``True`` only for literal constants, bare names, tuple/list literals of
+        pure expressions, set literals of hash-pure constants, and dict
+        literals with hash-pure constant keys and pure values.
     """
     if isinstance(expr, (ast.Constant, ast.Name)):
         return True
-    if isinstance(expr, ast.Attribute):
-        return _is_name_attribute_chain(expr=expr)
-    if isinstance(expr, ast.Subscript):
-        return _is_pure_definition_expr(expr=expr.value) and _is_pure_definition_expr(expr=expr.slice)
-    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
-        return _is_pure_definition_expr(expr=expr.left) and _is_pure_definition_expr(expr=expr.right)
-    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+    if isinstance(expr, (ast.Tuple, ast.List)):
         return all(_is_pure_definition_expr(expr=element) for element in expr.elts)
+    if isinstance(expr, ast.Set):
+        return all(_is_hash_pure_constant(expr=element) for element in expr.elts)
     if isinstance(expr, ast.Dict):
-        return all(key is not None and _is_pure_definition_expr(expr=key) for key in expr.keys) and all(
+        return all(key is not None and _is_hash_pure_constant(expr=key) for key in expr.keys) and all(
             _is_pure_definition_expr(expr=value) for value in expr.values
         )
     return False
@@ -3257,10 +3423,14 @@ def _is_pure_definition_expr(expr: ast.expr) -> bool:
 def _is_effect_free_unmatched_definition(node: ast.AST) -> bool:
     """Return whether an unmatched definition has no definition-time side effects.
 
-    Only undecorated function definitions whose name does not shadow a Python
-    builtin and whose defaults and annotations contain purely side-effect-free
-    expressions qualify.  Assignments, classes, decorated functions, and
-    functions with call-containing defaults or annotations return ``False``.
+    Only undecorated, non-generic function definitions whose name does not
+    shadow a Python builtin and whose defaults and annotations consist solely
+    of literal constants, bare names, or container literals (tuple/list
+    literals of pure expressions, set literals of hash-pure constants, and
+    dict literals with hash-pure constant keys and pure values) qualify.
+    Assignments, classes, decorated functions, functions with generic
+    ``type_params``, and defaults or annotations containing calls, subscripts,
+    attribute chains, or ``|`` operators return ``False``.
 
     Args:
         node: Unmatched top-level or class-body definition AST node.
@@ -3649,6 +3819,7 @@ def _extract_modified_symbols(
     sources_cache: SourcesCache | None = None,
     allow_docstring_stripping: bool = True,
     check_external_docstring_readers: Callable[[], bool] | None = None,
+    local_head_ref: str | None = None,
 ) -> SymbolClassification | None:
     """Determine which top-level symbols were modified or added in a file.
 
@@ -3704,6 +3875,9 @@ def _extract_modified_symbols(
             Invoked only when local docstring stripping is allowed and a
             leading docstring actually changed between revisions, avoiding
             unnecessary reads of unchanged dependent modules.
+        local_head_ref: Optional pinned local commit SHA; when omitted in
+            local mode, ``HEAD`` is resolved once at entry so diff,
+            merge-base, and ``git show`` read the same commit.
 
     Returns:
         ``SymbolClassification`` with modified and new symbol sets, or
@@ -3711,10 +3885,11 @@ def _extract_modified_symbols(
         or parse errors).  A ``None`` return signals the
         caller to fall back to file-level dependency tracking.
 
-        When a runtime-observable module docstring changed (while docstring
-        stripping is disabled), ``has_runtime_docstring_change=True`` is set on
-        the returned ``SymbolClassification`` so callers flag dependent tests
-        (including self-modified test files) conservatively.
+        When a runtime-observable leading docstring (module, class, or
+        function) changed (while docstring stripping is disabled),
+        ``has_runtime_docstring_change=True`` is set on the returned
+        ``SymbolClassification`` so callers flag dependent tests (including
+        self-modified test files) conservatively.
 
         When some changed lines fall outside any named symbol (e.g. blank
         lines, comments when the base version is unavailable, or deleted
@@ -3736,6 +3911,9 @@ def _extract_modified_symbols(
         while leading module docstrings are ignored only when neither module
         nor any dependent module reads docstrings at runtime.
     """
+    if github_pr_info is None and local_head_ref is None:
+        local_head_ref = _resolve_local_head_sha(repo_root=repo_root)
+
     diff_content = _get_diff_content(
         file_path=file_path,
         base_branch=base_branch,
@@ -3743,6 +3921,7 @@ def _extract_modified_symbols(
         github_pr_info=github_pr_info,
         pr_diffs_cache=pr_diffs_cache,
         pr_head_ref=pr_head_ref,
+        local_head_ref=local_head_ref,
     )
 
     if diff_content is None:
@@ -3785,6 +3964,7 @@ def _extract_modified_symbols(
                     repo_root=repo_root,
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
+                    local_head_ref=local_head_ref,
                 )
             )
         return cached_sources["old"]
@@ -3802,6 +3982,7 @@ def _extract_modified_symbols(
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
                     is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
                 )
             )
         return cached_sources["new"]
@@ -3884,7 +4065,7 @@ def _extract_modified_symbols(
                 old_import_lines=_top_level_import_lines(module=old_parsed),
                 new_import_lines=_top_level_import_lines(module=new_parsed),
             )
-            has_runtime_docstring_change = _has_runtime_module_docstring_change(
+            has_runtime_docstring_change = _has_runtime_docstring_change(
                 old_module=old_parsed,
                 new_module=new_parsed,
                 strip_docstrings=strip_docstrings,
@@ -4064,7 +4245,7 @@ def _extract_modified_symbols(
         new_import_lines=_top_level_import_lines(module=new_module),
     )
     has_unattributed = has_unattributed or has_unattributed_deletions
-    has_runtime_docstring_change = _has_runtime_module_docstring_change(
+    has_runtime_docstring_change = _has_runtime_docstring_change(
         old_module=old_module,
         new_module=new_module,
         strip_docstrings=strip_docstrings,
@@ -4541,6 +4722,23 @@ def _check_conftest_pathway(
     return bool(matching_deps), matching_deps
 
 
+def _is_conftest_in_test_scope(conftest_path: Path, test_file: Path) -> bool:
+    """Return whether a ``conftest.py`` directory encloses ``test_file``.
+
+    Checks both lexical and resolved parent chains so deleted, added, and
+    renamed ``conftest.py`` files still match tests in their directory scope.
+
+    Args:
+        conftest_path: Path to the ``conftest.py`` file.
+        test_file: Path to the test file.
+
+    Returns:
+        ``True`` if ``conftest_path`` resides in ``test_file``'s directory or
+        any ancestor directory.
+    """
+    return conftest_path.parent in test_file.parents or conftest_path.parent.resolve() in test_file.resolve().parents
+
+
 def _check_test_impact(
     node_id: str,
     marked_test: MarkedTest,
@@ -4557,6 +4755,8 @@ def _check_test_impact(
     pr_file_statuses: dict[str, str] | None = None,
     is_checkout: bool = False,
     pr_head_ref: str | None = None,
+    local_head_ref: str | None = None,
+    force_file_level: bool = False,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
 
@@ -4598,6 +4798,11 @@ def _check_test_impact(
         pr_head_ref: Optional PR head commit SHA used in PR mode (including
             ``--checkout``) to fetch the diff-matching revision of files from
             GitHub.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
+        force_file_level: When ``True`` (e.g. after a PR head SHA mismatch),
+            skip all symbol and conftest narrowing and flag the test whenever
+            any changed file matches the test file, its dependencies, or an
+            in-scope ``conftest.py``.
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -4615,13 +4820,31 @@ def _check_test_impact(
     matching_deps: list[str] = []
 
     for changed_file in changed_set:
+        if force_file_level:
+            if (
+                changed_file == marked_test.file_path
+                or changed_file in marked_test.dependencies
+                or (
+                    changed_file.name == "conftest.py"
+                    and _is_conftest_in_test_scope(conftest_path=changed_file, test_file=marked_test.file_path)
+                )
+            ):
+                test_affected = True
+                matching_deps.append(
+                    f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                    "(PR head mismatch — conservative)"
+                )
+            continue
+
         # Self-modification check: test's own file is changed
         if changed_file == marked_test.file_path:
             classification = modified_symbols_cache.get(changed_file)
             if classification is None or classification.has_runtime_docstring_change:
                 # Can't determine what changed or a runtime-observable module docstring changed — flag test
                 test_affected = True
-                matching_deps.append(f"{changed_file.relative_to(repo_root)} (test file modified)")
+                matching_deps.append(
+                    f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} (test file modified)"
+                )
                 continue
 
             # Determine which symbols represent this test
@@ -4658,21 +4881,30 @@ def _check_test_impact(
                 if not narrowed_away:
                     test_affected = True
                     symbols_str = ", ".join(sorted(modified_test_syms))
-                    matching_deps.append(f"{changed_file.relative_to(repo_root)} (test modified: {symbols_str})")
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                        f"(test modified: {symbols_str})"
+                    )
             # else: test's own symbols are not in modified_symbols (only other
             # functions changed in the same file) — don't flag this test
             continue
 
         # Special handling for conftest.py: use fixture-level analysis
-        if changed_file.name == "conftest.py" and changed_file in marked_test.dependencies:
+        if changed_file.name == "conftest.py":
             # Resolve file status for the conftest file
             file_status_conftest: str | None = None
             if pr_file_statuses:
-                try:
-                    rel = str(changed_file.relative_to(repo_root))
-                except ValueError:
-                    rel = str(changed_file)
+                rel = _format_repo_relative_path(file_path=changed_file, repo_root=repo_root)
                 file_status_conftest = pr_file_statuses.get(rel)
+
+            if not (
+                changed_file in marked_test.dependencies
+                or (
+                    (not changed_file.exists() or file_status_conftest in ("removed", "added", "renamed"))
+                    and _is_conftest_in_test_scope(conftest_path=changed_file, test_file=marked_test.file_path)
+                )
+            ):
+                continue
 
             if changed_file in conftest_modified_items_cache:
                 modified_fixtures, modified_functions = conftest_modified_items_cache[changed_file]
@@ -4686,15 +4918,16 @@ def _check_test_impact(
                     file_status=file_status_conftest,
                     is_checkout=is_checkout,
                     pr_head_ref=pr_head_ref,
+                    local_head_ref=local_head_ref,
                 )
 
             # None signals a structural or unclassifiable conftest change
             # (pytest_plugins modified, or no parsable revision) — flag the test
             # unconditionally since fixture loading may change
-            if modified_fixtures is None:
+            if modified_fixtures is None or modified_functions is None:
                 test_affected = True
                 matching_deps.append(
-                    f"{changed_file.relative_to(repo_root)} "
+                    f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
                     "(structural or unclassifiable conftest change — conservative)"
                 )
                 continue
@@ -4711,10 +4944,13 @@ def _check_test_impact(
             if common_fixtures:
                 test_affected = True
                 fixtures_str = ", ".join(sorted(common_fixtures))
-                matching_deps.append(f"{changed_file.relative_to(repo_root)} (fixtures: {fixtures_str})")
+                matching_deps.append(
+                    f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                    f"(fixtures: {fixtures_str})"
+                )
 
         # Symbol-level dependency check for non-conftest files
-        elif changed_file in marked_test.dependencies and changed_file.name != "conftest.py":
+        elif changed_file in marked_test.dependencies:
             if changed_file in marked_test.symbol_imports:
                 # We have symbol-level import information for this dependency
                 classification = modified_symbols_cache.get(changed_file)
@@ -5136,6 +5372,43 @@ def _scan_deleted_conftest_diff(diff_content: str) -> tuple[bool, set[int], set[
     return is_file_removed, deleted_old_lines, deleted_from_imports
 
 
+def _pytest_hooks_changed(
+    old_tree: ast.Module | None,
+    new_tree: ast.Module | None,
+    strip_docstrings: bool,
+) -> bool:
+    """Return whether top-level ``pytest_*`` hooks differ between revisions.
+
+    Args:
+        old_tree: Parsed base conftest module, or ``None`` when unavailable.
+        new_tree: Parsed new conftest module, or ``None`` when unavailable.
+        strip_docstrings: Whether leading docstrings may be stripped when
+            comparing hook definitions.
+
+    Returns:
+        ``True`` if any top-level ``pytest_*`` hook function was added,
+        removed, or behaviourally modified between ``old_tree`` and
+        ``new_tree``.
+    """
+
+    def collect_hooks(tree: ast.Module) -> dict[str, list[str]]:
+        hooks_by_name: dict[str, list[str]] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("pytest_"):
+                hooks_by_name.setdefault(stmt.name, []).append(
+                    _behavioral_ast_dump(tree=stmt, strip_docstrings=strip_docstrings)
+                )
+        return hooks_by_name
+
+    if old_tree is None and new_tree is None:
+        return False
+    if old_tree is None:
+        return bool(collect_hooks(tree=new_tree)) if new_tree is not None else False
+    if new_tree is None:
+        return bool(collect_hooks(tree=old_tree))
+    return collect_hooks(tree=old_tree) != collect_hooks(tree=new_tree)
+
+
 def _extract_modified_items_from_conftest(
     changed_file: Path,
     base_branch: str,
@@ -5148,6 +5421,7 @@ def _extract_modified_items_from_conftest(
     allow_docstring_stripping: bool = True,
     sources_cache: SourcesCache | None = None,
     check_external_docstring_readers: Callable[[], bool] | None = None,
+    local_head_ref: str | None = None,
 ) -> tuple[set[str] | None, set[str] | None]:
     """Extract modified fixtures and functions from conftest.py.
 
@@ -5163,9 +5437,11 @@ def _extract_modified_items_from_conftest(
 
     When ``file_status == "added"``, the new revision is still inspected for
     ``pytest_plugins``, ``autouse`` fixtures (including ``**kwargs``
-    unpacking), and structural module-level statements, returning
-    ``(None, None)`` if any are present so dependent tests are flagged.  When
-    ``file_status == "renamed"``, returns ``(set(), set())``.
+    unpacking), ``pytest_*`` hooks, and structural module-level statements,
+    returning ``(None, None)`` if any are present or if the added file is
+    unreadable/unparsable so dependent tests are flagged.  When
+    ``file_status == "renamed"``, returns ``(None, None)`` because moving a
+    ``conftest.py`` changes directory scope for fixtures, hooks, and plugins.
 
     When diff retrieval fails (``_get_modified_function_names`` returns
     ``None``), the fallback still checks ``pytest_plugins``, ``autouse``
@@ -5181,8 +5457,9 @@ def _extract_modified_items_from_conftest(
     reordered bindings: fixture names and ``from ... import`` bindings are
     routed to ``modified_fixtures``, and non-fixture function/class/assignment
     bindings or referenced imports are routed to ``modified_functions``.  If
-    any top-level ``autouse`` fixture in either revision requests or references
-    a modified fixture or function, ``(None, None)`` is returned.  When only
+    any top-level ``autouse`` fixture in either revision directly or
+    transitively requests or references a modified fixture or function,
+    ``(None, None)`` is returned.  When only
     the base revision is parsed, full file removals (``file_status == "removed"``
     or ``+++ /dev/null`` in the diff header) propagate every base binding,
     while partial pure-deletion diffs map non-blank deleted old-file lines onto
@@ -5215,8 +5492,8 @@ def _extract_modified_items_from_conftest(
         is_checkout: Whether the analyzer is running in checkout mode; passed
             through for diff retrieval and diagnostic logging.  New-side source
             reads always match the diff revision (``pr_head_ref`` in PR mode or
-            ``HEAD`` via ``git show`` in local mode) without falling back to the
-            local working tree.
+            ``local_head_ref or "HEAD"`` via ``git show`` in local mode)
+            without falling back to the local working tree.
         pr_head_ref: Optional pinned PR head commit SHA used in PR mode for
             both merge-base resolution (``_fetch_old_file_source``) and
             new-side source reads from GitHub.
@@ -5230,6 +5507,9 @@ def _extract_modified_items_from_conftest(
             ``True`` when any dependent module reads docstrings at runtime.
             Invoked only when local docstring stripping is allowed and a
             leading docstring actually changed between revisions.
+        local_head_ref: Optional pinned local commit SHA; when omitted in local
+            mode, ``HEAD`` is resolved once at entry so diff, merge-base, and
+            ``git show`` read the same commit.
 
     Returns:
         Tuple of (modified_fixtures, modified_functions) containing only
@@ -5245,19 +5525,28 @@ def _extract_modified_items_from_conftest(
           change occurred;
         * ``(None, None)``, when the change is structural (``pytest_plugins``,
           ``autouse`` fixtures or autouse dependencies on modified items,
-          ``pytest_*`` hooks on diff failure, module-level calls/star
-          imports/control-flow changes, cross-symbol top-level statement
-          reordering, or other unclassifiable module-level changes), when an
-          added conftest introduces structural/autouse/``pytest_plugins``
-          definitions, when a new revision exists (not removed) but fails to
-          parse, when unattributed changes occur with an unavailable/unparsable
-          base revision or with an unavailable new revision on a partial diff
-          with missing diff content, uncovered deleted lines, or no attributed
-          items remaining, when the new revision is unreadable/unparsable on
-          diff failure, or when neither revision can be parsed.
+          ``pytest_*`` hooks on diff failure or added conftest, module-level
+          calls/star imports/control-flow changes, cross-symbol top-level
+          statement reordering, or other unclassifiable module-level changes),
+          when a conftest is renamed (directory scope change), when an added
+          conftest is unreadable/unparsable or introduces structural/autouse/
+          ``pytest_plugins``/``pytest_*`` hook definitions, when a new revision
+          exists (not removed) but fails to parse, when unattributed changes
+          occur with an unavailable/unparsable base revision or with an
+          unavailable new revision on a partial diff with missing diff content,
+          uncovered deleted lines, or no attributed items remaining, when the
+          new revision is unreadable/unparsable on diff failure, or when
+          neither revision can be parsed.
     """
+    if github_pr_info is None and local_head_ref is None:
+        local_head_ref = _resolve_local_head_sha(repo_root=repo_root)
+
     if file_status == "renamed":
-        return set(), set()  # Renamed conftest cannot break existing tests
+        logger.info(
+            msg="conftest.py renamed — scope changed, flagging all dependent tests",
+            extra={"file": str(changed_file)},
+        )
+        return None, None
 
     if file_status == "added":
         added_sources: SourcesCache = sources_cache if sources_cache is not None else {}
@@ -5268,15 +5557,26 @@ def _extract_modified_items_from_conftest(
                 github_pr_info=github_pr_info,
                 pr_head_ref=pr_head_ref,
                 is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
             )
         added_tree = _parse_module(source=added_sources["new"], file_path=changed_file)
+        if added_tree is None:
+            logger.warning(
+                msg="Added conftest is unreadable or unparsable — flagging all dependent tests",
+                extra={"file": str(changed_file)},
+            )
+            return None, None
         if (
             _pytest_plugins_changed(old_tree=None, new_tree=added_tree)
             or _autouse_fixtures_changed(old_tree=None, new_tree=added_tree, strip_docstrings=False)
+            or _pytest_hooks_changed(old_tree=None, new_tree=added_tree, strip_docstrings=False)
             or _has_structural_module_level_change(old_tree=None, new_tree=added_tree, strip_docstrings=False)
         ):
             logger.info(
-                msg="Added conftest has structural, autouse, or pytest_plugins change — flagging all dependent tests",
+                msg=(
+                    "Added conftest has structural, autouse, pytest_plugins, or pytest hook "
+                    "definition — flagging all dependent tests"
+                ),
                 extra={"file": str(changed_file)},
             )
             return None, None
@@ -5299,6 +5599,7 @@ def _extract_modified_items_from_conftest(
                     repo_root=repo_root,
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
+                    local_head_ref=local_head_ref,
                 )
             )
         if "new" not in sources:
@@ -5311,6 +5612,7 @@ def _extract_modified_items_from_conftest(
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
                     is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
                 )
             )
 
@@ -5344,6 +5646,7 @@ def _extract_modified_items_from_conftest(
             new_tree=new_tree,
             old_tree=old_tree,
             pr_head_ref=pr_head_ref,
+            local_head_ref=local_head_ref,
         )
 
         strip_docstrings = _resolve_strip_docstrings(
@@ -5367,17 +5670,12 @@ def _extract_modified_items_from_conftest(
             fallback_old_bindings = _collect_top_level_bindings(tree=old_tree, strip_docstrings=strip_docstrings)
             fallback_new_bindings = _collect_top_level_bindings(tree=new_tree, strip_docstrings=strip_docstrings)
             changed_bindings: set[str] = set()
-            pytest_hook_changed = False
             if old_tree is not None and new_tree is not None:
                 for binding_name in set(fallback_old_bindings) | set(fallback_new_bindings):
                     old_entries = fallback_old_bindings.get(binding_name, [])
                     new_entries = fallback_new_bindings.get(binding_name, [])
                     if old_entries != new_entries:
                         changed_bindings.add(binding_name)
-                        if binding_name.startswith("pytest_") and any(
-                            kind == "func" for kind, _ in old_entries + new_entries
-                        ):
-                            pytest_hook_changed = True
             fallback_from_imports = {
                 binding_name
                 for bindings in (fallback_old_bindings, fallback_new_bindings)
@@ -5389,6 +5687,11 @@ def _extract_modified_items_from_conftest(
             if (
                 _pytest_plugins_changed(old_tree=old_tree, new_tree=new_tree)
                 or _autouse_fixtures_changed(
+                    old_tree=old_tree,
+                    new_tree=new_tree,
+                    strip_docstrings=strip_docstrings,
+                )
+                or _pytest_hooks_changed(
                     old_tree=old_tree,
                     new_tree=new_tree,
                     strip_docstrings=strip_docstrings,
@@ -5407,7 +5710,6 @@ def _extract_modified_items_from_conftest(
                         strip_docstrings=strip_docstrings,
                     )
                 )
-                or pytest_hook_changed
                 or _autouse_fixture_depends_on_items(
                     old_tree=old_tree,
                     new_tree=new_tree,
@@ -5455,6 +5757,7 @@ def _extract_modified_items_from_conftest(
             pr_head_ref=pr_head_ref,
             sources_cache=sources,
             allow_docstring_stripping=strip_docstrings,
+            local_head_ref=local_head_ref,
         )
         if classification is None:
             # Symbol classification failed (unmapped module-level edit, unreadable/unparsable
@@ -5486,6 +5789,16 @@ def _extract_modified_items_from_conftest(
         ):
             logger.info(
                 msg="Autouse fixture added, removed, or modified in conftest — flagging all dependent tests",
+                extra={"file": str(changed_file)},
+            )
+            return None, None
+        if _pytest_hooks_changed(
+            old_tree=old_tree,
+            new_tree=new_tree,
+            strip_docstrings=strip_docstrings,
+        ):
+            logger.info(
+                msg="Pytest hook added, removed, or modified in conftest — flagging all dependent tests",
                 extra={"file": str(changed_file)},
             )
             return None, None
@@ -5618,6 +5931,7 @@ def _extract_modified_items_from_conftest(
                 github_pr_info=github_pr_info,
                 pr_diffs_cache=pr_diffs_cache,
                 pr_head_ref=pr_head_ref,
+                local_head_ref=local_head_ref,
             )
             is_file_removed, deleted_old_lines, _ = (
                 _scan_deleted_conftest_diff(diff_content=diff_content)
@@ -5702,6 +6016,7 @@ def _extract_modified_items_from_conftest(
                 github_pr_info=github_pr_info,
                 pr_diffs_cache=pr_diffs_cache,
                 pr_head_ref=pr_head_ref,
+                local_head_ref=local_head_ref,
             )
             _, _, deleted_from_imports = (
                 _scan_deleted_conftest_diff(diff_content=diff_content)
@@ -5794,7 +6109,7 @@ def _autouse_fixture_depends_on_items(
     new_tree: ast.Module | None,
     modified_items: set[str],
 ) -> bool:
-    """Return whether any top-level autouse fixture requests or references modified items.
+    """Return whether any top-level autouse fixture transitively depends on modified items.
 
     Args:
         old_tree: Parsed base conftest module, or ``None`` when unavailable.
@@ -5803,23 +6118,57 @@ def _autouse_fixture_depends_on_items(
 
     Returns:
         ``True`` when any top-level autouse fixture in ``old_tree`` or
-        ``new_tree`` has a parameter name (``posonlyargs``, ``args``, or
-        ``kwonlyargs``) or referenced symbol in ``modified_items``.
+        ``new_tree`` directly or transitively requests (via ``posonlyargs``,
+        ``args``, or ``kwonlyargs``) or references a symbol in
+        ``modified_items`` (including through top-level functions, classes, and
+        plain-name assignments).
     """
     if not modified_items:
         return False
     for tree in (old_tree, new_tree):
         if tree is None:
             continue
+        deps_by_symbol: dict[str, set[str]] = {}
+        autouse_names: set[str] = set()
         for stmt in tree.body:
-            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                param_names = {arg.arg for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)}
+                func_deps = param_names | _collect_function_symbol_references(func_node=stmt)
+                deps_by_symbol.setdefault(stmt.name, set()).update(func_deps)
+                if any(_is_autouse_fixture_decorator(decorator=decorator) for decorator in stmt.decorator_list):
+                    autouse_names.add(stmt.name)
+            elif isinstance(stmt, ast.ClassDef):
+                call_visitor = FunctionCallVisitor()
+                call_visitor.visit(node=stmt)
+                deps_by_symbol.setdefault(stmt.name, set()).update(
+                    call_visitor.function_calls | call_visitor.referenced_symbols
+                )
+            elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+                call_visitor = FunctionCallVisitor()
+                call_visitor.visit(node=stmt.value)
+                assign_deps = call_visitor.function_calls | call_visitor.referenced_symbols
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        deps_by_symbol.setdefault(target.id, set()).update(assign_deps)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                call_visitor = FunctionCallVisitor()
+                call_visitor.visit(node=stmt.annotation)
+                if stmt.value is not None:
+                    call_visitor.visit(node=stmt.value)
+                deps_by_symbol.setdefault(stmt.target.id, set()).update(
+                    call_visitor.function_calls | call_visitor.referenced_symbols
+                )
+
+        worklist = [dep for autouse_name in autouse_names for dep in deps_by_symbol.get(autouse_name, set())]
+        visited: set[str] = set()
+        while worklist:
+            current = worklist.pop()
+            if current in visited:
                 continue
-            if not any(_is_autouse_fixture_decorator(decorator=decorator) for decorator in stmt.decorator_list):
-                continue
-            param_names = {arg.arg for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)}
-            autouse_deps = param_names | _collect_function_symbol_references(func_node=stmt)
-            if autouse_deps & modified_items:
+            visited.add(current)
+            if current in modified_items:
                 return True
+            worklist.extend(deps_by_symbol.get(current, set()) - visited)
     return False
 
 
@@ -5873,6 +6222,7 @@ def _get_modified_function_names(
     new_tree: ast.Module | None = None,
     old_tree: ast.Module | None = None,
     pr_head_ref: str | None = None,
+    local_head_ref: str | None = None,
 ) -> set[str] | None:
     """Get names of functions modified in a file based on diff analysis.
 
@@ -5892,6 +6242,7 @@ def _get_modified_function_names(
         old_tree: Optional pre-parsed base-revision AST module.
         pr_head_ref: Optional pinned PR head commit SHA forwarded to
             ``get_pr_file_diff`` to verify patch ``contents_url`` refs.
+        local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
         Set of modified function names, or ``None`` if diff retrieval failed or
@@ -5950,9 +6301,10 @@ def _get_modified_function_names(
         # Checkout mode: fall through to local git diff
 
     # Use local git
+    target_ref = local_head_ref or "HEAD"
     try:
         result = subprocess.run(
-            ["git", "diff", "-U3", f"{base_branch}...HEAD", "--", str(file_path)],
+            ["git", "diff", "-U3", f"{base_branch}...{target_ref}", "--", str(file_path)],
             capture_output=True,
             text=True,
             cwd=repo_root,
@@ -6856,7 +7208,12 @@ class MarkerTestAnalyzer:
             self.conftest_files.append(root_conftest)
         logger.info(msg="Found conftest.py files", extra={"file_count": len(self.conftest_files)})
 
-    def get_changed_files(self, base_branch: str | None = None, files: list[str] | None = None) -> list[Path]:
+    def get_changed_files(
+        self,
+        base_branch: str | None = None,
+        files: list[str] | None = None,
+        local_head_ref: str | None = None,
+    ) -> list[Path]:
         """Get list of changed files either from git or from provided list.
 
         Args:
@@ -6864,6 +7221,7 @@ class MarkerTestAnalyzer:
                 there is no default because diffing against the wrong branch reports
                 unrelated changes as affected test dependencies.
             files: Explicit files to analyze instead of running a git diff.
+            local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
         Raises:
             ValueError: If ``files`` is not provided and ``base_branch`` is empty.
@@ -6915,9 +7273,10 @@ class MarkerTestAnalyzer:
             raise AnalyzerGitError(f"base branch '{base_branch}' could not be resolved; pass a valid --base")
 
         # Get changed files from git
+        target_ref = local_head_ref or "HEAD"
         try:
             result = subprocess.run(
-                ["git", "diff", "--name-only", f"{base_branch}...HEAD"],
+                ["git", "diff", "--no-renames", "--name-only", f"{base_branch}...{target_ref}"],
                 cwd=self.repo_root,
                 capture_output=True,
                 text=True,
@@ -6933,7 +7292,11 @@ class MarkerTestAnalyzer:
         logger.info(msg="Found changed files from git", extra={"file_count": len(changed)})
         return changed
 
-    def analyze_impact(self, changed_files: list[Path]) -> AnalysisResult:
+    def analyze_impact(
+        self,
+        changed_files: list[Path],
+        local_head_ref: str | None = None,
+    ) -> AnalysisResult:
         """Analyze if changed files impact marked tests (parallelized).
 
         Only triggers tests when changed files are actually in the dependency
@@ -6947,6 +7310,9 @@ class MarkerTestAnalyzer:
         Args:
             changed_files: List of repository file paths modified in the
                 change set being analyzed.
+            local_head_ref: Optional pinned local commit SHA; when omitted in
+                local mode, ``HEAD`` is resolved once at start of analysis so
+                merge-base, diff, and ``git show`` read the same commit.
 
         Returns:
             ``AnalysisResult`` indicating whether tests should run, the
@@ -6957,13 +7323,17 @@ class MarkerTestAnalyzer:
         should_run = False
         reasons: list[str] = []
 
-        # Convert changed files to set for faster lookup
-        changed_set = {path.resolve() for path in changed_files}
+        # Convert changed files to set for faster lookup while preserving lexical symlink paths
+        changed_set = {_normalize_repo_path(file_path=path, repo_root=self.repo_root) for path in changed_files}
+
+        if not self.github_pr_info and local_head_ref is None:
+            local_head_ref = _resolve_local_head_sha(repo_root=self.repo_root)
 
         # Fetch PR head SHA before and after pre-fetching PR diffs so patches
         # are guaranteed to match the commit revision used for source reads.
         pr_diffs_cache: dict[str, str] | None = None
         pr_file_statuses: dict[str, str] | None = None
+        pr_previous_filenames: dict[str, str] = {}
         pr_head_ref: str | None = None
         pr_head_mismatch = False
         if self.github_pr_info:
@@ -6974,6 +7344,7 @@ class MarkerTestAnalyzer:
                     pr_number=self.github_pr_info["pr_number"],
                     token=self.github_pr_info.get("token"),
                     expected_head_sha=pr_head_ref,
+                    previous_filenames_out=pr_previous_filenames,
                 )
                 pr_head_ref_after = (
                     _fetch_pr_head_sha(github_pr_info=self.github_pr_info) if pr_diffs_cache is not None else None
@@ -6991,6 +7362,7 @@ class MarkerTestAnalyzer:
                     pr_head_ref = None
                     pr_diffs_cache = None
                     pr_file_statuses = None
+                    pr_previous_filenames.clear()
             else:
                 pr_head_mismatch = True
 
@@ -7000,6 +7372,41 @@ class MarkerTestAnalyzer:
         # analysis (O(N_tests) -> O(1) per changed file).
         modified_symbols_cache: dict[Path, SymbolClassification | None] = {}
         conftest_modified_items_cache: dict[Path, tuple[set[str] | None, set[str] | None]] = {}
+
+        if self.github_pr_info and pr_file_statuses is not None:
+            input_rel_paths = {
+                _format_repo_relative_path(file_path=changed_file, repo_root=self.repo_root)
+                for changed_file in changed_files
+            }
+            prefetched_rel_paths = set(pr_file_statuses.keys())
+            for rel_filename in prefetched_rel_paths:
+                changed_set.add(_normalize_repo_path(file_path=self.repo_root / rel_filename, repo_root=self.repo_root))
+            for new_filename, previous_filename in pr_previous_filenames.items():
+                new_is_conftest = Path(new_filename).name == "conftest.py"
+                prev_is_conftest = Path(previous_filename).name == "conftest.py"
+                if new_is_conftest or prev_is_conftest:
+                    dest_path = _normalize_repo_path(file_path=self.repo_root / new_filename, repo_root=self.repo_root)
+                    prev_path = _normalize_repo_path(
+                        file_path=self.repo_root / previous_filename, repo_root=self.repo_root
+                    )
+                    changed_set.add(dest_path)
+                    changed_set.add(prev_path)
+                    if new_is_conftest:
+                        conftest_modified_items_cache[dest_path] = (None, None)
+                    if prev_is_conftest:
+                        pr_file_statuses.setdefault(previous_filename, "renamed")
+                        conftest_modified_items_cache[prev_path] = (None, None)
+            if prefetched_rel_paths != input_rel_paths:
+                logger.warning(
+                    msg="PR changed files differ from pinned PR head — falling back to file-level analysis",
+                    extra={
+                        "pr_number": self.github_pr_info["pr_number"],
+                        "input_file_count": len(input_rel_paths),
+                        "prefetched_file_count": len(prefetched_rel_paths),
+                    },
+                )
+                pr_head_mismatch = True
+
         runtime_docstring_cache: dict[Path, bool] = {}
         sources_by_file: dict[Path, SourcesCache] = {}
         for changed_file in changed_set:
@@ -7011,12 +7418,11 @@ class MarkerTestAnalyzer:
                 else:
                     modified_symbols_cache[changed_file] = None
                 continue
+            if changed_file in conftest_modified_items_cache:
+                continue
             file_status: str | None = None
             if pr_file_statuses:
-                try:
-                    rel = str(changed_file.relative_to(self.repo_root))
-                except ValueError:
-                    rel = str(changed_file)
+                rel = _format_repo_relative_path(file_path=changed_file, repo_root=self.repo_root)
                 file_status = pr_file_statuses.get(rel)
 
             def make_docstring_reader_checker(target_file: Path) -> Callable[[], bool]:
@@ -7031,6 +7437,7 @@ class MarkerTestAnalyzer:
                         pr_head_ref=pr_head_ref,
                         is_checkout=self.is_checkout,
                         sources_by_file=sources_by_file,
+                        local_head_ref=local_head_ref,
                     )
 
                 return check_readers
@@ -7049,6 +7456,7 @@ class MarkerTestAnalyzer:
                     pr_head_ref=pr_head_ref,
                     sources_cache=file_sources,
                     check_external_docstring_readers=check_external_docstring_readers,
+                    local_head_ref=local_head_ref,
                 )
             else:
                 modified_symbols_cache[changed_file] = _extract_modified_symbols(
@@ -7062,6 +7470,7 @@ class MarkerTestAnalyzer:
                     is_checkout=self.is_checkout,
                     sources_cache=file_sources,
                     check_external_docstring_readers=check_external_docstring_readers,
+                    local_head_ref=local_head_ref,
                 )
 
         # Check each marked test for dependency matches in parallel using ThreadPoolExecutor
@@ -7086,6 +7495,8 @@ class MarkerTestAnalyzer:
                     pr_file_statuses=pr_file_statuses,
                     is_checkout=self.is_checkout,
                     pr_head_ref=pr_head_ref,
+                    local_head_ref=local_head_ref,
+                    force_file_level=pr_head_mismatch,
                 ): node_id
                 for node_id, marked_test in self.marked_tests.items()
             }
@@ -7117,7 +7528,10 @@ class MarkerTestAnalyzer:
             reason=reason,
             marker_expression=self.marker_expression,
             affected_tests=affected_tests,
-            changed_files=[str(cf.resolve().relative_to(self.repo_root)) for cf in changed_files],
+            changed_files=[
+                _format_repo_relative_path(file_path=changed_file, repo_root=self.repo_root)
+                for changed_file in changed_files
+            ],
             total_tests=len(self.marked_tests),
         )
 
@@ -7340,16 +7754,23 @@ def run_github_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, in
             # Fetch the base branch for comparison
             logger.info(msg="Fetching base branch", extra={"base_branch": base_branch})
             try:
-                subprocess.run(
-                    ["git", "-C", str(repo_root), "fetch", "origin", f"{base_branch}:{base_branch}"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
+                fetch_succeeded, _, fetch_stderr = run_command(
+                    command=["git", "-C", str(repo_root), "fetch", "origin", f"{base_branch}:{base_branch}"],
+                    verify_stderr=False,
                     timeout=60,
+                    check=False,
+                    log_errors=False,
                 )
-            except subprocess.CalledProcessError as e:
+                if not fetch_succeeded:
+                    logger.warning(
+                        msg="Failed to fetch base branch",
+                        extra={"base_branch": base_branch, "stderr": fetch_stderr.strip()},
+                    )
+                    # Continue anyway - the branch might already be available
+            except (subprocess.SubprocessError, OSError) as exc:
                 logger.warning(
-                    msg="Failed to fetch base branch", extra={"base_branch": base_branch, "stderr": e.stderr}
+                    msg="Failed to fetch base branch",
+                    extra={"base_branch": base_branch, "error": str(exc)},
                 )
                 # Continue anyway - the branch might already be available
 
@@ -7412,8 +7833,14 @@ def run_local_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, int
 
     analyzer.analyze_dependencies()
 
+    local_head_ref = _resolve_local_head_sha(repo_root=Path.cwd())
+
     try:
-        changed_files = analyzer.get_changed_files(base_branch=args.base, files=args.files)  # keyword args used
+        changed_files = analyzer.get_changed_files(
+            base_branch=args.base,
+            files=args.files,
+            local_head_ref=local_head_ref,
+        )  # keyword args used
     except AnalyzerGitError as exc:
         logger.error(msg=str(exc))
         return None, 1
@@ -7421,7 +7848,7 @@ def run_local_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, int
     if not changed_files:
         logger.warning(msg="No changed files found")
 
-    result = analyzer.analyze_impact(changed_files=changed_files)
+    result = analyzer.analyze_impact(changed_files=changed_files, local_head_ref=local_head_ref)
     return result, 0
 
 
