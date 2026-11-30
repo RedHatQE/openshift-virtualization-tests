@@ -71,8 +71,10 @@ def delete_cdi_configmap_and_secret(hco_namespace_name, admin_client):
         resource.clean_up()
 
 
-def assert_mismatch_related_objects(actual, expected):
-    def _obj_key(obj):
+def assert_mismatch_related_objects(actual: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
+    """Asserts that actual and expected HCO related objects match by name, kind, and namespace."""
+
+    def _obj_key(obj: dict[str, str]) -> tuple[str, str, str]:
         return (obj["name"], obj["kind"], obj.get("namespace", ""))
 
     actual_keys = {_obj_key(obj) for obj in actual}
