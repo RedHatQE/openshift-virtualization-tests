@@ -12,15 +12,18 @@ import base64
 import difflib
 import json
 import textwrap
+from email.message import Message
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
 import pytest
 from pyhelper_utils.shell import run_command
 
 from scripts.tests_analyzer.pytest_marker_analyzer import (
     _OLD_REVISION_CACHE,
+    GITHUB_API_MAX_PER_PAGE,
     AnalyzerGitError,
     AttributeAccessCollector,
     Fixture,
@@ -34,6 +37,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _build_unambiguous_definition_nodes,
     _check_conftest_pathway,
     _check_test_impact,
+    _collect_ancestor_conftest_fixtures,
     _collect_removal_symbols,
     _collect_test_attribute_accesses,
     _collect_test_function_calls,
@@ -44,6 +48,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _extract_deleted_symbols_from_diff,
     _extract_modified_items_from_conftest,
     _extract_modified_symbols,
+    _extract_static_pytest_plugins,
     _fetch_old_file_source,
     _file_uses_runtime_docstrings,
     _format_repo_relative_path,
@@ -52,9 +57,11 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _iter_diff_statements,
     _module_docstring_range,
     _nodes_behaviorally_equal,
+    _non_behavioral_class_members,
     _parse_diff_for_functions,
     _prefetch_pr_diffs,
     _read_new_file_source,
+    _read_pinned_repo_file_with_status,
     _resolve_local_head_sha,
     get_pr_file_diff,
     main,
@@ -100,6 +107,8 @@ def git_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         "GIT_CONFIG",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
     ):
         monkeypatch.delenv(name=variable, raising=False)
     return init_git_repo(repo_path=tmp_path)
@@ -4873,6 +4882,56 @@ class TestAstBehavioralEquivalence:
             "has_runtime_docstring_change"
         )
 
+    @pytest.mark.parametrize(
+        argnames=("new_value", "new_other", "expect_helper_modified"),
+        argvalues=[
+            pytest.param(2, 1, True, id="tainted-call-chain"),
+            pytest.param(1, 2, False, id="unrelated-constant"),
+        ],
+    )
+    def test_eager_default_call_chain_propagation(
+        self,
+        symbol_classifier: Callable[..., SymbolClassification | None],
+        new_value: int,
+        new_other: int,
+        expect_helper_modified: bool,
+    ) -> None:
+        """Changing a constant read via a default-argument call chain keeps a docstring-edited helper modified."""
+        old_source = textwrap.dedent("""\
+            VALUE = 1
+            OTHER = 1
+
+
+            def get_value() -> int:
+                return VALUE
+
+
+            def helper(value: int = get_value()) -> int:
+                \"\"\"old\"\"\"
+                return value
+        """)
+        new_source = textwrap.dedent(f"""\
+            VALUE = {new_value}
+            OTHER = {new_other}
+
+
+            def get_value() -> int:
+                return VALUE
+
+
+            def helper(value: int = get_value()) -> int:
+                \"\"\"new\"\"\"
+                return value
+        """)
+
+        result = symbol_classifier(old_source=old_source, new_source=new_source)
+
+        assert result is not None, "a resolvable diff must produce a classification, not None"
+        assert ("helper" in result.modified_symbols) is expect_helper_modified, (
+            f"VALUE=1->{new_value}, OTHER=1->{new_other} expected helper in modified_symbols "
+            f"to be {expect_helper_modified}, got {result.modified_symbols}"
+        )
+
 
 class TestFetchOldFileSourceRevision:
     """The old file must come from the revision the diff was computed against."""
@@ -8692,6 +8751,54 @@ class TestCrossModuleRuntimeDocstrings:
             f"expected new_symbols={expected_new}, got {classification.new_symbols}"
         )
 
+    @pytest.mark.parametrize(
+        argnames=("test_source", "expected_should_run"),
+        argvalues=[
+            pytest.param(
+                "import pytest\n"
+                "from utils import helper\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_helper():\n"
+                '    assert helper.__doc__ == "Old docs."\n',
+                True,
+                id="reads-dunder-doc",
+            ),
+            pytest.param(
+                "import pytest\n"
+                "from utils import helper\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_helper():\n"
+                "    assert helper() == 1\n",
+                False,
+                id="ignores-docstring",
+            ),
+        ],
+    )
+    def test_pure_deletion_of_function_docstring_respects_external_docstring_reader(
+        self,
+        git_repo: Path,
+        test_source: str,
+        expected_should_run: bool,
+    ) -> None:
+        """Deleting only a function docstring runs tests if and only if an external dependent reads docstrings."""
+        old_utils = 'def helper() -> int:\n    """Old docs."""\n    return 1\n'
+        new_utils = "def helper() -> int:\n    return 1\n"
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils,
+            new_utils_source=new_utils,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is expected_should_run, (
+            f"deleting only helper docstring expected should_run_tests={expected_should_run}, "
+            f"got {result.should_run_tests}"
+        )
+
 
 class TestPrModeHeadShaMismatch:
     """PR mode must fall back conservatively when head SHA or contents_url ref mismatches."""
@@ -9219,6 +9326,66 @@ class TestPrModeHeadShaMismatch:
         )
         assert rejected_diff is None, (
             f"get_pr_file_diff must reject modified file with mismatched ref, got {rejected_diff!r}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="page_two_error",
+        argvalues=[
+            pytest.param(
+                HTTPError(
+                    url="https://api.github.com/repos/owner/repo/pulls/7/files?per_page=100&page=2",
+                    code=500,
+                    msg="Server Error",
+                    hdrs=Message(),
+                    fp=None,
+                ),
+                id="http-error",
+            ),
+            pytest.param(
+                URLError(reason="network unreachable"),
+                id="url-error",
+            ),
+        ],
+    )
+    def test_prefetch_pr_diffs_returns_none_and_clears_renames_on_incomplete_pagination(
+        self,
+        page_two_error: Exception,
+    ) -> None:
+        """_prefetch_pr_diffs returns (None, None) and clears previous_filenames_out if a later page fails."""
+        page_one_payload = [
+            {
+                "filename": "renamed_module.py",
+                "previous_filename": "old_module.py",
+                "status": "renamed",
+                "patch": "@@ -1 +1 @@\n-old\n+new\n",
+            },
+            *[
+                {
+                    "filename": f"module_{index}.py",
+                    "status": "modified",
+                    "patch": "@@ -1 +1 @@\n-old\n+new\n",
+                }
+                for index in range(1, GITHUB_API_MAX_PER_PAGE)
+            ],
+        ]
+        previous_filenames: dict[str, str] = {}
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+            side_effect=[build_pr_files_response(files_payload=page_one_payload), page_two_error],
+        ):
+            diffs, statuses = _prefetch_pr_diffs(
+                repo="owner/repo",
+                pr_number=7,
+                previous_filenames_out=previous_filenames,
+            )
+
+        assert (diffs, statuses) == (None, None), (
+            f"incomplete pagination raising {page_two_error!r} must return (None, None), got {(diffs, statuses)}"
+        )
+        assert not previous_filenames, (
+            f"incomplete pagination raising {page_two_error!r} must clear previous_filenames_out, "
+            f"got {previous_filenames}"
         )
 
 
@@ -10696,4 +10863,3631 @@ class TestAstEquivalenceAndConftestEdgeCases:
         )
         assert "headsha" in error_text, (
             f"unresolved checkout HEAD error must mention expected PR head SHA 'headsha', got {error_text!r}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("added_fixture_name", "file_status", "expected_result"),
+        argvalues=[
+            pytest.param("settings", None, (None, None), id="modified-overrides-chained-ancestor-fixture"),
+            pytest.param("unrelated", None, (set(), set()), id="modified-unused-fixture-outside-chain"),
+            pytest.param("settings", "added", (None, None), id="added-overrides-chained-ancestor-fixture"),
+            pytest.param("unrelated", "added", (set(), set()), id="added-unused-fixture-outside-chain"),
+        ],
+    )
+    def test_cross_conftest_transitive_autouse_chain(
+        self,
+        git_repo: Path,
+        added_fixture_name: str,
+        file_status: str | None,
+        expected_result: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Overriding a fixture transitively used by an ancestor autouse across conftests returns (None, None)."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def setup(middle):
+                return middle
+        """)
+        intermediate_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def settings():
+                return 1
+
+
+            @pytest.fixture()
+            def middle(settings):
+                return settings
+        """)
+        base_files: dict[str, str] = {
+            "conftest.py": root_source,
+            "tests/conftest.py": intermediate_source,
+        }
+        if file_status == "added":
+            head_child_source = textwrap.dedent(f"""\
+                import pytest
+
+
+                @pytest.fixture()
+                def {added_fixture_name}():
+                    return 2
+            """)
+        else:
+            base_child_source = textwrap.dedent("""\
+                import pytest
+
+
+                @pytest.fixture()
+                def existing():
+                    return 0
+            """)
+            base_files["tests/sub/conftest.py"] = base_child_source
+            head_child_source = f"{base_child_source}\n\n@pytest.fixture()\ndef {added_fixture_name}():\n    return 2\n"
+        commit_repo_files(
+            repo_path=git_repo,
+            files=base_files,
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/sub/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/sub/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+            file_status=file_status,
+        )
+
+        assert modified_items == expected_result, (
+            f"adding fixture {added_fixture_name!r} with file_status={file_status!r} in child conftest "
+            f"expected {expected_result}, got {modified_items}"
+        )
+
+    def test_static_in_repo_pytest_plugins_keeps_unrelated_leaf_fixture_narrow(self, git_repo: Path) -> None:
+        """Static in-repo pytest_plugins resolves plugin fixtures so editing an unrelated leaf stays narrow."""
+        root_source = 'pytest_plugins = ["tests.fixtures.shared"]\n'
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def shared_dep():
+                return 1
+        """)
+        parent_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def autouse_fixtures(shared_dep):
+                return shared_dep
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def index_number():
+                return 1
+        """)
+        head_child_source = base_child_source.replace("return 1", "return 2", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/fixtures/shared.py": plugin_source,
+                "tests/conftest.py": parent_source,
+                "tests/network/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/network/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/network/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == ({"index_number"}, set()), (
+            f"editing unrelated leaf fixture under static in-repo pytest_plugins expected "
+            f"({{'index_number'}}, set()), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="override_fixture",
+        argvalues=[
+            pytest.param("shared_dep", id="direct-plugin-fixture"),
+            pytest.param("leaf_dep", id="transitive-plugin-dep"),
+        ],
+    )
+    def test_static_in_repo_pytest_plugins_override_fails_closed(
+        self,
+        git_repo: Path,
+        override_fixture: str,
+    ) -> None:
+        """Overriding a static in-repo plugin fixture used by an ancestor autouse fixture returns (None, None)."""
+        root_source = 'pytest_plugins = ["tests.fixtures.shared"]\n'
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def leaf_dep():
+                return 1
+
+
+            @pytest.fixture()
+            def shared_dep(leaf_dep):
+                return leaf_dep
+        """)
+        parent_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def autouse_fixtures(shared_dep):
+                return shared_dep
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def index_number():
+                return 1
+        """)
+        head_child_source = f"{base_child_source}\n\n@pytest.fixture()\ndef {override_fixture}():\n    return 2\n"
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/fixtures/shared.py": plugin_source,
+                "tests/conftest.py": parent_source,
+                "tests/network/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/network/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/network/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"overriding plugin fixture {override_fixture!r} used by ancestor autouse must return "
+            f"(None, None), got {modified_items}"
+        )
+
+    def test_pytest_builtin_fixtures_on_autouse_under_opaque_parent_stay_narrow(self, git_repo: Path) -> None:
+        """Autouse requesting only pytest built-ins under an opaque parent keeps unrelated leaf edits narrow."""
+        root_source = 'pytest_plugins = ["external_plugin"]\n'
+        parent_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def autouse_setup(tmp_path, monkeypatch, pytestconfig):
+                return tmp_path, monkeypatch, pytestconfig
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def leaf():
+                return 1
+        """)
+        head_child_source = base_child_source.replace("return 1", "return 2", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": parent_source,
+                "tests/sub/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/sub/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/sub/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == ({"leaf"}, set()), (
+            f"editing unrelated leaf fixture with builtin-only autouse under opaque parent expected "
+            f"({{'leaf'}}, set()), got {modified_items}"
+        )
+
+    def test_class_method_eager_default_call_chain_stays_behavioral(self, git_repo: Path) -> None:
+        """Method whose eager default calls an unchanged helper reading a changed constant is not dropped."""
+        old_utils_source = textwrap.dedent("""\
+            VALUE = 1
+
+
+            def get_value():
+                return VALUE
+
+
+            class Service:
+                def method(self, value=get_value()):
+                    \"\"\"Old method docs.\"\"\"
+                    return value
+
+                def other(self):
+                    return 1
+        """)
+        new_utils_source = textwrap.dedent("""\
+            VALUE = 2
+
+
+            def get_value():
+                return VALUE
+
+
+            class Service:
+                def method(self, value=get_value()):
+                    \"\"\"New method docs.\"\"\"
+                    return value
+
+                def other(self):
+                    return 2
+        """)
+        equal_members = _non_behavioral_class_members(
+            old_module=ast.parse(source=old_utils_source),
+            new_module=ast.parse(source=new_utils_source),
+            strip_docstrings=True,
+        )
+        assert "method" not in equal_members.get("Service", set()), (
+            f"Service.method has an eager default calling get_value()->VALUE and must not be dropped as "
+            f"non-behavioral, got equal_members={equal_members}"
+        )
+
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import Service
+
+
+            @pytest.mark.smoke
+            def test_helper():
+                assert Service().method() == 2
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"Service"},
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is True, (
+            f"marked test calling Service().method() must run when VALUE->get_value() feeds method's default, "
+            f"got should_run_tests={result.should_run_tests}"
+        )
+
+    def test_pre_class_module_statement_calling_helper_feeds_class_member(self, git_repo: Path) -> None:
+        """Pre-class statement calling get_value()->VALUE invalidates a downstream class member default."""
+        old_utils_source = textwrap.dedent("""\
+            VALUE = 1
+
+
+            def get_value():
+                return VALUE
+
+
+            if True:
+                DERIVED = get_value()
+
+
+            class Service:
+                def method(self, value=DERIVED):
+                    \"\"\"Old method docs.\"\"\"
+                    return value
+
+                def other(self):
+                    return 1
+        """)
+        new_utils_source = textwrap.dedent("""\
+            VALUE = 2
+
+
+            def get_value():
+                return VALUE
+
+
+            if True:
+                DERIVED = get_value()
+
+
+            class Service:
+                def method(self, value=DERIVED):
+                    \"\"\"New method docs.\"\"\"
+                    return value
+
+                def other(self):
+                    return 2
+        """)
+        equal_members = _non_behavioral_class_members(
+            old_module=ast.parse(source=old_utils_source),
+            new_module=ast.parse(source=new_utils_source),
+            strip_docstrings=True,
+        )
+        assert "method" not in equal_members.get("Service", set()), (
+            f"Service.method referencing pre-class DERIVED = get_value() must not be dropped as non-behavioral, "
+            f"got equal_members={equal_members}"
+        )
+
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import Service
+
+
+            @pytest.mark.smoke
+            def test_helper():
+                assert Service().method() == 2
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"Service"},
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is True, (
+            f"marked test calling Service().method() must run when pre-class statement calling get_value() "
+            f"feeds DERIVED, got should_run_tests={result.should_run_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("new_utils_source", "test_source", "expected_should_run"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    # unrelated comment
+                    def helper() -> int:
+                        return 1
+
+
+                    def other() -> int:
+                        return 10
+                """),
+                textwrap.dedent("""\
+                    import pytest
+                    from utils import helper
+
+
+                    @pytest.mark.smoke
+                    def test_helper():
+                        assert helper.__doc__ == "Helper docs."
+                """),
+                True,
+                id="deleted-docstring-plus-comment-with-doc-reader",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    def helper() -> int:
+                        return 1
+
+
+                    def other() -> int:
+                        return 20
+                """),
+                textwrap.dedent("""\
+                    import pytest
+                    from utils import helper
+
+
+                    @pytest.mark.smoke
+                    def test_helper():
+                        assert helper.__doc__ == "Helper docs."
+                """),
+                True,
+                id="deleted-docstring-plus-other-edit-with-doc-reader",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    # unrelated comment
+                    def helper() -> int:
+                        return 1
+
+
+                    def other() -> int:
+                        return 10
+                """),
+                textwrap.dedent("""\
+                    import pytest
+                    from utils import helper
+
+
+                    @pytest.mark.smoke
+                    def test_helper():
+                        assert helper() == 1
+                """),
+                False,
+                id="deleted-docstring-plus-comment-without-doc-reader",
+            ),
+        ],
+    )
+    def test_deleted_function_docstring_with_other_file_change_respects_doc_readers(
+        self,
+        git_repo: Path,
+        new_utils_source: str,
+        test_source: str,
+        expected_should_run: bool,
+    ) -> None:
+        """Deleting helper.__doc__ alongside a comment or sibling edit triggers only when a reader inspects __doc__."""
+        old_utils_source = textwrap.dedent("""\
+            def helper() -> int:
+                \"\"\"Helper docs.\"\"\"
+                return 1
+
+
+            def other() -> int:
+                return 10
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"helper"},
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is expected_should_run, (
+            f"deleted function docstring with non-empty changed_lines expected "
+            f"should_run_tests={expected_should_run}, got {result.should_run_tests}"
+        )
+
+    def test_class_method_docstring_deletion_with_sibling_edit_flags_doc_reader(self, git_repo: Path) -> None:
+        """Deleting a method docstring alongside a sibling method edit keeps Service and method flagged."""
+        old_utils_source = textwrap.dedent("""\
+            class Service:
+                def method(self) -> int:
+                    \"\"\"Method docs.\"\"\"
+                    return 1
+
+                def other(self) -> int:
+                    return 10
+        """)
+        new_utils_source = textwrap.dedent("""\
+            class Service:
+                def method(self) -> int:
+                    return 1
+
+                def other(self) -> int:
+                    return 20
+        """)
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import Service
+
+
+            @pytest.mark.smoke
+            def test_helper():
+                assert Service.method.__doc__ == "Method docs."
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"Service"},
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=utils_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+            allow_docstring_stripping=False,
+        )
+        assert classification is not None, "expected SymbolClassification for class method docstring deletion"
+        assert "Service" in classification.modified_symbols, (
+            f"Service must remain in modified_symbols when method docstring is deleted, got {classification}"
+        )
+        assert "Service" not in classification.modified_members, (
+            f"Service must not be narrowed to only sibling member when method docstring is deleted, "
+            f"got {classification}"
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is True, (
+            f"test reading Service.method.__doc__ must run when method docstring is deleted alongside sibling edit, "
+            f"got should_run_tests={result.should_run_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_source", "new_source"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    def helper() -> int:
+                        \"\"\"First helper docs.\"\"\"
+                        return 1
+
+
+                    def helper() -> int:
+                        return 2
+                """),
+                textwrap.dedent("""\
+                    def helper() -> int:
+                        return 1
+
+
+                    def helper() -> int:
+                        return 2
+                """),
+                id="duplicated-function-docstring-deletion",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    FLAG = True
+                    if FLAG:
+                        def helper() -> int:
+                            \"\"\"Conditional helper docs.\"\"\"
+                            return 1
+                """),
+                textwrap.dedent("""\
+                    FLAG = True
+                    if FLAG:
+                        def helper() -> int:
+                            return 1
+                """),
+                id="conditional-function-docstring-deletion",
+            ),
+        ],
+    )
+    def test_pure_deletion_unattributed_docstring_sets_runtime_flag(
+        self,
+        git_repo: Path,
+        old_source: str,
+        new_source: str,
+    ) -> None:
+        """Pure deletion of a docstring outside unambiguous definitions sets has_runtime_docstring_change=True."""
+        commit_repo_files(repo_path=git_repo, files={"utils.py": old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"utils.py": new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["utils.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+            allow_docstring_stripping=False,
+        )
+
+        assert classification is not None, "expected SymbolClassification for pure docstring deletion"
+        assert classification.has_runtime_docstring_change is True, (
+            f"deleting docstring inside duplicated/conditional function with allow_docstring_stripping=False "
+            f"must set has_runtime_docstring_change=True, got {classification}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("root_source", "base_child_source", "head_child_source", "expected_result"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    import LOGGER
+                    import pytest
+
+
+                    def _helper():
+                        return "root"
+
+
+                    def pytest_collection_modifyitems(config, items):
+                        return LOGGER, config, items
+
+
+                    @pytest.fixture(autouse=True)
+                    def root_setup():
+                        return _helper()
+                """),
+                textwrap.dedent("""\
+                    LOGGER = "child_v1"
+
+
+                    def _helper():
+                        return "child_v1"
+
+
+                    def config():
+                        return "child_v1"
+                """),
+                textwrap.dedent("""\
+                    LOGGER = "child_v2"
+
+
+                    def _helper():
+                        return "child_v2"
+
+
+                    def config():
+                        return "child_v2"
+                """),
+                (set(), {"LOGGER", "_helper", "config"}),
+                id="child-local-functions-and-logger-do-not-collide-with-ancestor-hook-or-autouse",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    import pytest
+
+                    LOGGER = "root"
+
+
+                    def _helper():
+                        return "root"
+
+
+                    def pytest_collection_modifyitems(config, items):
+                        return LOGGER, config, items
+
+
+                    @pytest.fixture(autouse=True)
+                    def root_setup():
+                        return _helper()
+                """),
+                textwrap.dedent("""\
+                    LOGGER = "child_v1"
+
+
+                    def _helper():
+                        return "child_v1"
+                """),
+                textwrap.dedent("""\
+                    LOGGER = "child_v2"
+
+
+                    def _helper():
+                        return "child_v2"
+                """),
+                ({"LOGGER"}, {"LOGGER", "_helper"}),
+                id="child-local-logger-with-root-plain-assign-stays-narrow",
+            ),
+        ],
+    )
+    def test_separated_local_vs_fixture_namespace_keeps_child_edits_narrow(
+        self,
+        git_repo: Path,
+        root_source: str,
+        base_child_source: str,
+        head_child_source: str,
+        expected_result: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Ancestor hook/autouse local symbol references do not falsely collide with same-named child helpers."""
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_result, (
+            f"editing child local symbols with same names as ancestor hook/autouse references expected "
+            f"{expected_result}, got {modified_items}"
+        )
+
+    def test_child_own_autouse_calling_modified_local_helper_returns_none_tuple(self, git_repo: Path) -> None:
+        """Child conftest modifying a local helper called by its own autouse fixture returns (None, None)."""
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            def _helper():
+                return 1
+
+
+            @pytest.fixture(autouse=True)
+            def child_setup():
+                return _helper()
+        """)
+        head_child_source = base_child_source.replace("return 1", "return 2", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={"tests/conftest.py": base_child_source},
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"editing local _helper called by child conftest's own autouse fixture must return (None, None), "
+            f"got {modified_items}"
+        )
+
+    def test_unresolved_import_from_fixture_in_ancestor_autouse_fails_closed(self, git_repo: Path) -> None:
+        """Ancestor autouse requesting an unparsed ImportFrom fixture fails closed even when parent is non-opaque."""
+        root_source = textwrap.dedent("""\
+            import pytest
+            from some_pkg.fixtures import middle
+
+
+            @pytest.fixture(autouse=True)
+            def setup(middle):
+                return middle
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def settings():
+                return 1
+        """)
+        head_child_source = base_child_source.replace("return 1", "return 2", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        _, has_opaque_parent, _ = _collect_ancestor_conftest_fixtures(
+            conftest_path=feature_paths["tests/conftest.py"],
+            repo_root=git_repo,
+        )
+        assert has_opaque_parent is False, (
+            f"ancestor with plain ImportFrom fixture should not mark parent opaque, got {has_opaque_parent}"
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"modifying fixture under ancestor autouse requesting unresolved ImportFrom fixture must return "
+            f"(None, None), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("edited_fixture", "expected_result"),
+        argvalues=[
+            pytest.param("base_fix", (None, None), id="edited-fixture-requested-by-own-plugin-autouse"),
+            pytest.param("unrelated_fix", ({"unrelated_fix"}, set()), id="edited-unrelated-fixture-stays-narrow"),
+        ],
+    )
+    def test_modified_conftest_own_unchanged_pytest_plugins_resolved(
+        self,
+        git_repo: Path,
+        edited_fixture: str,
+        expected_result: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Unchanged static pytest_plugins in a modified conftest are resolved to trace autouse fixture chains."""
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def auto_use_base(base_fix):
+                return base_fix
+        """)
+        base_conftest_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = ["plugins.autouse_mod"]
+
+
+            @pytest.fixture()
+            def base_fix():
+                return "base_v1"
+
+
+            @pytest.fixture()
+            def unrelated_fix():
+                return "unrelated_v1"
+        """)
+        if edited_fixture == "base_fix":
+            head_conftest_source = base_conftest_source.replace('"base_v1"', '"base_v2"', 1)
+        else:
+            head_conftest_source = base_conftest_source.replace('"unrelated_v1"', '"unrelated_v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "plugins/autouse_mod.py": plugin_source,
+                "conftest.py": base_conftest_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"conftest.py": head_conftest_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_result, (
+            f"editing {edited_fixture!r} in conftest with unchanged static pytest_plugins expected "
+            f"{expected_result}, got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("source", "expected_plugins", "expected_is_dynamic"),
+        argvalues=[
+            pytest.param('pytest_plugins = "plugins.mod_a"\n', ["plugins.mod_a"], False, id="string-constant"),
+            pytest.param(
+                'pytest_plugins = ["plugins.mod_a", "plugins.mod_b"]\n',
+                ["plugins.mod_a", "plugins.mod_b"],
+                False,
+                id="list-of-strings",
+            ),
+            pytest.param(
+                'pytest_plugins = ("plugins.mod_a", "plugins.mod_b")\n',
+                ["plugins.mod_a", "plugins.mod_b"],
+                False,
+                id="tuple-of-strings",
+            ),
+            pytest.param(
+                'pytest_plugins: list[str] = ["plugins.mod_a"]\n',
+                ["plugins.mod_a"],
+                False,
+                id="annotated-assignment",
+            ),
+            pytest.param(
+                'pytest_plugins = ["plugins.mod_a"]\npytest_plugins.append("plugins.mod_b")\n',
+                [],
+                True,
+                id="dynamic-append-mutation",
+            ),
+            pytest.param(
+                'PLUGIN_NAME = "plugins.mod_a"\npytest_plugins = [PLUGIN_NAME]\n',
+                [],
+                True,
+                id="non-literal-element",
+            ),
+        ],
+    )
+    def test_extract_static_pytest_plugins(
+        self,
+        source: str,
+        expected_plugins: list[str],
+        expected_is_dynamic: bool,
+    ) -> None:
+        """_extract_static_pytest_plugins distinguishes static string/sequence declarations from dynamic forms."""
+        plugin_modules, is_dynamic = _extract_static_pytest_plugins(tree=ast.parse(source=source))
+
+        assert (plugin_modules, is_dynamic) == (expected_plugins, expected_is_dynamic), (
+            f"for source {source!r} expected ({expected_plugins}, {expected_is_dynamic}), "
+            f"got ({plugin_modules}, {is_dynamic})"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("child_fixture_name", "expected_result"),
+        argvalues=[
+            pytest.param("leaf", ({"leaf"}, set()), id="unrelated-leaf-stays-narrow"),
+            pytest.param("shared_dep", (None, None), id="override-package-plugin-autouse-dep-fails-closed"),
+        ],
+    )
+    def test_static_pytest_plugins_package_init_resolution(
+        self,
+        git_repo: Path,
+        child_fixture_name: str,
+        expected_result: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Static pytest_plugins = ['plugins'] falls back to plugins/__init__.py when plugins.py does not exist."""
+        root_source = 'pytest_plugins = ["plugins"]\n'
+        package_init_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def shared_dep():
+                return 1
+
+
+            @pytest.fixture(autouse=True)
+            def pkg_autouse(shared_dep):
+                return shared_dep
+        """)
+        base_child_source = textwrap.dedent(f"""\
+            import pytest
+
+
+            @pytest.fixture()
+            def {child_fixture_name}():
+                return 1
+        """)
+        head_child_source = base_child_source.replace("return 1", "return 2", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "plugins/__init__.py": package_init_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_result, (
+            f"editing {child_fixture_name!r} with package plugin plugins/__init__.py expected "
+            f"{expected_result}, got {modified_items}"
+        )
+
+    def test_read_pinned_repo_file_with_status_checkout_mode_uses_git_show(self, git_repo: Path) -> None:
+        """PR --checkout mode reads pinned files via local git show with zero GitHub API calls."""
+        committed_source = 'pytest_plugins = ["plugins"]\n'
+        written_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={"conftest.py": committed_source},
+            message="base",
+        )
+        head_sha = _resolve_local_head_sha(repo_root=git_repo)
+        assert head_sha is not None, "expected resolved local HEAD SHA in initialized git repo"
+        github_pr_info = {"repo": "org/repo", "pr_number": 42, "token": "secret-token"}
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_file_at_ref_with_status",
+            side_effect=AssertionError("GitHub API must not be called in --checkout mode"),
+        ) as mock_github_fetch:
+            found_result = _read_pinned_repo_file_with_status(
+                file_path=written_paths["conftest.py"],
+                repo_root=git_repo,
+                github_pr_info=github_pr_info,
+                pr_head_ref=head_sha,
+                is_checkout=True,
+            )
+            missing_result = _read_pinned_repo_file_with_status(
+                file_path=git_repo / "nonexistent_conftest.py",
+                repo_root=git_repo,
+                github_pr_info=github_pr_info,
+                pr_head_ref=head_sha,
+                is_checkout=True,
+            )
+
+        assert found_result == (committed_source, False), (
+            f"checkout mode git show for committed file expected ({committed_source!r}, False), got {found_result}"
+        )
+        assert missing_result == (None, True), (
+            f"checkout mode git show for absent file at valid commit expected (None, True), got {missing_result}"
+        )
+        mock_github_fetch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        argnames=("commit_exists", "expected_result"),
+        argvalues=[
+            pytest.param(False, (None, False), id="missing-commit-fails-closed"),
+            pytest.param(True, (None, True), id="existing-commit-confirms-absent-path"),
+        ],
+    )
+    def test_read_pinned_repo_file_with_status_missing_commit_guard(
+        self,
+        git_repo: Path,
+        commit_exists: bool,
+        expected_result: tuple[str | None, bool],
+    ) -> None:
+        """Missing-path stderr from git show returns (None, False) when _git_commit_exists is False."""
+        target_file = git_repo / "conftest.py"
+        pinned_ref = "deadbeef"
+        missing_path_stderr = f"fatal: path 'conftest.py' does not exist in '{pinned_ref}'\n"
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                return_value=(False, "", missing_path_stderr),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._git_commit_exists",
+                return_value=commit_exists,
+            ) as mock_commit_exists,
+        ):
+            read_result = _read_pinned_repo_file_with_status(
+                file_path=target_file,
+                repo_root=git_repo,
+                local_head_ref=pinned_ref,
+            )
+
+        assert read_result == expected_result, (
+            f"_read_pinned_repo_file_with_status with _git_commit_exists={commit_exists} expected "
+            f"{expected_result}, got {read_result}"
+        )
+        mock_commit_exists.assert_called_once_with(repo_root=git_repo, ref=pinned_ref)
+
+    def test_invalidated_helper_mutating_shared_container_keeps_top_level_consumer_behavioral(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Top-level consumer default reading a container mutated by an invalidated helper stays behavioral."""
+        old_utils_source = textwrap.dedent("""\
+            SECRET = 1
+            CONFIG = []
+
+
+            def setup():
+                CONFIG.append(SECRET)
+
+
+            setup()
+
+
+            def consumer(value=tuple(CONFIG)):
+                \"\"\"Old consumer docs.\"\"\"
+                return value
+        """)
+        new_utils_source = textwrap.dedent("""\
+            SECRET = 2
+            CONFIG = []
+
+
+            def setup():
+                CONFIG.append(SECRET)
+
+
+            setup()
+
+
+            def consumer(value=tuple(CONFIG)):
+                \"\"\"New consumer docs.\"\"\"
+                return value
+        """)
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import consumer
+
+
+            @pytest.mark.smoke
+            def test_consumer():
+                assert consumer() == (2,)
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"consumer"},
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=utils_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, (
+            "expected SymbolClassification for top-level invalidated helper container mutation"
+        )
+        assert "consumer" in classification.modified_symbols, (
+            f"consumer referencing CONFIG mutated by setup()->SECRET must remain behavioral, "
+            f"got modified_symbols={classification.modified_symbols}"
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is True, (
+            f"marked test importing consumer must run when setup()->SECRET mutates CONFIG, "
+            f"got should_run_tests={result.should_run_tests}"
+        )
+
+    def test_invalidated_helper_mutating_shared_container_keeps_class_member_behavioral(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Class member default reading a container mutated by an invalidated pre-class helper stays behavioral."""
+        old_utils_source = textwrap.dedent("""\
+            SECRET = 1
+            CONFIG = []
+
+
+            def setup():
+                CONFIG.append(SECRET)
+
+
+            setup()
+
+
+            class Service:
+                def method(self, value=tuple(CONFIG)):
+                    \"\"\"Old method docs.\"\"\"
+                    return value
+
+                def other(self):
+                    return 1
+        """)
+        new_utils_source = textwrap.dedent("""\
+            SECRET = 2
+            CONFIG = []
+
+
+            def setup():
+                CONFIG.append(SECRET)
+
+
+            setup()
+
+
+            class Service:
+                def method(self, value=tuple(CONFIG)):
+                    \"\"\"New method docs.\"\"\"
+                    return value
+
+                def other(self):
+                    return 2
+        """)
+        equal_members = _non_behavioral_class_members(
+            old_module=ast.parse(source=old_utils_source),
+            new_module=ast.parse(source=new_utils_source),
+            strip_docstrings=True,
+        )
+        assert "method" not in equal_members.get("Service", set()), (
+            f"Service.method referencing CONFIG mutated by setup()->SECRET must not be dropped as non-behavioral, "
+            f"got equal_members={equal_members}"
+        )
+
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import Service
+
+
+            @pytest.mark.smoke
+            def test_service_method():
+                assert Service().method() == (2,)
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"Service"},
+        )
+
+        result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert result.should_run_tests is True, (
+            f"marked test calling Service().method() must run when setup()->SECRET mutates CONFIG, "
+            f"got should_run_tests={result.should_run_tests}"
+        )
+
+    def test_overriding_builtin_fixture_requested_by_ancestor_autouse_returns_none_tuple(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Child conftest modifying a built-in pytest fixture override requested by ancestor autouse fails closed."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def setup(tmp_path):
+                return tmp_path
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def tmp_path():
+                return "override_v1"
+        """)
+        head_child_source = base_child_source.replace('"override_v1"', '"override_v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"modifying child tmp_path override requested by ancestor autouse setup must return (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("entry_source", "fixture_decorator"),
+        argvalues=[
+            pytest.param(
+                "def pytest_configure(config):\n    return my_fix\n",
+                "@pytest.fixture()",
+                id="hook-references-plain-local-fixture",
+            ),
+            pytest.param(
+                "def pytest_configure(config):\n    return my_fix\n",
+                '@pytest.fixture(name="my_alias")',
+                id="hook-references-aliased-local-fixture",
+            ),
+            pytest.param(
+                "@pytest.fixture(autouse=True)\ndef auto_setup():\n    return my_fix\n",
+                "@pytest.fixture()",
+                id="autouse-references-plain-local-fixture",
+            ),
+            pytest.param(
+                "@pytest.fixture(autouse=True)\ndef auto_setup():\n    return my_fix\n",
+                '@pytest.fixture(name="my_alias")',
+                id="autouse-references-aliased-local-fixture",
+            ),
+        ],
+    )
+    def test_local_symbol_reference_to_modified_local_fixture_returns_none_tuple(
+        self,
+        git_repo: Path,
+        entry_source: str,
+        fixture_decorator: str,
+    ) -> None:
+        """Hook or autouse referencing a modified local fixture or aliased fixture by Python name fails closed."""
+        old_source = f"import pytest\n\n\n{fixture_decorator}\ndef my_fix():\n    return 1\n\n\n{entry_source}"
+        new_source = old_source.replace("return 1", "return 2", 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"local symbol reference to modified fixture ({fixture_decorator}) must return (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("alias_statement",),
+        argvalues=[
+            pytest.param("alias_fix = target_fix", id="plain-assign-alias"),
+            pytest.param("alias_fix: object = target_fix", id="ann-assign-alias"),
+        ],
+    )
+    def test_plain_assign_fixture_alias_requested_by_autouse_returns_none_tuple(
+        self,
+        git_repo: Path,
+        alias_statement: str,
+    ) -> None:
+        """Editing target_fix when autouse requests an Assign/AnnAssign alias_fix = target_fix fails closed."""
+        old_source = textwrap.dedent(f"""\
+            import pytest
+
+
+            @pytest.fixture()
+            def target_fix():
+                return 1
+
+
+            {alias_statement}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(alias_fix):
+                return alias_fix
+        """)
+        new_source = old_source.replace("return 1", "return 2", 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"editing target_fix behind {alias_statement!r} requested by autouse must return (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("factory_statement",),
+        argvalues=[
+            pytest.param("shared_fix = make_fixture()", id="plain-assign-factory"),
+            pytest.param("shared_fix: object = make_fixture()", id="ann-assign-factory"),
+        ],
+    )
+    def test_factory_assigned_fixture_requested_by_autouse_fails_closed(
+        self,
+        git_repo: Path,
+        factory_statement: str,
+    ) -> None:
+        """Autouse requesting a factory-assigned fixture fails closed when another fixture is edited."""
+        old_source = textwrap.dedent(f"""\
+            import pytest
+
+
+            def make_fixture():
+                @pytest.fixture()
+                def _inner():
+                    return 1
+
+                return _inner
+
+
+            {factory_statement}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(shared_fix):
+                return shared_fix
+
+
+            @pytest.fixture()
+            def leaf():
+                return "leaf_v1"
+        """)
+        new_source = old_source.replace('"leaf_v1"', '"leaf_v2"', 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"editing leaf under autouse requesting {factory_statement!r} must fail closed with (None, None), "
+            f"got {modified_items}"
+        )
+
+    def test_unchanged_star_import_in_modified_conftest_fails_closed(self, git_repo: Path) -> None:
+        """Unchanged star import in modified conftest marks scope opaque when autouse requests imported fixture."""
+        old_source = textwrap.dedent("""\
+            import pytest
+            from external_fixtures import *
+
+
+            @pytest.fixture(autouse=True)
+            def setup(star_imported_fix):
+                return star_imported_fix
+
+
+            @pytest.fixture()
+            def leaf():
+                return 1
+        """)
+        new_source = old_source.replace("return 1", "return 2", 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"editing leaf in conftest with unchanged star import and autouse requesting star_imported_fix "
+            f"must return (None, None), got {modified_items}"
+        )
+
+    def test_child_unparsed_import_from_override_masking_ancestor_fixture_fails_closed(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Unchanged child ImportFrom overriding an ancestor fixture requested by ancestor autouse fails closed."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def shared_fix():
+                return 1
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(shared_fix):
+                return shared_fix
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+            from my_fixtures import shared_fix
+
+
+            @pytest.fixture()
+            def leaf():
+                return "leaf_v1"
+        """)
+        head_child_source = base_child_source.replace('"leaf_v1"', '"leaf_v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"editing leaf in child conftest with unparsed ImportFrom shared_fix masking ancestor fixture "
+            f"must return (None, None), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("alias_statement",),
+        argvalues=[
+            pytest.param("aliased_fix = ext_fix", id="plain-assign"),
+            pytest.param("aliased_fix: object = ext_fix", id="ann-assign"),
+        ],
+    )
+    def test_bare_name_alias_of_unparsed_import_from_fixture_requested_by_autouse_fails_closed(
+        self,
+        git_repo: Path,
+        alias_statement: str,
+    ) -> None:
+        """Bare-Name Assign/AnnAssign alias of an unparsed ImportFrom fixture requested by autouse fails closed."""
+        old_source = textwrap.dedent(f"""\
+            import pytest
+            from ext_mod import ext_fix
+
+
+            {alias_statement}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(aliased_fix):
+                return aliased_fix
+
+
+            @pytest.fixture()
+            def leaf():
+                return "leaf_v1"
+        """)
+        new_source = old_source.replace('"leaf_v1"', '"leaf_v2"', 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"autouse requesting unparsed ImportFrom alias {alias_statement!r} must return (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("alias_statement",),
+        argvalues=[
+            pytest.param("aliased_fix = factory_fix", id="plain-assign"),
+            pytest.param("aliased_fix: object = factory_fix", id="ann-assign"),
+        ],
+    )
+    def test_bare_name_alias_of_factory_assigned_fixture_requested_by_autouse_fails_closed(
+        self,
+        git_repo: Path,
+        alias_statement: str,
+    ) -> None:
+        """Bare-Name Assign/AnnAssign alias of a factory-assigned fixture requested by autouse fails closed."""
+        old_source = textwrap.dedent(f"""\
+            import pytest
+
+
+            def make_fixture():
+                @pytest.fixture()
+                def _inner():
+                    return 1
+
+                return _inner
+
+
+            factory_fix = make_fixture()
+            {alias_statement}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(aliased_fix):
+                return aliased_fix
+
+
+            @pytest.fixture()
+            def leaf():
+                return "leaf_v1"
+        """)
+        new_source = old_source.replace('"leaf_v1"', '"leaf_v2"', 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"autouse requesting factory-assigned fixture alias {alias_statement!r} must return (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("alias_statement",),
+        argvalues=[
+            pytest.param("aliased_fix = plugin_fix", id="plain-assign"),
+            pytest.param("aliased_fix: object = plugin_fix", id="ann-assign"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        argnames=("edited_token", "expected_items"),
+        argvalues=[
+            pytest.param("leaf_v1", (None, None), id="modified-leaf-fails-closed"),
+            pytest.param("unrelated_v1", ({"unrelated"}, set()), id="unrelated-edit-stays-narrow"),
+        ],
+    )
+    def test_bare_name_alias_of_resolved_plugin_fixture_tracks_leaf_and_stays_narrow(
+        self,
+        git_repo: Path,
+        alias_statement: str,
+        edited_token: str,
+        expected_items: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Bare-Name alias of a statically resolved pytest_plugins fixture tracks leaf and stays narrow."""
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def plugin_fix(leaf):
+                return leaf
+        """)
+        base_conftest_source = textwrap.dedent(f"""\
+            import pytest
+            from my_plugin import plugin_fix
+
+            pytest_plugins = ["my_plugin"]
+
+            {alias_statement}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(aliased_fix):
+                return aliased_fix
+
+
+            @pytest.fixture()
+            def leaf():
+                return "leaf_v1"
+
+
+            @pytest.fixture()
+            def unrelated():
+                return "unrelated_v1"
+        """)
+        head_conftest_source = base_conftest_source.replace(edited_token, f"{edited_token}_updated", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "my_plugin.py": plugin_source,
+                "conftest.py": base_conftest_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"conftest.py": head_conftest_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_items, (
+            f"editing {edited_token!r} with resolved plugin alias {alias_statement!r} must return "
+            f"{expected_items}, got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("alias_statement",),
+        argvalues=[
+            pytest.param("aliased_fix = _impl", id="plain-assign"),
+            pytest.param("aliased_fix: object = _impl", id="ann-assign"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        argnames=("edited_token", "expected_items"),
+        argvalues=[
+            pytest.param("unrelated_v1", ({"unrelated"}, set()), id="unrelated-edit-stays-narrow-opaque-parent"),
+            pytest.param("custom_v1", (None, None), id="modified-custom-fix-fails-closed"),
+        ],
+    )
+    def test_bare_name_alias_of_custom_named_fixture_under_opaque_parent(
+        self,
+        git_repo: Path,
+        alias_statement: str,
+        edited_token: str,
+        expected_items: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Bare-Name alias of a same-tree custom-named fixture stays narrow on unrelated edit under opaque parent."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = get_dynamic_plugins()
+
+
+            @pytest.fixture()
+            def aliased_fix():
+                return "base"
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(aliased_fix):
+                return aliased_fix
+        """)
+        base_child_source = textwrap.dedent(f"""\
+            import pytest
+
+
+            @pytest.fixture(name="custom_fix")
+            def _impl():
+                return "custom_v1"
+
+
+            {alias_statement}
+
+
+            @pytest.fixture()
+            def unrelated():
+                return "unrelated_v1"
+        """)
+        head_child_source = base_child_source.replace(edited_token, f"{edited_token}_updated", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_items, (
+            f"editing {edited_token!r} with custom-named fixture alias {alias_statement!r} under opaque parent "
+            f"must return {expected_items}, got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("edited_token", "expected_items"),
+        argvalues=[
+            pytest.param("leaf_v1", (None, None), id="modified-leaf-fails-closed"),
+            pytest.param("unrelated_v1", ({"unrelated_fix"}, set()), id="unrelated-edit-stays-narrow"),
+        ],
+    )
+    def test_aliased_import_from_resolved_plugin_override_tracks_leaf_and_stays_narrow(
+        self,
+        git_repo: Path,
+        edited_token: str,
+        expected_items: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Child aliased ImportFrom override from resolved plugin_a follows impl_fix->leaf_fix and stays narrow."""
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def impl_fix(leaf_fix):
+                return leaf_fix
+        """)
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = ["plugin_a"]
+
+
+            @pytest.fixture()
+            def shared():
+                return 1
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(shared):
+                return shared
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+            from plugin_a import impl_fix as shared
+
+
+            @pytest.fixture()
+            def leaf_fix():
+                return "leaf_v1"
+
+
+            @pytest.fixture()
+            def unrelated_fix():
+                return "unrelated_v1"
+        """)
+        head_child_source = base_child_source.replace(edited_token, f"{edited_token}_updated", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "plugin_a.py": plugin_source,
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_items, (
+            f"editing {edited_token!r} with child 'from plugin_a import impl_fix as shared' override "
+            f"must return {expected_items}, got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("is_new_conftest",),
+        argvalues=[
+            pytest.param(True, id="added-child-conftest"),
+            pytest.param(False, id="existing-child-conftest"),
+        ],
+    )
+    def test_newly_added_builtin_fixture_override_requested_by_ancestor_autouse_returns_none_tuple(
+        self,
+        git_repo: Path,
+        is_new_conftest: bool,
+    ) -> None:
+        """Adding a tmp_path fixture in a new or existing child conftest fails closed under ancestor autouse."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(tmp_path):
+                return tmp_path
+        """)
+        base_files: dict[str, str] = {"conftest.py": root_source}
+        if is_new_conftest:
+            head_child_source = textwrap.dedent("""\
+                import pytest
+
+
+                @pytest.fixture()
+                def tmp_path():
+                    return "custom_tmp_path"
+            """)
+            file_status: str | None = "added"
+        else:
+            base_child_source = textwrap.dedent("""\
+                import pytest
+
+
+                @pytest.fixture()
+                def existing_fix():
+                    return 1
+            """)
+            base_files["tests/conftest.py"] = base_child_source
+            head_child_source = textwrap.dedent("""\
+                import pytest
+
+
+                @pytest.fixture()
+                def existing_fix():
+                    return 1
+
+
+                @pytest.fixture()
+                def tmp_path():
+                    return "custom_tmp_path"
+            """)
+            file_status = None
+
+        commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+            file_status=file_status,
+        )
+
+        assert modified_items == (None, None), (
+            f"adding brand-new tmp_path fixture override (is_new_conftest={is_new_conftest}) requested by "
+            f"ancestor autouse must return (None, None), got {modified_items}"
+        )
+
+    def test_deleting_pre_class_mutating_helper_call_keeps_class_member_behavioral(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Deleting a pre-class mutating helper call keeps a subsequent class member behavioral."""
+        old_utils_source = textwrap.dedent("""\
+            STATE = []
+
+
+            def mutate():
+                STATE.append(1)
+
+
+            mutate()
+
+
+            class Service:
+                def bar(self, val=list(STATE)):
+                    \"\"\"Old bar docstring.\"\"\"
+                    return val
+
+                def other(self):
+                    return 1
+        """)
+        new_utils_source = textwrap.dedent("""\
+            STATE = []
+
+
+            def mutate():
+                STATE.append(1)
+
+
+            class Service:
+                def bar(self, val=list(STATE)):
+                    \"\"\"New bar docstring.\"\"\"
+                    return val
+
+                def other(self):
+                    return 1
+        """)
+        equal_members = _non_behavioral_class_members(
+            old_module=ast.parse(source=old_utils_source),
+            new_module=ast.parse(source=new_utils_source),
+            strip_docstrings=True,
+        )
+        assert "bar" not in equal_members.get("Service", set()), (
+            f"Service.bar referencing STATE after deleted pre-class mutate() call must stay behavioral, "
+            f"got equal_members={equal_members}"
+        )
+        assert "other" in equal_members.get("Service", set()), (
+            f"unchanged Service.other should remain non-behavioral, got equal_members={equal_members}"
+        )
+
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import Service
+
+
+            @pytest.mark.smoke
+            def test_helper():
+                assert Service().bar() == []
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"Service"},
+        )
+
+        impact_result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert impact_result.should_run_tests is True, (
+            f"marked test calling Service().bar() must run after deleting pre-class mutate() call, "
+            f"got should_run_tests={impact_result.should_run_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_utils_source", "new_utils_source"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    STATE = []
+
+
+                    def mutate():
+                        STATE.append(1)
+                        return 1
+
+
+                    X = 0
+
+
+                    def target(val=list(STATE)):
+                        \"\"\"Old target docstring.\"\"\"
+                        return val
+                """),
+                textwrap.dedent("""\
+                    STATE = []
+
+
+                    def mutate():
+                        STATE.append(1)
+                        return 1
+
+
+                    X = mutate()
+
+
+                    def target(val=list(STATE)):
+                        \"\"\"New target docstring.\"\"\"
+                        return val
+                """),
+                id="direct-assignment-change-to-mutate-call",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    FLAG = False
+                    STATE = []
+
+
+                    def maybe_mutate():
+                        if FLAG:
+                            STATE.append(1)
+                        return FLAG
+
+
+                    X = maybe_mutate()
+
+
+                    def target(val=list(STATE)):
+                        \"\"\"Old target docstring.\"\"\"
+                        return val
+                """),
+                textwrap.dedent("""\
+                    FLAG = True
+                    STATE = []
+
+
+                    def maybe_mutate():
+                        if FLAG:
+                            STATE.append(1)
+                        return FLAG
+
+
+                    X = maybe_mutate()
+
+
+                    def target(val=list(STATE)):
+                        \"\"\"New target docstring.\"\"\"
+                        return val
+                """),
+                id="invalidated-assignment-via-flag-change",
+            ),
+        ],
+    )
+    def test_changed_or_invalidated_mutating_assignment_keeps_downstream_top_level_target_behavioral(
+        self,
+        git_repo: Path,
+        old_utils_source: str,
+        new_utils_source: str,
+    ) -> None:
+        """Changed or invalidated assignment mutating STATE keeps downstream top-level target behavioral."""
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import target
+
+
+            @pytest.mark.smoke
+            def test_helper():
+                assert target() == [1]
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"target"},
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=utils_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, (
+            "expected SymbolClassification for mutating assignment affecting downstream top-level target"
+        )
+        assert "target" in classification.modified_symbols, (
+            f"downstream target reading STATE mutated by X assignment must remain behavioral, "
+            f"got modified_symbols={classification.modified_symbols}"
+        )
+
+        impact_result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert impact_result.should_run_tests is True, (
+            f"marked test calling target() must run when upstream assignment mutates STATE, "
+            f"got should_run_tests={impact_result.should_run_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_utils_source", "new_utils_source"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    STATE = []
+
+
+                    def mutate():
+                        STATE.append(1)
+                        return 1
+
+
+                    X = 0
+
+
+                    class Service:
+                        def target(self, val=list(STATE)):
+                            \"\"\"Old target docstring.\"\"\"
+                            return val
+
+                        def other(self):
+                            return 1
+                """),
+                textwrap.dedent("""\
+                    STATE = []
+
+
+                    def mutate():
+                        STATE.append(1)
+                        return 1
+
+
+                    X = mutate()
+
+
+                    class Service:
+                        def target(self, val=list(STATE)):
+                            \"\"\"New target docstring.\"\"\"
+                            return val
+
+                        def other(self):
+                            return 1
+                """),
+                id="direct-assignment-change-to-mutate-call",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    FLAG = False
+                    STATE = []
+
+
+                    def maybe_mutate():
+                        if FLAG:
+                            STATE.append(1)
+                        return FLAG
+
+
+                    X = maybe_mutate()
+
+
+                    class Service:
+                        def target(self, val=list(STATE)):
+                            \"\"\"Old target docstring.\"\"\"
+                            return val
+
+                        def other(self):
+                            return 1
+                """),
+                textwrap.dedent("""\
+                    FLAG = True
+                    STATE = []
+
+
+                    def maybe_mutate():
+                        if FLAG:
+                            STATE.append(1)
+                        return FLAG
+
+
+                    X = maybe_mutate()
+
+
+                    class Service:
+                        def target(self, val=list(STATE)):
+                            \"\"\"New target docstring.\"\"\"
+                            return val
+
+                        def other(self):
+                            return 1
+                """),
+                id="invalidated-assignment-via-flag-change",
+            ),
+        ],
+    )
+    def test_changed_or_invalidated_mutating_assignment_keeps_downstream_class_member_behavioral(
+        self,
+        git_repo: Path,
+        old_utils_source: str,
+        new_utils_source: str,
+    ) -> None:
+        """Changed or invalidated assignment mutating STATE keeps downstream class member behavioral."""
+        equal_members = _non_behavioral_class_members(
+            old_module=ast.parse(source=old_utils_source),
+            new_module=ast.parse(source=new_utils_source),
+            strip_docstrings=True,
+        )
+        assert "target" not in equal_members.get("Service", set()), (
+            f"Service.target reading STATE mutated by upstream X assignment must stay behavioral, "
+            f"got equal_members={equal_members}"
+        )
+        assert "other" in equal_members.get("Service", set()), (
+            f"unchanged Service.other should remain non-behavioral, got equal_members={equal_members}"
+        )
+
+        test_source = textwrap.dedent("""\
+            import pytest
+            from utils import Service
+
+
+            @pytest.mark.smoke
+            def test_helper():
+                assert Service().target() == [1]
+        """)
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"Service"},
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=utils_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, (
+            "expected SymbolClassification for mutating assignment affecting downstream class member"
+        )
+        assert "target" in classification.modified_members.get("Service", set()), (
+            f"Service.target must remain in modified_members when upstream X assignment mutates STATE, "
+            f"got modified_members={classification.modified_members}"
+        )
+
+        impact_result = analyzer.analyze_impact(changed_files=[utils_path])
+
+        assert impact_result.should_run_tests is True, (
+            f"marked test calling Service().target() must run when upstream assignment mutates STATE, "
+            f"got should_run_tests={impact_result.should_run_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("relative_path", "old_source", "new_source", "expected_modified_symbols"),
+        argvalues=[
+            pytest.param(
+                "tests/test_precision.py",
+                textwrap.dedent("""\
+                    import pytest
+
+
+                    @pytest.mark.smoke
+                    def test_a():
+                        assert 1 == 1
+
+
+                    @pytest.mark.smoke
+                    def test_b():
+                        \"\"\"Old test_b docstring.\"\"\"
+                        assert 2 == 2
+                """),
+                textwrap.dedent("""\
+                    import pytest
+
+
+                    @pytest.mark.smoke
+                    def test_a():
+                        assert 1 == 2
+
+
+                    @pytest.mark.smoke
+                    def test_b():
+                        \"\"\"New test_b docstring.\"\"\"
+                        assert 2 == 2
+                """),
+                {"test_a"},
+                id="marked-test-body-edit-does-not-poison-subsequent-marked-test",
+            ),
+            pytest.param(
+                "helpers.py",
+                textwrap.dedent("""\
+                    def func_a(x: int) -> str:
+                        return str(x)
+
+
+                    def func_b(y: int) -> str:
+                        \"\"\"Old func_b docstring.\"\"\"
+                        return str(y)
+                """),
+                textwrap.dedent("""\
+                    def func_a(x: int) -> str:
+                        return str(x + 1)
+
+
+                    def func_b(y: int) -> str:
+                        \"\"\"New func_b docstring.\"\"\"
+                        return str(y)
+                """),
+                {"func_a"},
+                id="annotated-function-body-edit-does-not-poison-subsequent-annotated-function",
+            ),
+        ],
+    )
+    def test_runtime_body_edit_does_not_invalidate_subsequent_docstring_only_function(
+        self,
+        git_repo: Path,
+        relative_path: str,
+        old_source: str,
+        new_source: str,
+        expected_modified_symbols: set[str],
+    ) -> None:
+        """Editing only a function's runtime body does not invalidate a subsequent docstring-only edited function."""
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == expected_modified_symbols, (
+            f"editing only runtime body in {relative_path} must keep modified_symbols={expected_modified_symbols} "
+            f"without invalidating subsequent docstring-only function, got {classification.modified_symbols}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("relative_path", "old_source", "new_source", "expected_modified_symbols"),
+        argvalues=[
+            pytest.param(
+                "registry.py",
+                textwrap.dedent("""\
+                    STATE = []
+
+
+                    def register(fn):
+                        STATE.append(fn())
+                        return fn
+
+
+                    @register
+                    def first():
+                        return 1
+
+
+                    def second(snapshot=tuple(STATE)):
+                        \"\"\"Old second docstring.\"\"\"
+                        return snapshot
+                """),
+                textwrap.dedent("""\
+                    STATE = []
+
+
+                    def register(fn):
+                        STATE.append(fn())
+                        return fn
+
+
+                    @register
+                    def first():
+                        return 2
+
+
+                    def second(snapshot=tuple(STATE)):
+                        \"\"\"New second docstring.\"\"\"
+                        return snapshot
+                """),
+                {"first", "second"},
+                id="local-mutating-decorator-keeps-downstream-behavioral",
+            ),
+            pytest.param(
+                "tests/test_marked.py",
+                textwrap.dedent("""\
+                    import pytest
+
+
+                    @pytest.mark.smoke
+                    def test_first():
+                        assert 1 == 1
+
+
+                    @pytest.mark.smoke
+                    def test_second():
+                        \"\"\"Old test_second docstring.\"\"\"
+                        assert 2 == 2
+                """),
+                textwrap.dedent("""\
+                    import pytest
+
+
+                    @pytest.mark.smoke
+                    def test_first():
+                        assert 1 == 2
+
+
+                    @pytest.mark.smoke
+                    def test_second():
+                        \"\"\"New test_second docstring.\"\"\"
+                        assert 2 == 2
+                """),
+                {"test_first"},
+                id="external-pytest-mark-body-edit-does-not-poison-subsequent-test",
+            ),
+        ],
+    )
+    def test_decorated_function_body_edit_taints_only_local_mutating_decorator_state(
+        self,
+        git_repo: Path,
+        relative_path: str,
+        old_source: str,
+        new_source: str,
+        expected_modified_symbols: set[str],
+    ) -> None:
+        """Body-only edit on local @register taints downstream STATE without poisoning @pytest.mark tests."""
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == expected_modified_symbols, (
+            f"decorated body-only edit in {relative_path} must yield modified_symbols="
+            f"{expected_modified_symbols}, got {classification.modified_symbols}"
+        )
+
+    def test_deleted_unambiguous_mutating_definition_keeps_class_member_behavioral(self) -> None:
+        """Deleting SEED = mutate() keeps downstream Service.bar reading STATE behavioral."""
+        old_source = textwrap.dedent("""\
+            STATE = []
+
+
+            def mutate():
+                STATE.append(1)
+                return 1
+
+
+            SEED = mutate()
+
+
+            class Service:
+                def bar(self, val=list(STATE)):
+                    \"\"\"Old bar docstring.\"\"\"
+                    return val
+
+                def other(self):
+                    return 1
+        """)
+        new_source = textwrap.dedent("""\
+            STATE = []
+
+
+            def mutate():
+                STATE.append(1)
+                return 1
+
+
+            class Service:
+                def bar(self, val=list(STATE)):
+                    \"\"\"New bar docstring.\"\"\"
+                    return val
+
+                def other(self):
+                    return 1
+        """)
+
+        equal_members = _non_behavioral_class_members(
+            old_module=ast.parse(source=old_source),
+            new_module=ast.parse(source=new_source),
+            strip_docstrings=True,
+        )
+
+        assert "bar" not in equal_members.get("Service", set()), (
+            f"Service.bar reading STATE after deleting SEED = mutate() must stay behavioral, "
+            f"got equal_members={equal_members}"
+        )
+        assert "other" in equal_members.get("Service", set()), (
+            f"unchanged Service.other should remain non-behavioral, got equal_members={equal_members}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_source", "new_source", "expected_modified_symbols"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    REGISTRY = {}
+
+
+                    class Box:
+                        def _helper():
+                            REGISTRY["k"] = 1
+                            return 1
+
+                        VAL = _helper()
+
+
+                    def consumer(value=REGISTRY):
+                        \"\"\"Old consumer docstring.\"\"\"
+                        return value
+                """),
+                textwrap.dedent("""\
+                    REGISTRY = {}
+
+
+                    class Box:
+                        def _helper():
+                            REGISTRY["k"] = 2
+                            return 1
+
+                        VAL = _helper()
+
+
+                    def consumer(value=REGISTRY):
+                        \"\"\"New consumer docstring.\"\"\"
+                        return value
+                """),
+                {"Box", "consumer"},
+                id="editing-class-local-helper-invalidates-downstream-consumer",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    REGISTRY = 1
+
+
+                    class Box:
+                        \"\"\"Old Box docstring.\"\"\"
+
+                        def _helper():
+                            return REGISTRY
+
+                        VAL = _helper()
+                """),
+                textwrap.dedent("""\
+                    REGISTRY = 2
+
+
+                    class Box:
+                        \"\"\"New Box docstring.\"\"\"
+
+                        def _helper():
+                            return REGISTRY
+
+                        VAL = _helper()
+                """),
+                {"REGISTRY", "Box"},
+                id="editing-registry-invalidates-ast-equal-class-with-local-helper",
+            ),
+        ],
+    )
+    def test_class_local_helper_expansion_propagates_taint_in_both_directions(
+        self,
+        git_repo: Path,
+        old_source: str,
+        new_source: str,
+        expected_modified_symbols: set[str],
+    ) -> None:
+        """Class-local helper expansion propagates REGISTRY taint both out of and into Box."""
+        commit_repo_files(repo_path=git_repo, files={"box_mod.py": old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"box_mod.py": new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["box_mod.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, "expected SymbolClassification for box_mod.py"
+        assert classification.modified_symbols == expected_modified_symbols, (
+            f"class-local helper taint propagation must keep modified_symbols={expected_modified_symbols}, "
+            f"got {classification.modified_symbols}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("override_statement",),
+        argvalues=[
+            pytest.param("from custom_fixtures import tmp_path", id="unparsed-import-override"),
+            pytest.param("tmp_path = make_tmp_path_fixture()", id="factory-assignment-override"),
+        ],
+    )
+    def test_explicit_opaque_builtin_fixture_override_requested_by_autouse_returns_none_tuple(
+        self,
+        git_repo: Path,
+        override_statement: str,
+    ) -> None:
+        """Opaque import or factory override of tmp_path fails closed under autouse."""
+        base_source = textwrap.dedent(f"""\
+            import pytest
+            {override_statement}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(tmp_path):
+                return tmp_path
+
+
+            @pytest.fixture()
+            def other_fix():
+                return "v1"
+        """)
+        head_source = base_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(repo_path=git_repo, files={"conftest.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"conftest.py": head_source}, message="head")
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"opaque tmp_path override {override_statement!r} under autouse must fail closed to (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("edited_token", "expected_items"),
+        argvalues=[
+            pytest.param("unrelated_v1", ({"unrelated_fix"}, set()), id="unrelated-edit-stays-narrow"),
+            pytest.param("leaf_v1", (None, None), id="leaf-edit-fails-closed"),
+        ],
+    )
+    def test_resolved_plugin_named_fixture_attr_import_tracks_leaf_and_stays_narrow(
+        self,
+        git_repo: Path,
+        edited_token: str,
+        expected_items: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Importing _impl from plugin defining @pytest.fixture(name='pub') maps _impl->pub->leaf_fix."""
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture(name="pub")
+            def _impl(leaf_fix):
+                return leaf_fix
+        """)
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = ["plugin_a"]
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(_impl):
+                return _impl
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+            from plugin_a import _impl
+
+
+            @pytest.fixture()
+            def leaf_fix():
+                return "leaf_v1"
+
+
+            @pytest.fixture()
+            def unrelated_fix():
+                return "unrelated_v1"
+        """)
+        head_child_source = base_child_source.replace(edited_token, f"{edited_token}_updated", 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "plugin_a.py": plugin_source,
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == expected_items, (
+            f"editing {edited_token!r} with child 'from plugin_a import _impl' must return {expected_items}, "
+            f"got {modified_items}"
+        )
+
+    def test_resolved_plugin_fixture_shadowed_by_later_assignment_fails_closed(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Importing target from plugin_a after target = make_fixture(leaf) fails closed."""
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def target():
+                return 1
+
+
+            target = make_fixture(leaf)
+        """)
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = ["plugin_a"]
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(target):
+                return target
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+            from plugin_a import target
+
+
+            @pytest.fixture()
+            def unrelated_fix():
+                return "v1"
+        """)
+        head_child_source = base_child_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "plugin_a.py": plugin_source,
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"importing later-shadowed plugin target must fail closed to (None, None), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("base_source",),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    import pytest
+
+                    COND = True
+
+                    if COND:
+
+                        @pytest.fixture(autouse=True)
+                        def setup(leaf):
+                            return leaf
+
+
+                    @pytest.fixture()
+                    def leaf():
+                        return "v1"
+                """),
+                id="conditional-autouse-in-if-block",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    import pytest
+
+                    COND = True
+
+                    if COND:
+                        from ext import *
+
+
+                    @pytest.fixture(autouse=True)
+                    def auto_user(dep):
+                        return dep
+
+
+                    @pytest.fixture()
+                    def other_fix():
+                        return "v1"
+                """),
+                id="conditional-star-import-in-if-block",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    import pytest
+
+                    fix_a, fix_b = make_fixtures()
+
+
+                    @pytest.fixture(autouse=True)
+                    def auto_user(fix_b):
+                        return fix_b
+
+
+                    @pytest.fixture()
+                    def other_fix():
+                        return "v1"
+                """),
+                id="unpacking-factory-assignment-requested-by-autouse",
+            ),
+        ],
+    )
+    def test_module_scope_compound_block_and_unpacking_factory_fail_closed(
+        self,
+        git_repo: Path,
+        base_source: str,
+    ) -> None:
+        """Conditional autouse/star-import blocks and unpacking factory fixtures fail closed."""
+        head_source = base_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(repo_path=git_repo, files={"conftest.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"conftest.py": head_source}, message="head")
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"compound-block or unpacking-factory conftest must fail closed to (None, None), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("binding_block",),
+        argvalues=[
+            pytest.param("with make_fixture() as helper_fix:\n    pass", id="with-header-as-binding"),
+            pytest.param("if (helper_fix := make_fixture()):\n    pass", id="if-header-walrus-binding"),
+        ],
+    )
+    def test_compound_header_and_walrus_fixture_bindings_fail_closed(
+        self,
+        git_repo: Path,
+        binding_block: str,
+    ) -> None:
+        """Compound header as-targets and walrus bindings requested by autouse fail closed."""
+        base_source = textwrap.dedent("""\
+            import pytest
+
+            {binding_block}
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(helper_fix):
+                return helper_fix
+
+
+            @pytest.fixture()
+            def other_fix():
+                return "v1"
+        """).format(binding_block=binding_block)
+        head_source = base_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(repo_path=git_repo, files={"conftest.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"conftest.py": head_source}, message="head")
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"compound header/walrus binding {binding_block!r} must fail closed to (None, None), got {modified_items}"
+        )
+
+    def test_plugin_fixture_overwritten_by_with_header_fails_closed(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Importing a plugin fixture overwritten later by 'with ctx() as target:' fails closed."""
+        plugin_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def target():
+                return 1
+
+
+            with ctx() as target:
+                pass
+        """)
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = ["plugin_a"]
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(target):
+                return target
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+            from plugin_a import target
+
+
+            @pytest.fixture()
+            def unrelated_fix():
+                return "v1"
+        """)
+        head_child_source = base_child_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "plugin_a.py": plugin_source,
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"importing plugin fixture overwritten by with-header must fail closed to (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("prior_binding",),
+        argvalues=[
+            pytest.param("from ext import target", id="prior-unparsed-import"),
+            pytest.param("target = make_fixture()", id="prior-factory-assign"),
+        ],
+    )
+    def test_unconditional_named_fixture_does_not_discard_prior_opaque_target(
+        self,
+        git_repo: Path,
+        prior_binding: str,
+    ) -> None:
+        """Unconditional @pytest.fixture(name='target') on aaa_impl keeps earlier opaque target binding."""
+        base_source = textwrap.dedent(f"""\
+            import pytest
+            {prior_binding}
+
+
+            @pytest.fixture(name="target")
+            def aaa_impl():
+                return "impl"
+
+
+            @pytest.fixture(autouse=True)
+            def auto_user(target):
+                return target
+
+
+            @pytest.fixture()
+            def other_fix():
+                return "v1"
+        """)
+        head_source = base_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(repo_path=git_repo, files={"conftest.py": base_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"conftest.py": head_source}, message="head")
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"earlier opaque {prior_binding!r} before @pytest.fixture(name='target') def aaa_impl must fail closed "
+            f"to (None, None), got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("child_fixture_block",),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    COND = True
+
+                    if COND:
+
+                        @pytest.fixture()
+                        def shared_fix():
+                            return "cond"
+                """),
+                id="conditional-fixture-in-if",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @pytest.fixture()
+                    def shared_fix():
+                        return "top"
+
+
+                    del shared_fix
+                """),
+                id="deleted-top-level-fixture",
+            ),
+        ],
+    )
+    def test_conditional_or_deleted_fixture_does_not_mask_opaque_parent(
+        self,
+        git_repo: Path,
+        child_fixture_block: str,
+    ) -> None:
+        """Under opaque parent, conditional or deleted @pytest.fixture does not mark shared_fix defined."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = get_dynamic_plugins()
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(shared_fix):
+                return shared_fix
+        """)
+        base_child_source = (
+            f'import pytest\n\n\n{child_fixture_block}\n\n@pytest.fixture()\ndef unrelated_fix():\n    return "v1"\n'
+        )
+        head_child_source = base_child_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"conditional or deleted shared_fix under opaque parent must fail closed to (None, None), "
+            f"got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("ancestor_source",),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    COND = True
+
+                    if COND:
+                        from mod import parent_fix
+                """),
+                id="ancestor-conditional-import",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    parent_fix, other_fix = make_fixtures()
+                """),
+                id="ancestor-unpacked-assign",
+            ),
+        ],
+    )
+    def test_added_child_conftest_retains_ancestor_compound_or_unpacked_fixture_override(
+        self,
+        git_repo: Path,
+        ancestor_source: str,
+    ) -> None:
+        """Added child conftest overriding ancestor conditional-import or unpacked fixture stays modified."""
+        head_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def parent_fix():
+                return "child"
+
+
+            @pytest.fixture()
+            def brand_new_fix():
+                return "new"
+        """)
+        commit_repo_files(repo_path=git_repo, files={"conftest.py": ancestor_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+            file_status="added",
+        )
+
+        assert modified_items == ({"parent_fix"}, set()), (
+            f"added child overriding ancestor fixture must retain {{'parent_fix'}}, got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_source", "new_source"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    import ext
+
+                    STATE, OTHER = [], []
+
+
+                    @ext.register(STATE)
+                    def first():
+                        return 1
+
+
+                    def second(snapshot=tuple(STATE)):
+                        \"\"\"Old second docstring.\"\"\"
+                        return snapshot
+                """),
+                textwrap.dedent("""\
+                    import ext
+
+                    STATE, OTHER = [], []
+
+
+                    @ext.register(STATE)
+                    def first():
+                        return 2
+
+
+                    def second(snapshot=tuple(STATE)):
+                        \"\"\"New second docstring.\"\"\"
+                        return snapshot
+                """),
+                id="unpacked-local-state-in-external-decorator",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    from shared import REGISTRY
+
+
+                    def register(fn):
+                        REGISTRY.append(fn)
+                        return fn
+
+
+                    @register
+                    def first():
+                        return 1
+
+
+                    def second(snapshot=tuple(REGISTRY)):
+                        \"\"\"Old second docstring.\"\"\"
+                        return snapshot
+                """),
+                textwrap.dedent("""\
+                    from shared import REGISTRY
+
+
+                    def register(fn):
+                        REGISTRY.append(fn)
+                        return fn
+
+
+                    @register
+                    def first():
+                        return 2
+
+
+                    def second(snapshot=tuple(REGISTRY)):
+                        \"\"\"New second docstring.\"\"\"
+                        return snapshot
+                """),
+                id="local-decorator-mutating-imported-state",
+            ),
+        ],
+    )
+    def test_unpacked_local_state_and_local_decorator_imported_state_keep_downstream_behavioral(
+        self,
+        git_repo: Path,
+        old_source: str,
+        new_source: str,
+    ) -> None:
+        """Unpacked local decorator args and local decorators mutating imported state keep downstream behavioral."""
+        relative_path = "utilities/registry_helper.py"
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == {"first", "second"}, (
+            f"decorator state mutation must keep 'second' behavioral alongside 'first', "
+            f"got {classification.modified_symbols}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("helper_body",),
+        argvalues=[
+            pytest.param("global STATE\n    STATE = NEW_VAL", id="global-assign-in-helper"),
+            pytest.param("STATE += NEW_VAL", id="augassign-in-helper"),
+        ],
+    )
+    def test_helper_global_or_augassign_mutation_keeps_downstream_consumer_behavioral(
+        self,
+        git_repo: Path,
+        helper_body: str,
+    ) -> None:
+        """Changing NEW_VAL read by a helper mutating STATE via global/AugAssign keeps consumer behavioral."""
+        old_source = textwrap.dedent("""\
+            NEW_VAL = 1
+            STATE = 0
+
+
+            def bump():
+                {helper_body}
+
+
+            bump()
+
+
+            def consumer(snapshot=STATE):
+                \"\"\"Old consumer docstring.\"\"\"
+                return snapshot
+        """).format(helper_body=helper_body)
+        new_source = old_source.replace("NEW_VAL = 1", "NEW_VAL = 2", 1).replace(
+            "Old consumer docstring.",
+            "New consumer docstring.",
+            1,
+        )
+        relative_path = "utilities/state_helper.py"
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == {"NEW_VAL", "consumer"}, (
+            f"invalidated bump() mutating STATE via {helper_body!r} must keep consumer behavioral, "
+            f"got {classification.modified_symbols}"
+        )
+
+    def test_subscript_slice_mark_map_does_not_taint_subsequent_marked_test(self, git_repo: Path) -> None:
+        """MARK_MAP[pytest.mark.smoke] = ... must not bind pytest or poison docstring-only test_second."""
+        old_source = textwrap.dedent("""\
+            import pytest
+
+            MARK_MAP = {}
+            MARK_MAP[pytest.mark.smoke] = "smoke"
+
+
+            @pytest.mark.smoke
+            def test_first():
+                assert 1 == 1
+
+
+            @pytest.mark.smoke
+            def test_second():
+                \"\"\"Old test_second docstring.\"\"\"
+                assert 2 == 2
+        """)
+        new_source = old_source.replace("assert 1 == 1", "assert 1 == 2", 1).replace(
+            "Old test_second docstring.",
+            "New test_second docstring.",
+            1,
+        )
+        relative_path = "tests/test_mark_map.py"
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == {"test_first"}, (
+            f"subscript slice pytest.mark.smoke must not taint test_second, got {classification.modified_symbols}"
+        )
+
+    def test_ancestor_subscript_slice_cache_does_not_drop_defined_fixture(self, git_repo: Path) -> None:
+        """CACHE[shared] = 'meta' in an ancestor conftest keeps shared defined and non-opaque."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = get_dynamic_plugins()
+            CACHE = {}
+
+
+            @pytest.fixture()
+            def shared():
+                return "shared"
+
+
+            CACHE[shared] = "meta"
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(shared):
+                return shared
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def unrelated_fix():
+                return "v1"
+        """)
+        head_child_source = base_child_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == ({"unrelated_fix"}, set()), (
+            f"CACHE[shared] = 'meta' must not pop shared from defined_fixtures or mark it opaque, got {modified_items}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("decorator_def",),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    if True:
+
+                        def register(fn):
+                            REGISTRY.append(fn)
+                            return fn
+                """).rstrip(),
+                id="compound-block-decorator-def",
+            ),
+            pytest.param(
+                "register, _ = (lambda fn: REGISTRY.append(fn) or fn, None)",
+                id="unpacked-lambda-decorator",
+            ),
+        ],
+    )
+    def test_compound_and_unpacked_decorator_bindings_keep_downstream_snap_behavioral(
+        self,
+        git_repo: Path,
+        decorator_def: str,
+    ) -> None:
+        """Compound-block and unpacked decorator bindings propagate taint from @register body edits to SNAP."""
+        old_source = (
+            "REGISTRY = []\n\n"
+            f"{decorator_def}\n\n\n"
+            "@register\n"
+            "def first():\n"
+            "    return 1\n\n\n"
+            "SNAP = list(REGISTRY)  # old\n"
+        )
+        new_source = old_source.replace("return 1", "return 2", 1).replace("# old", "# new", 1)
+        relative_path = "utilities/decorator_bindings.py"
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == {"first", "SNAP"}, (
+            f"body-only edit under {decorator_def!r} must keep SNAP behavioral, got {classification.modified_symbols}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_class_body", "new_class_body"),
+        argvalues=[
+            pytest.param(
+                "    global COUNTER\n    COUNTER = 1",
+                "    global COUNTER\n    COUNTER = 2",
+                id="class-global-assign",
+            ),
+            pytest.param(
+                "    global COUNTER\n    COUNTER += 1",
+                "    global COUNTER\n    COUNTER += 2",
+                id="class-global-augassign",
+            ),
+            pytest.param(
+                "    COUNTER += 1",
+                "    COUNTER += 2",
+                id="class-augassign-without-global",
+            ),
+        ],
+    )
+    def test_class_mutator_global_or_augassign_keeps_downstream_snap_behavioral(
+        self,
+        git_repo: Path,
+        old_class_body: str,
+        new_class_body: str,
+    ) -> None:
+        """Editing global assignment or AugAssign inside class Mutator keeps downstream SNAP = COUNTER behavioral."""
+        old_source = f"COUNTER = 0\n\n\nclass Mutator:\n{old_class_body}\n\n\nSNAP = COUNTER  # old\n"
+        new_source = f"COUNTER = 0\n\n\nclass Mutator:\n{new_class_body}\n\n\nSNAP = COUNTER  # new\n"
+        relative_path = "utilities/class_mutator.py"
+        commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths[relative_path],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, f"expected SymbolClassification for {relative_path}"
+        assert classification.modified_symbols == {"Mutator", "SNAP"}, (
+            f"editing Mutator body ({old_class_body!r} -> {new_class_body!r}) must keep SNAP behavioral, "
+            f"got {classification.modified_symbols}"
+        )
+
+    def test_dynamic_name_fixture_under_opaque_parent_does_not_register_defined_fixture(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Under opaque parent, @pytest.fixture(name=DYNAMIC_VAR) def shared() does not mark shared defined."""
+        root_source = textwrap.dedent("""\
+            import pytest
+
+            pytest_plugins = get_dynamic_plugins()
+
+
+            @pytest.fixture(autouse=True)
+            def auto_setup(shared):
+                return shared
+        """)
+        base_child_source = textwrap.dedent("""\
+            import pytest
+
+            DYNAMIC_VAR = "aliased_shared"
+
+
+            @pytest.fixture(name=DYNAMIC_VAR)
+            def shared():
+                return "dynamic"
+
+
+            @pytest.fixture()
+            def other_fix():
+                return "v1"
+        """)
+        head_child_source = base_child_source.replace('"v1"', '"v2"', 1)
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": root_source,
+                "tests/conftest.py": base_child_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_child_source},
+            message="head",
+        )
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=feature_paths["tests/conftest.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert modified_items == (None, None), (
+            f"dynamic name= fixture must not register 'shared' in defined_fixtures under opaque parent, "
+            f"got {modified_items}"
+        )
+
+    def test_compound_header_walrus_getfixturevalue_registers_entry_node(self, git_repo: Path) -> None:
+        """Compound header binding a walrus target and calling getfixturevalue fails closed on modified_fix."""
+        base_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.fixture()
+            def modified_fix():
+                return "v1"
+
+
+            if (val := req.getfixturevalue("modified_fix")):
+                pass
+        """)
+        head_source = base_source.replace('"v1"', '"v2"', 1)
+
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=base_source,
+            new_source=head_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == (None, None), (
+            f"compound header walrus getfixturevalue('modified_fix') must return (None, None), got {modified_items}"
         )

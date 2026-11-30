@@ -36,14 +36,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from pyhelper_utils.shell import run_command
 from simple_logger.logger import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from typing import Literal
+
+    ScopeGraphNode = tuple[Literal["local"], int, str] | tuple[Literal["fixture"], str]
 
 # Configure logging
 logger = get_logger(name=__name__, level=logging.INFO)
@@ -58,6 +63,32 @@ MAX_CONFTEST_SEARCH_ITERATIONS = 100
 REPORT_TIMEOUT_SECONDS = 10
 MAX_FILES_PER_PR = 10000
 _BUILTIN_NAMES = frozenset(dir(builtins))
+_PYTEST_BUILTIN_FIXTURES = frozenset({
+    "self",
+    "request",
+    "tmp_path",
+    "tmp_path_factory",
+    "tmpdir",
+    "tmpdir_factory",
+    "monkeypatch",
+    "caplog",
+    "capsys",
+    "capfd",
+    "capsysbinary",
+    "capfdbinary",
+    "capteesys",
+    "pytestconfig",
+    "cache",
+    "recwarn",
+    "record_property",
+    "record_testsuite_property",
+    "record_xml_attribute",
+    "doctest_namespace",
+    "pytester",
+    "testdir",
+    "subtests",
+    "worker_id",
+})
 
 # Parallelization settings
 MAX_WORKERS = min(32, (os.cpu_count() or 1) + 4)
@@ -385,14 +416,15 @@ def _prefetch_pr_diffs(
             points to the base SHA).
         previous_filenames_out: Optional dictionary populated in place with
             ``{filename: previous_filename}`` entries for files with
-            ``status == "renamed"``.
+            ``status == "renamed"``.  Cleared when ``(None, None)`` is returned
+            on a ``contents_url`` ref mismatch or pagination/API error.
 
     Returns:
         Tuple of ``(diffs, statuses)`` where ``diffs`` maps file path to unified
         diff content (patch field) and ``statuses`` maps file path to the GitHub
         file status string (``"added"``, ``"modified"``, ``"removed"``,
         ``"renamed"``), or ``(None, None)`` when a file entry's ``contents_url``
-        ref does not match ``expected_head_sha``.
+        ref does not match ``expected_head_sha`` or when fetching any page fails.
     """
     validate_repo_name(repo=repo)
     if pr_number <= 0:
@@ -457,15 +489,19 @@ def _prefetch_pr_diffs(
         except urllib.error.HTTPError as exc:
             logger.warning(
                 msg="Failed to prefetch PR diffs",
-                extra={"pr_number": pr_number, "http_code": exc.code},
+                extra={"pr_number": pr_number, "page": page, "http_code": exc.code},
             )
-            break
-        except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+            if previous_filenames_out is not None:
+                previous_filenames_out.clear()
+            return None, None
+        except (urllib.error.URLError, json.JSONDecodeError, OSError, RuntimeError) as exc:
             logger.warning(
                 msg="Failed to prefetch PR diffs",
-                extra={"pr_number": pr_number, "error": str(exc)},
+                extra={"pr_number": pr_number, "page": page, "error": str(exc)},
             )
-            break
+            if previous_filenames_out is not None:
+                previous_filenames_out.clear()
+            return None, None
 
     logger.info(msg="Pre-fetched PR file diffs", extra={"file_count": len(diffs)})
     return diffs, statuses
@@ -3316,10 +3352,20 @@ def _target_names(target: ast.AST) -> set[str]:
 
     Returns:
         The names the target binds or mutates.  Attribute and subscript targets
-        yield their referenced variable names — ``obj.attr`` yields ``obj`` and
-        ``items[0]`` yields ``items`` — because the statement mutates them.
+        yield their base variable names — ``obj.attr`` yields ``obj`` and
+        ``items[idx]`` yields ``items`` without descending into ``idx`` —
+        because the statement mutates the container rather than its index.
     """
-    return {node.id for node in ast.walk(target) if isinstance(node, ast.Name)}
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for element in target.elts:
+            names.update(_target_names(target=element))
+        return names
+    if isinstance(target, (ast.Starred, ast.Attribute, ast.Subscript)):
+        return _target_names(target=target.value)
+    return set()
 
 
 def _iter_scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
@@ -3720,7 +3766,8 @@ def _definition_time_referenced_names(node: ast.AST) -> set[str]:
     Returns:
         Set of loaded ``ast.Name`` identifiers referenced by definition-time
         expressions of ``node``.  Function bodies are excluded because they
-        execute on call rather than at definition time.
+        execute on call rather than at definition time.  Class-body references
+        are expanded transitively through class-local helpers.
     """
     referenced: set[str] = set()
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -3746,11 +3793,18 @@ def _definition_time_referenced_names(node: ast.AST) -> set[str]:
         class_expressions.extend(node.type_params)
         for expr in class_expressions:
             referenced.update(_collect_loaded_names(node=expr))
+        body_referenced: set[str] = set()
         for body_stmt in node.body:
             if isinstance(body_stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                referenced.update(_definition_time_referenced_names(node=body_stmt))
+                body_referenced.update(_definition_time_referenced_names(node=body_stmt))
             else:
-                referenced.update(_collect_loaded_names(node=body_stmt))
+                body_referenced.update(_collect_referenced_and_mutated_names(node=body_stmt))
+        referenced.update(
+            _transitive_referenced_names(
+                seed_names=body_referenced,
+                refs_by_name=_build_body_refs_by_name(body=node.body),
+            )
+        )
     elif isinstance(node, ast.Assign):
         referenced.update(_collect_loaded_names(node=node.value))
     elif isinstance(node, ast.AnnAssign):
@@ -3758,6 +3812,328 @@ def _definition_time_referenced_names(node: ast.AST) -> set[str]:
         if node.value is not None:
             referenced.update(_collect_loaded_names(node=node.value))
     return referenced
+
+
+def _definition_time_side_effect_names(node: ast.AST) -> set[str]:
+    """Return loaded variable names from expressions that may have definition-time side effects.
+
+    Unlike ``_definition_time_referenced_names``, omits pure side-effect-free
+    defaults, pure assignment values, pure type annotations, and pure function
+    type parameter expressions so editing a binding does not poison shared
+    unmutated names for subsequent definitions.  Class-body side-effect
+    references are expanded transitively through class-local helpers.
+
+    Args:
+        node: Definition AST node (function, class, or assignment).
+
+    Returns:
+        Set of loaded ``ast.Name`` identifiers referenced by definition-time
+        expressions of ``node`` that can execute side effects.
+    """
+    referenced: set[str] = set()
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        for decorator in node.decorator_list:
+            referenced.update(_collect_loaded_names(node=decorator))
+        default_expressions: list[ast.expr] = list(node.args.defaults)
+        default_expressions.extend(default for default in node.args.kw_defaults if default is not None)
+        for default_expr in default_expressions:
+            if not _is_pure_definition_expr(expr=default_expr):
+                referenced.update(_collect_loaded_names(node=default_expr))
+        annotation_expressions: list[ast.expr] = [
+            arg.annotation
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            if arg.annotation is not None
+        ]
+        if node.args.vararg is not None and node.args.vararg.annotation is not None:
+            annotation_expressions.append(node.args.vararg.annotation)
+        if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+            annotation_expressions.append(node.args.kwarg.annotation)
+        if node.returns is not None:
+            annotation_expressions.append(node.returns)
+        for annotation_expr in annotation_expressions:
+            if not _is_pure_definition_expr(expr=annotation_expr):
+                referenced.update(_collect_loaded_names(node=annotation_expr))
+        for type_param in node.type_params:
+            for child_node in ast.iter_child_nodes(type_param):
+                if isinstance(child_node, ast.expr) and not _is_pure_definition_expr(expr=child_node):
+                    referenced.update(_collect_loaded_names(node=child_node))
+    elif isinstance(node, ast.ClassDef):
+        class_expressions: list[ast.AST] = list(node.decorator_list)
+        class_expressions.extend(node.bases)
+        class_expressions.extend(keyword.value for keyword in node.keywords)
+        class_expressions.extend(node.type_params)
+        for expr in class_expressions:
+            referenced.update(_collect_loaded_names(node=expr))
+        body_referenced: set[str] = set()
+        for body_stmt in node.body:
+            if (
+                isinstance(body_stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                or _top_level_definition_name(node=body_stmt) is not None
+            ):
+                body_referenced.update(_definition_time_side_effect_names(node=body_stmt))
+            else:
+                body_referenced.update(_collect_referenced_and_mutated_names(node=body_stmt))
+        referenced.update(
+            _transitive_referenced_names(
+                seed_names=body_referenced,
+                refs_by_name=_build_body_refs_by_name(body=node.body),
+            )
+        )
+    elif isinstance(node, ast.Assign):
+        if not _is_pure_definition_expr(expr=node.value):
+            referenced.update(_collect_loaded_names(node=node.value))
+    elif isinstance(node, ast.AnnAssign):
+        if not _is_pure_definition_expr(expr=node.annotation):
+            referenced.update(_collect_loaded_names(node=node.annotation))
+        if node.value is not None and not _is_pure_definition_expr(expr=node.value):
+            referenced.update(_collect_loaded_names(node=node.value))
+    return referenced
+
+
+def _function_definition_time_header_changed(old_node: ast.AST | None, new_node: ast.AST) -> bool:
+    """Return whether a function's definition-time header differs between revisions.
+
+    Compares decorators, defaults, keyword-only defaults, parameter and return
+    annotations, and type parameters via attribute-free AST dumps while
+    ignoring the function body.
+
+    Args:
+        old_node: Base revision AST node, or ``None`` when newly added.
+        new_node: New revision AST node.
+
+    Returns:
+        ``True`` if ``old_node`` is missing, has a different AST node type than
+        ``new_node``, or any definition-time header expression differs.
+    """
+    if not isinstance(new_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return True
+    if not isinstance(old_node, (ast.FunctionDef, ast.AsyncFunctionDef)) or type(old_node) is not type(new_node):
+        return True
+
+    def _header_key(
+        func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> tuple[
+        list[str],
+        list[str],
+        list[tuple[str, str]],
+        list[tuple[str, str]],
+        str | None,
+        list[str],
+    ]:
+        annotations: list[tuple[str, str]] = [
+            (arg.arg, _behavioral_ast_dump(tree=arg.annotation, strip_docstrings=False))
+            for arg in (*func_node.args.posonlyargs, *func_node.args.args, *func_node.args.kwonlyargs)
+            if arg.annotation is not None
+        ]
+        if func_node.args.vararg is not None and func_node.args.vararg.annotation is not None:
+            annotations.append((
+                f"*{func_node.args.vararg.arg}",
+                _behavioral_ast_dump(tree=func_node.args.vararg.annotation, strip_docstrings=False),
+            ))
+        if func_node.args.kwarg is not None and func_node.args.kwarg.annotation is not None:
+            annotations.append((
+                f"**{func_node.args.kwarg.arg}",
+                _behavioral_ast_dump(tree=func_node.args.kwarg.annotation, strip_docstrings=False),
+            ))
+        return (
+            [_behavioral_ast_dump(tree=expr, strip_docstrings=False) for expr in func_node.decorator_list],
+            [_behavioral_ast_dump(tree=expr, strip_docstrings=False) for expr in func_node.args.defaults],
+            [
+                (arg.arg, _behavioral_ast_dump(tree=default, strip_docstrings=False))
+                for arg, default in zip(func_node.args.kwonlyargs, func_node.args.kw_defaults, strict=True)
+                if default is not None
+            ],
+            annotations,
+            _behavioral_ast_dump(tree=func_node.returns, strip_docstrings=False)
+            if func_node.returns is not None
+            else None,
+            [_behavioral_ast_dump(tree=param, strip_docstrings=False) for param in func_node.type_params],
+        )
+
+    return _header_key(func_node=old_node) != _header_key(func_node=new_node)
+
+
+def _transitive_referenced_names(seed_names: set[str], refs_by_name: dict[str, set[str]]) -> set[str]:
+    """Return all identifier names transitively reachable from ``seed_names``.
+
+    Performs a worklist traversal from ``seed_names`` through ``refs_by_name``,
+    handling cycles cleanly so definition-time calls into local helpers follow
+    indirect references to earlier bindings.
+
+    Args:
+        seed_names: Initial identifier names directly referenced.
+        refs_by_name: Mapping from defined symbol name to identifier names
+            loaded within that symbol's statement.
+
+    Returns:
+        Set containing ``seed_names`` and every identifier transitively
+        referenced through ``refs_by_name``.
+    """
+    visited: set[str] = set()
+    worklist = list(seed_names)
+    while worklist:
+        current_name = worklist.pop()
+        if current_name in visited:
+            continue
+        visited.add(current_name)
+        worklist.extend(refs_by_name.get(current_name, set()) - visited)
+    return visited
+
+
+def _collect_referenced_and_mutated_names(node: ast.AST) -> set[str]:
+    """Collect loaded, ``global``/``nonlocal``-declared, and augmented-assigned names.
+
+    Args:
+        node: AST node to walk.
+
+    Returns:
+        Set of identifier names loaded by ``node``, declared via ``global`` or
+        ``nonlocal`` inside ``node``, or mutated via plain-name ``AugAssign``
+        inside ``node``.
+    """
+    names = _collect_loaded_names(node=node)
+    for child in ast.walk(node=node):
+        if isinstance(child, (ast.Global, ast.Nonlocal)):
+            names.update(child.names)
+        elif isinstance(child, ast.AugAssign) and isinstance(child.target, ast.Name):
+            names.add(child.target.id)
+    return names
+
+
+def _collect_local_non_import_bound_names(body: Sequence[ast.stmt]) -> set[str]:
+    """Collect non-star names bound in ``body`` by non-import statements.
+
+    Args:
+        body: Sequence of AST statements from a module or class body.
+
+    Returns:
+        Set of bound names from all non-``Import``/non-``ImportFrom``
+        statements and compound headers in ``body``, excluding ``"*"``.
+    """
+    names: set[str] = set()
+    for item in _iter_module_scope_statements(body=body):
+        if not isinstance(item, ast.stmt):
+            header_bound_names, _ = item
+            names.update(header_bound_names - {"*"})
+        elif not isinstance(item, (ast.Import, ast.ImportFrom)):
+            names.update(_bound_names_in_scope(statement=item) - {"*"})
+    return names
+
+
+def _build_body_refs_by_name(body: Sequence[ast.stmt]) -> dict[str, set[str]]:
+    """Map each bound symbol name in ``body`` to the identifier names its statement references.
+
+    Walks ``body`` in execution order via ``_iter_module_scope_statements``,
+    covering compound headers, definitions, and non-import binding statements
+    (including unpacking assignments, augmented assignments, and annotated
+    assignments).
+
+    Args:
+        body: Sequence of AST statements from a module or class body.
+
+    Returns:
+        Mapping from bound symbol name to identifier names referenced or
+        mutated within that symbol's statement or compound header.
+    """
+    refs_by_name: dict[str, set[str]] = {}
+    for item in _iter_module_scope_statements(body=body):
+        if not isinstance(item, ast.stmt):
+            header_bound_names, header_exprs = item
+            header_refs: set[str] = set()
+            for header_expr in header_exprs:
+                header_refs.update(_collect_referenced_and_mutated_names(node=header_expr))
+            for bound_name in header_bound_names - {"*"}:
+                refs_by_name.setdefault(bound_name, set()).update(header_refs)
+            continue
+        stmt = item
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stmt_refs = _collect_referenced_and_mutated_names(node=stmt)
+            bound_names = (_bound_names_in_scope(statement=stmt) | {stmt.name}) - {"*"}
+            for bound_name in bound_names:
+                refs_by_name.setdefault(bound_name, set()).update(stmt_refs)
+        elif not isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            stmt_refs = _collect_referenced_and_mutated_names(node=stmt)
+            for bound_name in _bound_names_in_scope(statement=stmt) - {"*"}:
+                refs_by_name.setdefault(bound_name, set()).update(stmt_refs)
+    return refs_by_name
+
+
+def _definition_side_effect_taint_names(
+    stmt: ast.stmt | None,
+    old_node: ast.AST | None,
+    invalidated_by_prior: bool,
+    new_refs_by_name: dict[str, set[str]],
+    old_refs_by_name: dict[str, set[str]],
+    local_defined_names: set[str],
+    unshadowed_builtins: frozenset[str],
+) -> set[str]:
+    """Return names tainted by definition-time side effects of a changed or deleted definition.
+
+    When ``stmt`` is ``None`` (a deleted definition), is not a function
+    definition, was invalidated by a prior changed binding, or had its
+    definition-time header changed relative to ``old_node``, propagates all
+    side-effect-reachable names from both ``stmt`` and ``old_node`` (excluding
+    unshadowed Python builtins).  For a body-only edit on a decorated function
+    whose header is unchanged, traversal is seeded only with locally defined
+    names loaded in ``stmt.decorator_list`` and propagates all names
+    transitively reachable from those seeds (excluding unshadowed Python
+    builtins), so local decorators mutating local or imported state are tainted
+    while direct external framework decorators are ignored.
+
+    Args:
+        stmt: New-revision unambiguous definition statement, or ``None`` for a
+            deleted unambiguous definition.
+        old_node: Base-revision unambiguous definition node, or ``None`` when
+            newly added.
+        invalidated_by_prior: Whether ``stmt`` was invalidated by an earlier
+            changed binding in the same scope.
+        new_refs_by_name: Mapping from defined names to loaded names in the new
+            scope (including enclosing-scope refs when applicable).
+        old_refs_by_name: Mapping from defined names to loaded names in the
+            base scope (including enclosing-scope refs when applicable).
+        local_defined_names: Names defined in the current or enclosing scope
+            (excluding external imports).
+        unshadowed_builtins: Python builtin names not shadowed by
+            ``local_defined_names``.
+
+    Returns:
+        Set of identifier names to taint in ``changed_prior_names``.
+    """
+    if (
+        not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        or invalidated_by_prior
+        or _function_definition_time_header_changed(old_node=old_node, new_node=stmt)
+    ):
+        new_side_effect_reachable = (
+            _transitive_referenced_names(
+                seed_names=_definition_time_side_effect_names(node=stmt),
+                refs_by_name=new_refs_by_name,
+            )
+            if stmt is not None
+            else set()
+        )
+        old_side_effect_reachable = (
+            _transitive_referenced_names(
+                seed_names=_definition_time_side_effect_names(node=old_node),
+                refs_by_name=old_refs_by_name,
+            )
+            if old_node is not None
+            else set()
+        )
+        return (new_side_effect_reachable | old_side_effect_reachable) - unshadowed_builtins
+    if stmt.decorator_list:
+        decorator_seed: set[str] = set()
+        for decorator in stmt.decorator_list:
+            decorator_seed.update(_collect_loaded_names(node=decorator))
+        local_seeds = decorator_seed & local_defined_names
+        return (
+            _transitive_referenced_names(
+                seed_names=local_seeds,
+                refs_by_name=new_refs_by_name,
+            )
+            - unshadowed_builtins
+        )
+    return set()
 
 
 def _filter_definition_time_dependents(
@@ -3768,15 +4144,19 @@ def _filter_definition_time_dependents(
     new_nodes: dict[str, ast.AST],
     strip_docstrings: bool = False,
     initial_changed_names: set[str] | None = None,
+    enclosing_refs_by_name: dict[str, set[str]] | None = None,
 ) -> set[str]:
     """Remove names whose definition-time expressions depend on changed prior bindings.
 
     Walks ``new_body`` in source order tracking names whose earlier bindings
-    changed (directly or transitively).  When an otherwise AST-equal definition
-    references any changed prior binding in its definition-time expressions
-    (e.g. decorators, default arguments, annotations, bases, or class-body /
-    assignment values), it is removed from ``equal_names`` and marked changed
-    for subsequent definitions.
+    changed (directly or transitively), seeded with deleted unambiguous
+    definitions and their definition-time side-effect targets.  When an
+    otherwise AST-equal definition references any changed prior binding in its
+    definition-time expressions (directly or transitively through local or
+    enclosing-scope helper definitions invoked while evaluating decorators,
+    default arguments, annotations, bases, or class-body / assignment values),
+    it is removed from ``equal_names`` and marked changed for subsequent
+    definitions.
 
     Args:
         equal_names: Names whose individual old and new ASTs are behaviourally
@@ -3789,6 +4169,9 @@ def _filter_definition_time_dependents(
             comparing non-definition statements.
         initial_changed_names: Optional set of enclosing-scope names already
             known to have changed before ``new_body`` executes.
+        enclosing_refs_by_name: Optional mapping of enclosing-scope defined
+            symbol names to their loaded identifier names so transitive calls
+            from ``new_body`` into module-level helpers are followed.
 
     Returns:
         Subset of ``equal_names`` whose definition-time expressions do not
@@ -3802,30 +4185,84 @@ def _filter_definition_time_dependents(
         for stmt in old_body
         if id(stmt) not in old_unambiguous_ids
     )
-    changed_prior_names: set[str] = set(old_nodes.keys() - new_nodes.keys())
+    body_refs_by_name: dict[str, set[str]] = (
+        {name: set(refs) for name, refs in enclosing_refs_by_name.items()} if enclosing_refs_by_name else {}
+    )
+    for name, refs in _build_body_refs_by_name(body=new_body).items():
+        body_refs_by_name.setdefault(name, set()).update(refs)
+
+    old_body_refs_by_name: dict[str, set[str]] = (
+        {name: set(refs) for name, refs in enclosing_refs_by_name.items()} if enclosing_refs_by_name else {}
+    )
+    for name, refs in _build_body_refs_by_name(body=old_body).items():
+        old_body_refs_by_name.setdefault(name, set()).update(refs)
+
+    local_defined_names = (
+        set(new_nodes.keys())
+        | set(old_nodes.keys())
+        | set(body_refs_by_name.keys())
+        | set(old_body_refs_by_name.keys())
+        | _collect_local_non_import_bound_names(body=new_body)
+        | _collect_local_non_import_bound_names(body=old_body)
+    )
+    unshadowed_builtins = _BUILTIN_NAMES - local_defined_names
+
+    deleted_names = old_nodes.keys() - new_nodes.keys()
+    changed_prior_names: set[str] = set(deleted_names)
+    for deleted_name in deleted_names:
+        changed_prior_names.update(
+            _definition_side_effect_taint_names(
+                stmt=None,
+                old_node=old_nodes[deleted_name],
+                invalidated_by_prior=False,
+                new_refs_by_name=body_refs_by_name,
+                old_refs_by_name=old_body_refs_by_name,
+                local_defined_names=local_defined_names,
+                unshadowed_builtins=unshadowed_builtins,
+            )
+        )
     if initial_changed_names:
         changed_prior_names.update(initial_changed_names)
 
     for stmt in new_body:
         defined_name = new_unambiguous_by_id.get(id(stmt))
         if defined_name is not None:
+            new_def_reachable = _transitive_referenced_names(
+                seed_names=_definition_time_referenced_names(node=stmt),
+                refs_by_name=body_refs_by_name,
+            )
+            invalidated_by_prior = bool(new_def_reachable) and (
+                "*" in changed_prior_names or bool(new_def_reachable & changed_prior_names)
+            )
+            if defined_name in filtered_equal and invalidated_by_prior:
+                filtered_equal.discard(defined_name)
             if defined_name not in filtered_equal:
                 changed_prior_names.add(defined_name)
-            else:
-                def_refs = _definition_time_referenced_names(node=stmt)
-                if def_refs and ("*" in changed_prior_names or bool(def_refs & changed_prior_names)):
-                    filtered_equal.discard(defined_name)
-                    changed_prior_names.add(defined_name)
+                changed_prior_names.update(
+                    _definition_side_effect_taint_names(
+                        stmt=stmt,
+                        old_node=old_nodes.get(defined_name),
+                        invalidated_by_prior=invalidated_by_prior,
+                        new_refs_by_name=body_refs_by_name,
+                        old_refs_by_name=old_body_refs_by_name,
+                        local_defined_names=local_defined_names,
+                        unshadowed_builtins=unshadowed_builtins,
+                    )
+                )
             continue
 
         stmt_dump = _behavioral_ast_dump(tree=stmt, strip_docstrings=strip_docstrings)
-        stmt_refs = _collect_loaded_names(node=stmt)
+        stmt_refs = _collect_referenced_and_mutated_names(node=stmt)
+        reachable_stmt_refs = _transitive_referenced_names(
+            seed_names=stmt_refs,
+            refs_by_name=body_refs_by_name,
+        )
         if old_other_dumps[stmt_dump] > 0 and not (
-            stmt_refs and ("*" in changed_prior_names or bool(stmt_refs & changed_prior_names))
+            reachable_stmt_refs and ("*" in changed_prior_names or bool(reachable_stmt_refs & changed_prior_names))
         ):
             old_other_dumps[stmt_dump] -= 1
         else:
-            changed_prior_names.update(_bound_names_in_scope(statement=stmt) | stmt_refs)
+            changed_prior_names.update(_bound_names_in_scope(statement=stmt) | reachable_stmt_refs)
 
     return filtered_equal
 
@@ -3837,6 +4274,7 @@ def _behaviorally_equal_names(
     old_body: list[ast.stmt] | None = None,
     new_body: list[ast.stmt] | None = None,
     initial_changed_names: set[str] | None = None,
+    enclosing_refs_by_name: dict[str, set[str]] | None = None,
 ) -> set[str]:
     """Return the names whose old and new definitions behave identically.
 
@@ -3850,6 +4288,9 @@ def _behaviorally_equal_names(
         new_body: Optional new version body statements paired with ``old_body``.
         initial_changed_names: Optional set of enclosing-scope names already
             known to have changed before ``new_body`` executes.
+        enclosing_refs_by_name: Optional mapping of enclosing-scope defined
+            symbol names to their loaded identifier names forwarded to
+            ``_filter_definition_time_dependents``.
 
     Returns:
         The names present in both maps with an equal normalized AST and no
@@ -3871,6 +4312,7 @@ def _behaviorally_equal_names(
             new_nodes=new_nodes,
             strip_docstrings=strip_docstrings,
             initial_changed_names=initial_changed_names,
+            enclosing_refs_by_name=enclosing_refs_by_name,
         )
     return equal_names
 
@@ -4138,7 +4580,38 @@ def _non_behavioral_class_members(
         for stmt in new_module.body
         if id(stmt) not in new_unambiguous_by_id
     )
-    changed_prior_names: set[str] = set(old_top_nodes.keys() - new_top_nodes.keys())
+    old_module_refs_by_name = _build_body_refs_by_name(body=old_module.body)
+    module_refs_by_name = _build_body_refs_by_name(body=new_module.body)
+    combined_module_refs_by_name: dict[str, set[str]] = {
+        name: set(refs) for name, refs in old_module_refs_by_name.items()
+    }
+    for name, refs in module_refs_by_name.items():
+        combined_module_refs_by_name.setdefault(name, set()).update(refs)
+
+    local_defined_names = (
+        set(new_top_nodes.keys())
+        | set(old_top_nodes.keys())
+        | set(module_refs_by_name.keys())
+        | set(old_module_refs_by_name.keys())
+        | _collect_local_non_import_bound_names(body=new_module.body)
+        | _collect_local_non_import_bound_names(body=old_module.body)
+    )
+    unshadowed_builtins = _BUILTIN_NAMES - local_defined_names
+
+    deleted_top_names = old_top_nodes.keys() - new_top_nodes.keys()
+    changed_prior_names: set[str] = set(deleted_top_names)
+    for deleted_name in deleted_top_names:
+        changed_prior_names.update(
+            _definition_side_effect_taint_names(
+                stmt=None,
+                old_node=old_top_nodes[deleted_name],
+                invalidated_by_prior=False,
+                new_refs_by_name=module_refs_by_name,
+                old_refs_by_name=old_module_refs_by_name,
+                local_defined_names=local_defined_names,
+                unshadowed_builtins=unshadowed_builtins,
+            )
+        )
     for old_stmt in old_module.body:
         if id(old_stmt) in old_unambiguous_ids:
             continue
@@ -4146,7 +4619,13 @@ def _non_behavioral_class_members(
         if new_other_dumps[old_dump] > 0:
             new_other_dumps[old_dump] -= 1
         else:
-            changed_prior_names.update(_bound_names_in_scope(statement=old_stmt) | _collect_loaded_names(node=old_stmt))
+            changed_prior_names.update(
+                _bound_names_in_scope(statement=old_stmt)
+                | _transitive_referenced_names(
+                    seed_names=_collect_referenced_and_mutated_names(node=old_stmt),
+                    refs_by_name=old_module_refs_by_name,
+                )
+            )
 
     new_class_nodes = _build_class_nodes(module=new_module)
     changed_before_class: dict[str, set[str]] = {}
@@ -4155,17 +4634,39 @@ def _non_behavioral_class_members(
         if isinstance(stmt, ast.ClassDef) and defined_name in new_class_nodes:
             changed_before_class[stmt.name] = set(changed_prior_names)
         if defined_name is not None:
-            if defined_name not in equal_top_names:
+            new_def_reachable = _transitive_referenced_names(
+                seed_names=_definition_time_referenced_names(node=stmt),
+                refs_by_name=module_refs_by_name,
+            )
+            invalidated_by_prior = bool(new_def_reachable) and (
+                "*" in changed_prior_names or bool(new_def_reachable & changed_prior_names)
+            )
+            if defined_name not in equal_top_names or invalidated_by_prior:
                 changed_prior_names.add(defined_name)
+                changed_prior_names.update(
+                    _definition_side_effect_taint_names(
+                        stmt=stmt,
+                        old_node=old_top_nodes.get(defined_name),
+                        invalidated_by_prior=invalidated_by_prior,
+                        new_refs_by_name=module_refs_by_name,
+                        old_refs_by_name=old_module_refs_by_name,
+                        local_defined_names=local_defined_names,
+                        unshadowed_builtins=unshadowed_builtins,
+                    )
+                )
             continue
         stmt_dump = _behavioral_ast_dump(tree=stmt, strip_docstrings=strip_docstrings)
-        stmt_refs = _collect_loaded_names(node=stmt)
+        stmt_refs = _collect_referenced_and_mutated_names(node=stmt)
+        reachable_stmt_refs = _transitive_referenced_names(
+            seed_names=stmt_refs,
+            refs_by_name=module_refs_by_name,
+        )
         if old_other_dumps[stmt_dump] > 0 and not (
-            stmt_refs and ("*" in changed_prior_names or bool(stmt_refs & changed_prior_names))
+            reachable_stmt_refs and ("*" in changed_prior_names or bool(reachable_stmt_refs & changed_prior_names))
         ):
             old_other_dumps[stmt_dump] -= 1
         else:
-            changed_prior_names.update(_bound_names_in_scope(statement=stmt) | stmt_refs)
+            changed_prior_names.update(_bound_names_in_scope(statement=stmt) | reachable_stmt_refs)
 
     equal_members_by_class: dict[str, set[str]] = {}
     for class_name, old_class in _build_class_nodes(module=old_module).items():
@@ -4189,10 +4690,69 @@ def _non_behavioral_class_members(
             old_body=old_class.body,
             new_body=new_class.body,
             initial_changed_names=changed_before_class.get(class_name),
+            enclosing_refs_by_name=combined_module_refs_by_name,
         )
         if equal_members:
             equal_members_by_class[class_name] = equal_members
     return equal_members_by_class
+
+
+def _collect_docstring_modified_symbols(
+    old_definition_nodes: dict[str, ast.AST],
+    new_definition_nodes: dict[str, ast.AST],
+    strip_docstrings: bool,
+) -> set[str]:
+    """Return unambiguous top-level symbols whose scope docstrings changed.
+
+    Args:
+        old_definition_nodes: Base unambiguous top-level definition nodes.
+        new_definition_nodes: New unambiguous top-level definition nodes.
+        strip_docstrings: Whether docstrings are stripped for this module pair.
+
+    Returns:
+        Set of shared symbol names whose ``_collect_scope_docstrings`` mapping
+        differs between revisions when ``strip_docstrings`` is ``False``,
+        otherwise an empty set.
+    """
+    if strip_docstrings:
+        return set()
+    return {
+        symbol_name
+        for symbol_name in old_definition_nodes.keys() & new_definition_nodes.keys()
+        if _collect_scope_docstrings(tree=old_definition_nodes[symbol_name])
+        != _collect_scope_docstrings(tree=new_definition_nodes[symbol_name])
+    }
+
+
+def _has_unattributed_scope_docstring_change(
+    old_module: ast.Module | None,
+    new_module: ast.Module | None,
+    attributed_symbols: set[str],
+    strip_docstrings: bool,
+) -> bool:
+    """Return whether any scope docstring changed outside ``attributed_symbols``.
+
+    Args:
+        old_module: Parsed base module, or ``None`` when unavailable.
+        new_module: Parsed new module, or ``None`` when unavailable.
+        attributed_symbols: Top-level symbol names already attributed in the
+            current classification.
+        strip_docstrings: Whether docstrings are stripped for this module pair.
+
+    Returns:
+        ``True`` when ``strip_docstrings`` is ``False``, both modules are
+        available, and any qualified scope path has differing docstrings while
+        not attributed to a top-level symbol in ``attributed_symbols``.
+    """
+    if strip_docstrings or old_module is None or new_module is None:
+        return False
+    old_docstrings = _collect_scope_docstrings(tree=old_module)
+    new_docstrings = _collect_scope_docstrings(tree=new_module)
+    return any(
+        old_docstrings.get(scope_path) != new_docstrings.get(scope_path)
+        and (len(scope_path) < 2 or scope_path[1] not in attributed_symbols)
+        for scope_path in old_docstrings.keys() | new_docstrings.keys()
+    )
 
 
 def _extract_modified_symbols(
@@ -4277,11 +4837,14 @@ def _extract_modified_symbols(
         or parse errors).  A ``None`` return signals the
         caller to fall back to file-level dependency tracking.
 
-        When a runtime-observable leading docstring (module, class, or
-        function) changed (while docstring stripping is disabled),
+        When ``strip_docstrings`` is ``False``,
         ``has_runtime_docstring_change=True`` is set on the returned
-        ``SymbolClassification`` so callers flag dependent tests (including
-        self-modified test files) conservatively.
+        ``SymbolClassification`` to trigger conservative file-level fallback
+        for any module/class/function docstring change when the changed module
+        itself reads docstrings at runtime; otherwise only leading module
+        docstring changes or unattributed changed docstring scopes set
+        ``has_runtime_docstring_change=True``, while unambiguous top-level
+        class/function docstring changes remain in ``modified_symbols``.
 
         When some changed lines fall outside any named symbol (e.g. blank
         lines, comments when the base version is unavailable, or deleted
@@ -4430,9 +4993,14 @@ def _extract_modified_symbols(
                     strip_docstrings=strip_docstrings,
                 )
             )
+            docstring_modified_symbols = _collect_docstring_modified_symbols(
+                old_definition_nodes=old_definition_nodes,
+                new_definition_nodes=new_definition_nodes,
+                strip_docstrings=strip_docstrings,
+            )
             removal_symbols, has_unattributed, _ = _collect_removal_symbols(
                 diff_content=diff_content,
-                body_modified_symbols=set(),
+                body_modified_symbols=docstring_modified_symbols,
                 modified_members={},
                 get_old_symbol_map=get_old_symbol_map,
                 non_behavioral_members=(
@@ -4459,6 +5027,7 @@ def _extract_modified_symbols(
                 old_import_lines=_top_level_import_lines(module=old_parsed),
                 new_import_lines=_top_level_import_lines(module=new_parsed),
             )
+            removal_symbols |= docstring_modified_symbols
             has_runtime_docstring_change = _has_runtime_docstring_change(
                 old_module=old_parsed,
                 new_module=new_parsed,
@@ -4466,6 +5035,13 @@ def _extract_modified_symbols(
                 file_status=file_status,
                 has_deletions=has_deletions,
             )
+            if not has_runtime_docstring_change and _has_unattributed_scope_docstring_change(
+                old_module=old_parsed,
+                new_module=new_parsed,
+                attributed_symbols=removal_symbols,
+                strip_docstrings=strip_docstrings,
+            ):
+                has_runtime_docstring_change = True
             return SymbolClassification(
                 modified_symbols=removal_symbols,
                 new_symbols=set(),
@@ -4631,9 +5207,14 @@ def _extract_modified_symbols(
         if order_preserved and old_module is not None
         else set()
     )
+    docstring_modified_symbols = _collect_docstring_modified_symbols(
+        old_definition_nodes=old_definition_nodes,
+        new_definition_nodes=new_definition_nodes,
+        strip_docstrings=strip_docstrings,
+    )
     removal_symbols, has_unattributed_deletions, class_scope_deletions = _collect_removal_symbols(
         diff_content=diff_content,
-        body_modified_symbols=body_modified_symbols,
+        body_modified_symbols=body_modified_symbols | docstring_modified_symbols,
         modified_members=modified_members,
         get_old_symbol_map=get_old_symbol_map,
         non_behavioral_members=non_behavioral_members,
@@ -4665,7 +5246,14 @@ def _extract_modified_symbols(
     # narrowing with it.  Removal-derived names always stay reported: a name
     # removed here and re-bound by an import from a different module can still
     # change behaviour.
-    modified_symbols = (body_modified_symbols - non_behavioral_symbols) | removal_symbols
+    modified_symbols = (body_modified_symbols - non_behavioral_symbols) | removal_symbols | docstring_modified_symbols
+    if not has_runtime_docstring_change and _has_unattributed_scope_docstring_change(
+        old_module=old_module,
+        new_module=new_module,
+        attributed_symbols=modified_symbols,
+        strip_docstrings=strip_docstrings,
+    ):
+        has_runtime_docstring_change = True
     modified_members = {
         class_name: members for class_name, members in modified_members.items() if class_name in modified_symbols
     }
@@ -5820,33 +6408,44 @@ def _extract_modified_items_from_conftest(
     sources_cache: SourcesCache | None = None,
     check_external_docstring_readers: Callable[[], bool] | None = None,
     local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    commit_exists_cache: dict[str, bool] | None = None,
+    parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
 ) -> tuple[set[str] | None, set[str] | None]:
     """Extract modified fixtures and functions from conftest.py.
 
     Filters out purely new functions and fixtures that did not exist in
     the base version of the file (while keeping functions that shadow an
     existing base top-level binding and child-conftest definitions that
-    override an ancestor conftest fixture), since non-overriding new additions
-    cannot break existing tests.  It then drops the ones whose base and new
-    ASTs are behaviourally equal, so a docstring, comment, or formatting edit
-    to a fixture flags nothing; the filter is skipped when either version is
-    unavailable or unparsable, when shared statements were reordered, or when
-    there are unmatched non-definition statements (such as an added, edited,
-    or deleted import, call, or control-flow block).
+    override an ancestor conftest or static plugin fixture), since
+    non-overriding new additions cannot break existing tests.  It then drops
+    the ones whose base and new ASTs are behaviourally equal, so a docstring,
+    comment, or formatting edit to a fixture flags nothing; the filter is
+    skipped when either version is unavailable or unparsable, when shared
+    statements were reordered, or when there are unmatched non-definition
+    statements (such as an added, edited, or deleted import, call, or
+    control-flow block).
 
-    Ancestor ``conftest.py`` files up to ``repo_root`` are inspected at the
-    pinned revision (GitHub ``pr_head_ref`` in PR mode, ``git show`` at
-    ``local_head_ref`` in local git mode, or local disk when ``local_head_ref``
-    is ``None``) for fixtures (including ``@pytest.fixture(name=...)`` aliases),
-    non-star ``from ... import`` bindings, and plain-name ``Assign``/``AnnAssign``
-    bindings.  Unreadable/unparsable or unreachable ancestors, ``pytest_plugins``,
-    star imports, and dynamic ``name=`` fixtures mark parent scope as opaque so
-    potentially overriding child fixtures/imports are retained.  Whenever
-    overridden or modified fixtures are non-empty, ancestor ``autouse``
-    fixtures, ``pytest_*`` hooks, and dynamic-named fixtures are checked for
-    transitive dependencies (including literal and dynamic
+    Ancestor ``conftest.py`` files up to ``repo_root`` and any statically
+    declared in-repo ``pytest_plugins`` modules (recursively resolved for both
+    ancestor conftests and, when ``pytest_plugins`` itself is unchanged, the
+    modified conftest) are inspected at the pinned revision: via local
+    ``git show <pr_head_ref>:<rel>`` in verified ``--checkout`` PR mode, via
+    the GitHub API at ``pr_head_ref`` in remote PR mode, via ``git show`` at
+    ``local_head_ref`` in local git mode, or from disk when ``local_head_ref``
+    is ``None``.  Collected names include registered fixtures (including
+    ``@pytest.fixture(name=...)`` aliases), non-star ``from ... import``
+    bindings, and plain-name ``Assign``/``AnnAssign`` bindings.
+    Unreadable/unparsable or unreachable ancestors, dynamic/external/unreadable
+    ``pytest_plugins``, star imports, and dynamic ``name=`` fixtures mark parent
+    scope as opaque so potentially overriding child fixtures/imports are
+    retained.  Whenever overridden or modified items are non-empty,
+    ``_scope_entry_depends_on_items`` traverses a separated local-symbol vs
+    cross-module fixture graph across ancestor/plugin trees and local
+    base/new trees from every ``autouse`` fixture, ``pytest_*`` hook, and
+    dynamic-named fixture (including literal and dynamic
     ``request.getfixturevalue(...)`` calls), returning ``(None, None)`` on any
-    match.
+    match or unresolved opaque/imported fixture dependency.
 
     When ``file_status == "added"``, the new revision is still inspected for
     ``pytest_plugins``, ``autouse`` fixtures (including ``**kwargs``
@@ -5863,8 +6462,8 @@ def _extract_modified_items_from_conftest(
     When diff retrieval fails (``_get_modified_function_names`` returns
     ``None``), the fallback still checks ``pytest_plugins``, ``autouse``
     fixtures, ``pytest_*`` hooks, dynamic ``name=`` fixtures, structural
-    module-level changes, cross-symbol reordering, and local/ancestor scope
-    entry dependencies before returning ``all_fixtures | from_import_names``
+    module-level changes, cross-symbol reordering, and local/ancestor/plugin
+    scope entry dependencies before returning ``all_fixtures | from_import_names``
     alongside any changed non-fixture bindings (when both revisions parse).
 
     On the main path, ``@pytest.fixture(name=...)`` aliases are tracked under
@@ -5881,10 +6480,10 @@ def _extract_modified_items_from_conftest(
     routed to ``modified_fixtures``, and non-fixture function/class/assignment
     bindings or referenced imports are routed to ``modified_functions``.  If
     any top-level ``autouse`` fixture, ``pytest_*`` hook, or dynamic-named
-    fixture in either revision (or in any ancestor conftest for modified
-    fixtures) directly or transitively requests or references a modified item
-    (including literal or dynamic ``getfixturevalue`` calls), ``(None, None)``
-    is returned.  When only
+    fixture in either local revision, an ancestor conftest, or a resolved
+    ``pytest_plugins`` module directly or transitively requests or references a
+    modified item (including literal or dynamic ``getfixturevalue`` calls),
+    ``(None, None)`` is returned.  When only
     the base revision is parsed, full file removals (``file_status == "removed"``
     or ``+++ /dev/null`` in the diff header) propagate every base binding,
     while partial pure-deletion diffs map non-blank deleted old-file lines onto
@@ -5916,8 +6515,9 @@ def _extract_modified_items_from_conftest(
             to their unified diff content.
         file_status: Optional file status from GitHub PR files API
             (``"added"``, ``"modified"``, ``"removed"``, ``"renamed"``).
-        is_checkout: Whether the analyzer is running in checkout mode; passed
-            through for diff retrieval and diagnostic logging.  New-side source
+        is_checkout: Whether the analyzer is running in checkout mode; used for
+            diff retrieval, local ``git show`` pinned ancestor/plugin reads in
+            verified checkout PR mode, and diagnostic logging.  New-side source
             reads always match the diff revision (``pr_head_ref`` in PR mode or
             ``local_head_ref or "HEAD"`` via ``git show`` in local mode)
             without falling back to the local working tree.
@@ -5937,6 +6537,12 @@ def _extract_modified_items_from_conftest(
         local_head_ref: Optional pinned local commit SHA; when omitted in local
             mode, ``HEAD`` is resolved once at entry so diff, merge-base, and
             ``git show`` read the same commit.
+        pinned_file_cache: Optional per-run cache for
+            ``_read_pinned_repo_file_with_status`` shared across conftest files
+            so ancestor conftests and ``pytest_plugins`` are read at most once.
+        commit_exists_cache: Optional per-run cache for ``_git_commit_exists``.
+        parsed_tree_cache: Optional per-run cache of parsed AST modules for
+            ancestor conftests and ``pytest_plugins`` modules.
 
     Returns:
         Tuple of (modified_fixtures, modified_functions) containing only
@@ -5977,6 +6583,7 @@ def _extract_modified_items_from_conftest(
         )
         return None, None
 
+    ancestor_resolved_plugins: dict[str, dict[str, str]] = {}
     ancestor_fixtures, has_opaque_parent, ancestor_trees = _collect_ancestor_conftest_fixtures(
         conftest_path=changed_file,
         repo_root=repo_root,
@@ -5984,6 +6591,10 @@ def _extract_modified_items_from_conftest(
         pr_head_ref=pr_head_ref,
         is_checkout=is_checkout,
         local_head_ref=local_head_ref,
+        file_cache=pinned_file_cache,
+        commit_exists_cache=commit_exists_cache,
+        parsed_tree_cache=parsed_tree_cache,
+        resolved_plugin_fixtures=ancestor_resolved_plugins,
     )
 
     if file_status == "added":
@@ -6035,19 +6646,20 @@ def _extract_modified_items_from_conftest(
                 for alias in stmt.names:
                     added_fixture_names.add(alias.asname or alias.name)
         added_plain_assigns = _collect_plain_assign_names(tree=added_tree)
+        overridable_parent_fixtures = ancestor_fixtures | (_PYTEST_BUILTIN_FIXTURES - {"self"})
         overridden_parent_fixtures = (
-            added_fixture_names | (added_plain_assigns & ancestor_fixtures)
+            added_fixture_names | (added_plain_assigns & overridable_parent_fixtures)
             if has_opaque_parent
-            else (added_fixture_names | added_plain_assigns) & ancestor_fixtures
+            else (added_fixture_names | added_plain_assigns) & overridable_parent_fixtures
         )
         if overridden_parent_fixtures:
-            if any(
-                _scope_entry_depends_on_items(
-                    old_tree=None,
-                    new_tree=ancestor_tree,
-                    modified_items=overridden_parent_fixtures,
-                )
-                for ancestor_tree in ancestor_trees
+            if _scope_entry_depends_on_items(
+                ancestor_trees=ancestor_trees,
+                local_trees=[added_tree],
+                modified_fixtures=overridden_parent_fixtures,
+                modified_functions=set(),
+                has_opaque_parent=has_opaque_parent,
+                resolved_plugin_fixtures=ancestor_resolved_plugins,
             ):
                 logger.info(
                     msg=(
@@ -6166,7 +6778,7 @@ def _extract_modified_items_from_conftest(
             }
             fallback_fixtures = all_fixtures | fallback_from_imports
             fallback_functions = {name for name in changed_bindings if name not in all_fixtures}
-            if (
+            has_fallback_structural_change = (
                 _pytest_plugins_changed(old_tree=old_tree, new_tree=new_tree)
                 or _autouse_fixtures_changed(
                     old_tree=old_tree,
@@ -6193,24 +6805,37 @@ def _extract_modified_items_from_conftest(
                     )
                 )
                 or bool(dynamic_fixture_funcs)
-                or _scope_entry_depends_on_items(
-                    old_tree=old_tree,
-                    new_tree=new_tree,
-                    modified_items=fallback_fixtures | fallback_functions,
-                )
-                or (
-                    bool(fallback_fixtures)
-                    and any(
-                        _scope_entry_depends_on_items(
-                            old_tree=None,
-                            new_tree=ancestor_tree,
-                            modified_items=fallback_fixtures,
-                        )
-                        for ancestor_tree in ancestor_trees
+                or (not fallback_fixtures and not fallback_functions)
+            )
+            if not has_fallback_structural_change:
+                self_plugin_trees, _, has_opaque_self_plugins, self_resolved_plugins = (
+                    _resolve_static_pytest_plugins_from_trees(
+                        trees=[old_tree, new_tree],
+                        repo_root=repo_root,
+                        github_pr_info=github_pr_info,
+                        pr_head_ref=pr_head_ref,
+                        is_checkout=is_checkout,
+                        local_head_ref=local_head_ref,
+                        file_cache=pinned_file_cache,
+                        commit_exists_cache=commit_exists_cache,
+                        parsed_tree_cache=parsed_tree_cache,
                     )
                 )
-                or (not fallback_fixtures and not fallback_functions)
-            ):
+                fallback_resolved_plugins: dict[str, dict[str, str]] = {
+                    module_name: dict(fixture_attr_map)
+                    for module_name, fixture_attr_map in ancestor_resolved_plugins.items()
+                }
+                for module_name, fixture_attr_map in self_resolved_plugins.items():
+                    fallback_resolved_plugins.setdefault(module_name, {}).update(fixture_attr_map)
+                has_fallback_structural_change = _scope_entry_depends_on_items(
+                    ancestor_trees=[*ancestor_trees, *self_plugin_trees],
+                    local_trees=[old_tree, new_tree],
+                    modified_fixtures=fallback_fixtures,
+                    modified_functions=fallback_functions,
+                    has_opaque_parent=has_opaque_parent or has_opaque_self_plugins,
+                    resolved_plugin_fixtures=fallback_resolved_plugins,
+                )
+            if has_fallback_structural_change:
                 logger.info(
                     msg=(
                         "Structural or non-fixture conftest change with unavailable diff — flagging all dependent tests"
@@ -6321,6 +6946,29 @@ def _extract_modified_items_from_conftest(
             )
             return None, None
 
+        self_plugin_trees, self_plugin_fixtures, has_opaque_self_plugins, self_resolved_plugins = (
+            _resolve_static_pytest_plugins_from_trees(
+                trees=[old_tree, new_tree],
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                file_cache=pinned_file_cache,
+                commit_exists_cache=commit_exists_cache,
+                parsed_tree_cache=parsed_tree_cache,
+            )
+        )
+        scope_ancestor_trees = [*ancestor_trees, *self_plugin_trees]
+        scope_resolved_plugins: dict[str, dict[str, str]] = {
+            module_name: dict(fixture_attr_map) for module_name, fixture_attr_map in ancestor_resolved_plugins.items()
+        }
+        for module_name, fixture_attr_map in self_resolved_plugins.items():
+            scope_resolved_plugins.setdefault(module_name, {}).update(fixture_attr_map)
+        ancestor_fixtures = ancestor_fixtures | self_plugin_fixtures
+        has_opaque_parent = has_opaque_parent or has_opaque_self_plugins
+        overridable_parent_fixtures = ancestor_fixtures | (_PYTEST_BUILTIN_FIXTURES - {"self"})
+
         old_bindings = _collect_top_level_bindings(tree=old_tree, strip_docstrings=strip_docstrings)
         new_bindings = _collect_top_level_bindings(tree=new_tree, strip_docstrings=strip_docstrings)
         old_bound_names = (
@@ -6351,11 +6999,13 @@ def _extract_modified_items_from_conftest(
             else {
                 func_name
                 for func_name, registered_names in fixture_name_by_func.items()
-                if registered_names & ancestor_fixtures
+                if registered_names & overridable_parent_fixtures
             }
         )
-        overriding_from_imports = new_from_imports if has_opaque_parent else (new_from_imports & ancestor_fixtures)
-        overriding_non_func_names = _collect_plain_assign_names(tree=new_tree) & ancestor_fixtures
+        overriding_from_imports = (
+            new_from_imports if has_opaque_parent else (new_from_imports & overridable_parent_fixtures)
+        )
+        overriding_non_func_names = _collect_plain_assign_names(tree=new_tree) & overridable_parent_fixtures
 
         # Filter out purely new functions/fixtures (additive-change detection),
         # then drop the ones whose only changes are non-behavioural
@@ -6622,19 +7272,12 @@ def _extract_modified_items_from_conftest(
                 return None, None
 
         if _scope_entry_depends_on_items(
-            old_tree=old_tree,
-            new_tree=new_tree,
-            modified_items=modified_fixtures | modified_functions,
-        ) or (
-            bool(modified_fixtures)
-            and any(
-                _scope_entry_depends_on_items(
-                    old_tree=None,
-                    new_tree=ancestor_tree,
-                    modified_items=modified_fixtures,
-                )
-                for ancestor_tree in ancestor_trees
-            )
+            ancestor_trees=scope_ancestor_trees,
+            local_trees=[old_tree, new_tree],
+            modified_fixtures=modified_fixtures,
+            modified_functions=modified_functions,
+            has_opaque_parent=has_opaque_parent,
+            resolved_plugin_fixtures=scope_resolved_plugins,
         ):
             logger.info(
                 msg=(
@@ -6804,6 +7447,558 @@ def _is_git_missing_path_error(stderr: str) -> bool:
     return "does not exist in" in lowered or "exists on disk, but not in" in lowered
 
 
+def _extract_static_pytest_plugins(tree: ast.Module) -> tuple[list[str], bool]:
+    """Extract statically declared ``pytest_plugins`` module names from a module AST.
+
+    Inspects top-level statements whose bound/mutated names include
+    ``pytest_plugins`` as well as in-scope method calls on ``pytest_plugins``
+    (such as ``pytest_plugins.append(...)``).  Static declarations are plain
+    single-target ``Assign`` or valued ``AnnAssign`` statements whose value is
+    a string constant or a list/tuple of string constants.
+
+    Args:
+        tree: Parsed module AST to inspect.
+
+    Returns:
+        Tuple ``(plugin_modules, is_dynamic)``.  Returns the collected module
+        strings and ``False`` when every ``pytest_plugins`` statement is
+        static; otherwise returns ``([], True)``.
+    """
+    plugin_modules: list[str] = []
+    for stmt in tree.body:
+        if "pytest_plugins" in _bound_names_in_scope(statement=stmt):
+            value: ast.expr | None = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "pytest_plugins"
+            ):
+                value = stmt.value
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "pytest_plugins"
+                and stmt.value is not None
+            ):
+                value = stmt.value
+            else:
+                return [], True
+
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                plugin_modules.append(value.value)
+            elif isinstance(value, (ast.List, ast.Tuple)):
+                for element in value.elts:
+                    if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                        plugin_modules.append(element.value)
+                    else:
+                        return [], True
+            else:
+                return [], True
+        else:
+            for scope_node in _iter_scope_nodes(node=stmt):
+                if (
+                    isinstance(scope_node, ast.Call)
+                    and isinstance(scope_node.func, ast.Attribute)
+                    and isinstance(scope_node.func.value, ast.Name)
+                    and scope_node.func.value.id == "pytest_plugins"
+                ):
+                    return [], True
+    return plugin_modules, False
+
+
+def _read_pinned_repo_file_with_status(
+    file_path: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    commit_exists_cache: dict[str, bool] | None = None,
+    file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+) -> tuple[str | None, bool]:
+    """Read a repository file at the pinned revision and distinguish absence from errors.
+
+    Uses local ``git show <pr_head_ref>:<rel>`` in verified ``--checkout`` PR
+    mode (avoiding GitHub API calls), GitHub API in remote PR mode, local
+    ``git show <local_head_ref>:<rel>`` in local git mode, and direct disk read
+    in non-git mode.  Before classifying a ``git show`` failure matching
+    ``_is_git_missing_path_error`` as absent, verifies via
+    ``_git_commit_exists`` that the target commit exists locally; if not,
+    fails closed by returning ``(None, False)``.
+
+    Args:
+        file_path: Repository file path to read.
+        repo_root: Repository root path.
+        github_pr_info: Optional GitHub PR info for API-based reads.
+        pr_head_ref: Optional pinned PR head commit SHA used in PR mode.
+        is_checkout: Whether the analyzer is running in verified ``--checkout``
+            mode where local git contains ``pr_head_ref``.
+        local_head_ref: Optional pinned local commit SHA for ``git show`` reads.
+        commit_exists_cache: Optional per-run cache mapping git ref strings to
+            ``_git_commit_exists`` results.
+        file_cache: Optional per-run cache mapping ``(cache_key, file_path)`` to
+            ``(source, is_not_found)`` results.
+
+    Returns:
+        Tuple ``(source, is_not_found)``.  ``source`` is the file text on
+        success, or ``None`` when absent or unreadable.  ``is_not_found`` is
+        ``True`` only when the file was confirmed absent at the pinned revision.
+    """
+    git_ref: str | None = None
+    use_github_api = False
+    if github_pr_info is not None:
+        if pr_head_ref is None:
+            logger.warning(
+                msg="PR head ref unavailable for pinned repo read — treating parent fixture scope as opaque",
+                extra={"file": str(file_path), "is_checkout": is_checkout},
+            )
+            return None, False
+        if is_checkout:
+            git_ref = pr_head_ref
+            cache_key = f"git:{git_ref}"
+        else:
+            use_github_api = True
+            cache_key = f"github:{github_pr_info['repo']}:{pr_head_ref}"
+    elif local_head_ref is not None:
+        git_ref = local_head_ref
+        cache_key = f"git:{git_ref}"
+    else:
+        cache_key = "disk"
+
+    cache_entry = (cache_key, file_path)
+    if file_cache is not None and cache_entry in file_cache:
+        return file_cache[cache_entry]
+
+    result: tuple[str | None, bool]
+    if use_github_api and github_pr_info is not None and pr_head_ref is not None:
+        source, is_not_found = _fetch_file_at_ref_with_status(
+            file_path=file_path,
+            repo_root=repo_root,
+            repo=github_pr_info["repo"],
+            ref=pr_head_ref,
+            token=github_pr_info.get("token"),
+        )
+        if source is None and not is_not_found:
+            logger.warning(
+                msg="Failed to fetch pinned repo file from GitHub — treating parent fixture scope as opaque",
+                extra={"file": str(file_path), "ref": pr_head_ref, "is_checkout": is_checkout},
+            )
+        result = (source, is_not_found)
+    elif git_ref is not None:
+        relative_path = _format_repo_relative_path(file_path=file_path, repo_root=repo_root)
+        try:
+            succeeded, stdout, stderr = run_command(
+                command=["git", "show", f"{git_ref}:{relative_path}"],
+                verify_stderr=False,
+                timeout=10,
+                check=False,
+                log_errors=False,
+                cwd=repo_root,
+                encoding="utf-8",
+            )
+        except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
+            logger.warning(
+                msg="Error running git show for pinned repo file — treating parent fixture scope as opaque",
+                extra={"file": relative_path, "ref": git_ref, "error": str(exc)},
+            )
+            result = (None, False)
+        else:
+            if succeeded:
+                result = (stdout, False)
+            elif _is_git_missing_path_error(stderr=stderr):
+                if commit_exists_cache is not None and git_ref in commit_exists_cache:
+                    commit_exists = commit_exists_cache[git_ref]
+                else:
+                    commit_exists = _git_commit_exists(repo_root=repo_root, ref=git_ref)
+                    if commit_exists_cache is not None:
+                        commit_exists_cache[git_ref] = commit_exists
+                if commit_exists:
+                    result = (None, True)
+                else:
+                    logger.warning(
+                        msg="Pinned git commit does not exist locally — treating parent fixture scope as opaque",
+                        extra={"file": relative_path, "ref": git_ref, "stderr": stderr.strip()},
+                    )
+                    result = (None, False)
+            else:
+                logger.warning(
+                    msg="git show failed for pinned repo file — treating parent fixture scope as opaque",
+                    extra={"file": relative_path, "ref": git_ref, "stderr": stderr.strip()},
+                )
+                result = (None, False)
+    else:
+        if not file_path.is_file():
+            result = (None, True)
+        else:
+            try:
+                result = (file_path.read_text(encoding="utf-8"), False)
+            except (OSError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    msg="Failed to read pinned repo file — treating parent fixture scope as opaque",
+                    extra={"file": str(file_path), "error": str(exc)},
+                )
+                result = (None, False)
+
+    if file_cache is not None:
+        file_cache[cache_entry] = result
+    return result
+
+
+def _collect_scope_fixtures_from_tree(tree: ast.Module) -> tuple[set[str], bool]:
+    """Collect fixture/re-export names and opacity flags from a parsed module AST.
+
+    Args:
+        tree: Parsed ``conftest.py`` or ``pytest_plugins`` module AST.
+
+    Returns:
+        Tuple ``(fixtures, is_opaque)`` where ``fixtures`` contains registered
+        fixture names, non-star ``from ... import`` names, and module-scope
+        binding target names (including compound blocks, compound headers, and
+        unpacking assignments), and ``is_opaque`` is ``True`` if the module
+        contains a star import or a fixture with a dynamic ``name=`` argument.
+    """
+    fixtures: set[str] = set()
+    is_opaque = False
+    for item in _iter_module_scope_statements(body=tree.body):
+        if not isinstance(item, ast.stmt):
+            header_bound_names, _ = item
+            fixtures.update(header_bound_names - {"*"})
+            continue
+        stmt = item
+        bound_names = _bound_names_in_scope(statement=stmt)
+        if "*" in bound_names:
+            is_opaque = True
+        if isinstance(stmt, ast.ImportFrom):
+            if not any(alias.name == "*" for alias in stmt.names):
+                for alias in stmt.names:
+                    fixtures.add(alias.asname or alias.name)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            registered_name, has_dynamic_name = _registered_fixture_name(node=stmt)
+            if has_dynamic_name:
+                is_opaque = True
+            if registered_name is not None:
+                fixtures.add(registered_name)
+            fixtures.update(bound_names - {stmt.name, "*"})
+        elif isinstance(stmt, ast.ClassDef):
+            fixtures.update(bound_names - {stmt.name, "*"})
+        elif not isinstance(stmt, (ast.Import, ast.Delete)):
+            fixtures.update(bound_names - {"*"})
+    for node in ast.walk(node=tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            registered_name, has_dynamic_name = _registered_fixture_name(node=node)
+            if has_dynamic_name:
+                is_opaque = True
+            if registered_name is not None:
+                fixtures.add(registered_name)
+    return fixtures, is_opaque
+
+
+def _parse_pinned_module(
+    source: str,
+    file_path: Path,
+    parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
+    log_msg: str = "Failed to parse pinned module — treating parent fixture scope as opaque",
+    log_context: dict[str, Any] | None = None,
+) -> ast.Module | None:
+    """Parse Python source with optional per-run AST memoization.
+
+    Args:
+        source: Python source text.
+        file_path: File path associated with ``source``, used for cache keying
+            and error reporting.
+        parsed_tree_cache: Optional per-run cache mapping ``(file_path, source)``
+            to parsed ``ast.Module`` (or ``None`` on syntax error).
+        log_msg: Warning message logged if parsing fails.
+        log_context: Optional extra fields merged into the warning log record.
+
+    Returns:
+        Parsed ``ast.Module`` on success, or ``None`` if parsing failed.
+    """
+    cache_key = (file_path, source)
+    if parsed_tree_cache is not None and cache_key in parsed_tree_cache:
+        return parsed_tree_cache[cache_key]
+    try:
+        parsed_tree: ast.Module | None = ast.parse(source=source, filename=str(file_path))
+    except (SyntaxError, ValueError) as exc:
+        extra = dict(log_context) if log_context else {}
+        extra["file"] = str(file_path)
+        extra["error"] = str(exc)
+        logger.warning(msg=log_msg, extra=extra)
+        parsed_tree = None
+    if parsed_tree_cache is not None:
+        parsed_tree_cache[cache_key] = parsed_tree
+    return parsed_tree
+
+
+def _walrus_bound_names_in_expr(expr: ast.AST) -> set[str]:
+    """Return ``NamedExpr`` target names bound in ``expr`` within the current scope.
+
+    Args:
+        expr: Expression AST node to inspect.
+
+    Returns:
+        Set of identifier names bound by ``:=`` targets in ``expr`` without
+        entering nested function, class, or lambda bodies.
+    """
+    return {
+        scope_node.target.id for scope_node in _iter_scope_nodes(node=expr) if isinstance(scope_node, ast.NamedExpr)
+    }
+
+
+def _match_pattern_bound_names(pattern: ast.pattern) -> set[str]:
+    """Return capture names bound by a ``match`` ``case`` pattern.
+
+    Args:
+        pattern: AST pattern node from a ``match_case`` clause.
+
+    Returns:
+        Set of identifier names bound by ``MatchAs``, ``MatchStar``, and
+        ``MatchMapping`` rest captures in ``pattern``.
+    """
+    names: set[str] = set()
+    for pattern_node in ast.walk(node=pattern):
+        if isinstance(pattern_node, (ast.MatchAs, ast.MatchStar)) and pattern_node.name is not None:
+            names.add(pattern_node.name)
+        elif isinstance(pattern_node, ast.MatchMapping) and pattern_node.rest is not None:
+            names.add(pattern_node.rest)
+    return names
+
+
+def _iter_module_scope_statements(
+    body: Sequence[ast.stmt],
+) -> Iterator[ast.stmt | tuple[set[str], list[ast.AST]]]:
+    """Yield module-scope statements and compound headers in execution order.
+
+    Descends into ``if``, ``for``/``async for``, ``while``, ``with``/``async
+    with``, ``try``/``try*``, and ``match`` blocks without entering nested
+    ``FunctionDef``, ``AsyncFunctionDef``, ``ClassDef``, or ``Lambda`` bodies.
+    Before descending into each compound block, handler, or match case body,
+    yields a ``(header_bound_names, header_exprs)`` tuple for the corresponding
+    header clause.
+
+    Args:
+        body: Sequence of module-scope AST statements.
+
+    Yields:
+        Non-compound ``ast.stmt`` nodes and ``(header_bound_names, header_exprs)``
+        compound header tuples in source execution order across ``body``.
+    """
+    for stmt in body:
+        if isinstance(stmt, (ast.If, ast.While)):
+            yield (_walrus_bound_names_in_expr(expr=stmt.test), [stmt.test])
+            yield from _iter_module_scope_statements(body=stmt.body)
+            yield from _iter_module_scope_statements(body=stmt.orelse)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            header_bound = (
+                _target_names(target=stmt.target)
+                | _walrus_bound_names_in_expr(expr=stmt.target)
+                | _walrus_bound_names_in_expr(expr=stmt.iter)
+            )
+            yield (header_bound, [stmt.iter])
+            yield from _iter_module_scope_statements(body=stmt.body)
+            yield from _iter_module_scope_statements(body=stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            with_bound: set[str] = set()
+            with_exprs: list[ast.AST] = []
+            for with_item in stmt.items:
+                with_exprs.append(with_item.context_expr)
+                with_bound.update(_walrus_bound_names_in_expr(expr=with_item.context_expr))
+                if with_item.optional_vars is not None:
+                    with_bound.update(_target_names(target=with_item.optional_vars))
+                    with_bound.update(_walrus_bound_names_in_expr(expr=with_item.optional_vars))
+            yield (with_bound, with_exprs)
+            yield from _iter_module_scope_statements(body=stmt.body)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            yield from _iter_module_scope_statements(body=stmt.body)
+            for handler in stmt.handlers:
+                handler_bound: set[str] = set()
+                handler_exprs: list[ast.AST] = []
+                if handler.type is not None:
+                    handler_exprs.append(handler.type)
+                    handler_bound.update(_walrus_bound_names_in_expr(expr=handler.type))
+                if handler.name is not None:
+                    handler_bound.add(handler.name)
+                if handler_bound or handler_exprs:
+                    yield (handler_bound, handler_exprs)
+                yield from _iter_module_scope_statements(body=handler.body)
+            yield from _iter_module_scope_statements(body=stmt.orelse)
+            yield from _iter_module_scope_statements(body=stmt.finalbody)
+        elif isinstance(stmt, ast.Match):
+            yield (_walrus_bound_names_in_expr(expr=stmt.subject), [stmt.subject])
+            for match_case in stmt.cases:
+                case_bound = _match_pattern_bound_names(pattern=match_case.pattern)
+                case_exprs: list[ast.AST] = []
+                if match_case.guard is not None:
+                    case_exprs.append(match_case.guard)
+                    case_bound.update(_walrus_bound_names_in_expr(expr=match_case.guard))
+                if case_bound or case_exprs:
+                    yield (case_bound, case_exprs)
+                yield from _iter_module_scope_statements(body=match_case.body)
+        else:
+            yield stmt
+
+
+def _resolve_static_pytest_plugins_from_trees(
+    trees: Sequence[ast.Module | None],
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    commit_exists_cache: dict[str, bool] | None = None,
+    parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
+) -> tuple[list[ast.Module], set[str], bool, dict[str, dict[str, str]]]:
+    """Transitively resolve static in-repo ``pytest_plugins`` modules from ``trees``.
+
+    Extracts static ``pytest_plugins`` declarations from every non-``None``
+    tree in ``trees`` and recursively reads/parses each in-repo module
+    (``<module>.py`` or ``<module>/__init__.py``) at the pinned revision.
+    Dynamic ``pytest_plugins``, invalid module names, external/unreadable/
+    unparsable plugin modules, star imports, and dynamic ``name=`` fixtures
+    inside resolved plugin modules set ``has_opaque_plugin`` to ``True``.
+
+    Args:
+        trees: Parsed module ASTs whose ``pytest_plugins`` declarations should
+            be resolved; ``None`` entries are ignored.
+        repo_root: Repository root path.
+        github_pr_info: Optional GitHub PR info for API-based reads.
+        pr_head_ref: Optional pinned PR head commit SHA used in PR mode.
+        is_checkout: Whether the analyzer is running in verified ``--checkout``
+            mode where local git contains ``pr_head_ref``.
+        local_head_ref: Optional pinned local commit SHA for ``git show`` reads.
+        file_cache: Optional per-run cache for
+            ``_read_pinned_repo_file_with_status``.
+        commit_exists_cache: Optional per-run cache for ``_git_commit_exists``.
+        parsed_tree_cache: Optional per-run cache of parsed AST modules.
+
+    Returns:
+        Tuple ``(plugin_trees, plugin_fixtures, has_opaque_plugin,
+        resolved_plugin_fixtures)`` where ``resolved_plugin_fixtures`` maps
+        each statically resolved dotted module name to a statement-order
+        ``{python_attr_name: registered_fixture_name}`` mapping for
+        ``@pytest.fixture`` definitions not subsequently overwritten by a
+        non-fixture statement in that module.
+    """
+    plugin_trees: list[ast.Module] = []
+    plugin_fixtures: set[str] = set()
+    resolved_plugin_fixtures: dict[str, dict[str, str]] = {}
+    has_opaque_plugin = False
+    pending_plugins: list[str] = []
+    visited_plugins: set[str] = set()
+    resolved_root = repo_root.resolve()
+
+    for tree in trees:
+        if tree is None:
+            continue
+        plugin_modules, is_dynamic_plugins = _extract_static_pytest_plugins(tree=tree)
+        if is_dynamic_plugins:
+            has_opaque_plugin = True
+        else:
+            pending_plugins.extend(plugin_modules)
+
+    while pending_plugins:
+        module_name = pending_plugins.pop()
+        if module_name in visited_plugins:
+            continue
+        visited_plugins.add(module_name)
+        module_parts = module_name.split(".")
+        if not module_parts or not all(part.isidentifier() for part in module_parts):
+            has_opaque_plugin = True
+            continue
+        module_base = resolved_root.joinpath(*module_parts)
+        plugin_path = module_base.with_suffix(".py")
+        plugin_source, is_not_found = _read_pinned_repo_file_with_status(
+            file_path=plugin_path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            commit_exists_cache=commit_exists_cache,
+            file_cache=file_cache,
+        )
+        if plugin_source is None and is_not_found:
+            plugin_path = module_base / "__init__.py"
+            plugin_source, _ = _read_pinned_repo_file_with_status(
+                file_path=plugin_path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                commit_exists_cache=commit_exists_cache,
+                file_cache=file_cache,
+            )
+        if plugin_source is None:
+            has_opaque_plugin = True
+            continue
+        plugin_tree = _parse_pinned_module(
+            source=plugin_source,
+            file_path=plugin_path,
+            parsed_tree_cache=parsed_tree_cache,
+            log_msg="Failed to parse pytest_plugins module — treating parent fixture scope as opaque",
+            log_context={"plugin_module": module_name},
+        )
+        if plugin_tree is None:
+            has_opaque_plugin = True
+            continue
+        plugin_trees.append(plugin_tree)
+        top_level_stmt_ids = {id(stmt) for stmt in plugin_tree.body}
+        module_fixture_attrs: dict[str, str] = {}
+        module_opaque_attrs: set[str] = set()
+        has_prior_star_import = False
+        for item in _iter_module_scope_statements(body=plugin_tree.body):
+            if not isinstance(item, ast.stmt):
+                header_bound_names, _ = item
+                for bound_name in header_bound_names:
+                    module_fixture_attrs.pop(bound_name, None)
+                    module_opaque_attrs.add(bound_name)
+                continue
+            stmt = item
+            is_unconditional = id(stmt) in top_level_stmt_ids
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                registered_name, has_dynamic_name = _registered_fixture_name(node=stmt)
+                if registered_name is not None and not has_dynamic_name:
+                    extra_bound = _bound_names_in_scope(statement=stmt) - {stmt.name, "*"}
+                    for bound_name in extra_bound:
+                        module_fixture_attrs.pop(bound_name, None)
+                        module_opaque_attrs.add(bound_name)
+                    if is_unconditional:
+                        module_opaque_attrs.discard(stmt.name)
+                        module_fixture_attrs[stmt.name] = registered_name
+                    elif not has_prior_star_import and stmt.name not in module_opaque_attrs:
+                        existing_name = module_fixture_attrs.get(stmt.name)
+                        if existing_name is not None and existing_name != registered_name:
+                            module_fixture_attrs.pop(stmt.name, None)
+                            module_opaque_attrs.add(stmt.name)
+                        else:
+                            module_fixture_attrs[stmt.name] = registered_name
+                    continue
+            bound_names = _bound_names_in_scope(statement=stmt)
+            if "*" in bound_names:
+                module_fixture_attrs.clear()
+                module_opaque_attrs.clear()
+                has_prior_star_import = True
+                continue
+            for bound_name in bound_names:
+                module_fixture_attrs.pop(bound_name, None)
+                module_opaque_attrs.add(bound_name)
+        resolved_plugin_fixtures[module_name] = module_fixture_attrs
+        tree_fixtures, tree_is_opaque = _collect_scope_fixtures_from_tree(tree=plugin_tree)
+        plugin_fixtures.update(tree_fixtures)
+        if tree_is_opaque:
+            has_opaque_plugin = True
+        nested_plugins, nested_is_dynamic = _extract_static_pytest_plugins(tree=plugin_tree)
+        if nested_is_dynamic:
+            has_opaque_plugin = True
+        else:
+            pending_plugins.extend(nested_plugins)
+
+    return plugin_trees, plugin_fixtures, has_opaque_plugin, resolved_plugin_fixtures
+
+
 def _collect_ancestor_conftest_fixtures(
     conftest_path: Path,
     repo_root: Path,
@@ -6811,30 +8006,45 @@ def _collect_ancestor_conftest_fixtures(
     pr_head_ref: str | None = None,
     is_checkout: bool = False,
     local_head_ref: str | None = None,
+    file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    commit_exists_cache: dict[str, bool] | None = None,
+    parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
+    resolved_plugin_fixtures: dict[str, dict[str, str]] | None = None,
 ) -> tuple[set[str], bool, list[ast.Module]]:
     """Collect fixture names and parsed ASTs from ancestor ``conftest.py`` files.
 
     Walks parent directories lexically from ``conftest_path``'s grandparent up
     to ``repo_root`` (inclusive), staying within ``repo_root.resolve()`` without
-    dereferencing symlink escapes.  Reads each ancestor ``conftest.py`` at the
-    pinned revision: via GitHub API at ``pr_head_ref`` in PR mode, via
-    ``git show <local_head_ref>:<rel>`` in local git mode, or from disk when
+    dereferencing symlink escapes.  Reads each ancestor ``conftest.py`` and any
+    statically declared in-repo ``pytest_plugins`` modules at the pinned
+    revision: via local ``git show <pr_head_ref>:<rel>`` in verified
+    ``--checkout`` PR mode, via GitHub API at ``pr_head_ref`` in remote PR mode,
+    via ``git show <local_head_ref>:<rel>`` in local git mode, or from disk when
     ``local_head_ref`` is ``None``.  Collects registered fixture names,
     non-star ``from ... import`` names, and plain-name ``Assign``/``AnnAssign``
     target names.  Marks ``has_opaque_parent`` as ``True`` if ``pr_head_ref``
-    is ``None`` in PR mode, any ancestor fails to fetch/read/parse, search
-    depth reaches ``MAX_CONFTEST_SEARCH_ITERATIONS`` before ``repo_root``, or
-    any ancestor binds ``pytest_plugins``, contains a star import, or declares
-    a fixture with a dynamic ``name=`` argument.
+    is ``None`` in PR mode, any ancestor or plugin fails to fetch/read/parse,
+    search depth reaches ``MAX_CONFTEST_SEARCH_ITERATIONS`` before
+    ``repo_root``, or any ancestor/plugin has dynamic or external
+    ``pytest_plugins``, contains a star import, or declares a fixture with a
+    dynamic ``name=`` argument.
 
     Args:
         conftest_path: Path to the child ``conftest.py`` file.
         repo_root: Repository root path.
         github_pr_info: Optional GitHub PR info for API-based reads.
         pr_head_ref: Optional pinned PR head commit SHA used in PR mode.
-        is_checkout: Whether the analyzer is running in checkout mode (logged
-            for diagnostics).
+        is_checkout: Whether the analyzer is running in verified ``--checkout``
+            mode where local git contains ``pr_head_ref``.
         local_head_ref: Optional pinned local commit SHA for ``git show`` reads.
+        file_cache: Optional per-run cache for
+            ``_read_pinned_repo_file_with_status``.
+        commit_exists_cache: Optional per-run cache for ``_git_commit_exists``.
+        parsed_tree_cache: Optional per-run cache of parsed AST modules.
+        resolved_plugin_fixtures: Optional dict populated in-place mapping each
+            statically resolved in-repo ``pytest_plugins`` dotted module name
+            to a ``{python_attr_name: registered_fixture_name}`` mapping for
+            ``@pytest.fixture`` definitions in that module.
 
     Returns:
         Tuple ``(ancestor_fixtures, has_opaque_parent, ancestor_trees)``.
@@ -6850,92 +8060,40 @@ def _collect_ancestor_conftest_fixtures(
     while current_dir.is_relative_to(resolved_root) and iterations < MAX_CONFTEST_SEARCH_ITERATIONS:
         iterations += 1
         ancestor_conftest = current_dir / "conftest.py"
-        ancestor_source: str | None = None
-        if github_pr_info is not None:
-            if pr_head_ref is None:
-                logger.warning(
-                    msg="PR head ref unavailable for ancestor conftest — treating parent fixture scope as opaque",
-                    extra={"file": str(ancestor_conftest), "is_checkout": is_checkout},
-                )
-                has_opaque_parent = True
-                break
-            ancestor_source, is_not_found = _fetch_file_at_ref_with_status(
-                file_path=ancestor_conftest,
-                repo_root=repo_root,
-                repo=github_pr_info["repo"],
-                ref=pr_head_ref,
-                token=github_pr_info.get("token"),
+        if github_pr_info is not None and pr_head_ref is None:
+            logger.warning(
+                msg="PR head ref unavailable for ancestor conftest — treating parent fixture scope as opaque",
+                extra={"file": str(ancestor_conftest), "is_checkout": is_checkout},
             )
-            if ancestor_source is None and not is_not_found:
-                logger.warning(
-                    msg="Failed to fetch ancestor conftest from GitHub — treating parent fixture scope as opaque",
-                    extra={"file": str(ancestor_conftest), "ref": pr_head_ref, "is_checkout": is_checkout},
-                )
-                has_opaque_parent = True
-        elif local_head_ref is not None:
-            relative_path = _format_repo_relative_path(file_path=ancestor_conftest, repo_root=repo_root)
-            try:
-                succeeded, stdout, stderr = run_command(
-                    command=["git", "show", f"{local_head_ref}:{relative_path}"],
-                    verify_stderr=False,
-                    timeout=10,
-                    check=False,
-                    log_errors=False,
-                    cwd=repo_root,
-                    encoding="utf-8",
-                )
-            except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
-                logger.warning(
-                    msg="Error running git show for ancestor conftest — treating parent fixture scope as opaque",
-                    extra={"file": relative_path, "ref": local_head_ref, "error": str(exc)},
-                )
-                has_opaque_parent = True
-            else:
-                if succeeded:
-                    ancestor_source = stdout
-                elif not _is_git_missing_path_error(stderr=stderr):
-                    logger.warning(
-                        msg="git show failed for ancestor conftest — treating parent fixture scope as opaque",
-                        extra={"file": relative_path, "ref": local_head_ref, "stderr": stderr.strip()},
-                    )
-                    has_opaque_parent = True
-        elif ancestor_conftest.is_file():
-            try:
-                ancestor_source = ancestor_conftest.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                logger.warning(
-                    msg="Failed to read ancestor conftest.py — treating parent fixture scope as opaque",
-                    extra={"file": str(ancestor_conftest), "error": str(exc)},
-                )
-                has_opaque_parent = True
-
-        if ancestor_source is not None:
-            try:
-                ancestor_tree = ast.parse(source=ancestor_source, filename=str(ancestor_conftest))
-            except (SyntaxError, ValueError) as exc:
-                logger.warning(
-                    msg="Failed to parse ancestor conftest.py — treating parent fixture scope as opaque",
-                    extra={"file": str(ancestor_conftest), "error": str(exc)},
-                )
+            has_opaque_parent = True
+            break
+        ancestor_source, is_not_found = _read_pinned_repo_file_with_status(
+            file_path=ancestor_conftest,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            commit_exists_cache=commit_exists_cache,
+            file_cache=file_cache,
+        )
+        if ancestor_source is None and not is_not_found:
+            has_opaque_parent = True
+        elif ancestor_source is not None:
+            ancestor_tree = _parse_pinned_module(
+                source=ancestor_source,
+                file_path=ancestor_conftest,
+                parsed_tree_cache=parsed_tree_cache,
+                log_msg="Failed to parse ancestor conftest.py — treating parent fixture scope as opaque",
+            )
+            if ancestor_tree is None:
                 has_opaque_parent = True
             else:
                 ancestor_trees.append(ancestor_tree)
-                if _pytest_plugins_changed(old_tree=None, new_tree=ancestor_tree):
+                tree_fixtures, tree_is_opaque = _collect_scope_fixtures_from_tree(tree=ancestor_tree)
+                ancestor_fixtures.update(tree_fixtures)
+                if tree_is_opaque:
                     has_opaque_parent = True
-                for stmt in ancestor_tree.body:
-                    if "*" in _bound_names_in_scope(statement=stmt):
-                        has_opaque_parent = True
-                    if isinstance(stmt, ast.ImportFrom) and not any(alias.name == "*" for alias in stmt.names):
-                        for alias in stmt.names:
-                            ancestor_fixtures.add(alias.asname or alias.name)
-                ancestor_fixtures.update(_collect_plain_assign_names(tree=ancestor_tree))
-                for node in ast.walk(node=ancestor_tree):
-                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        registered_name, has_dynamic_name = _registered_fixture_name(node=node)
-                        if has_dynamic_name:
-                            has_opaque_parent = True
-                        if registered_name is not None:
-                            ancestor_fixtures.add(registered_name)
 
         if current_dir == resolved_root or current_dir == current_dir.parent:
             reached_root = True
@@ -6949,82 +8107,303 @@ def _collect_ancestor_conftest_fixtures(
         )
         has_opaque_parent = True
 
+    if ancestor_trees:
+        plugin_trees, plugin_fixtures, has_opaque_plugin, plugin_module_fixtures = (
+            _resolve_static_pytest_plugins_from_trees(
+                trees=ancestor_trees,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                file_cache=file_cache,
+                commit_exists_cache=commit_exists_cache,
+                parsed_tree_cache=parsed_tree_cache,
+            )
+        )
+        ancestor_trees.extend(plugin_trees)
+        ancestor_fixtures.update(plugin_fixtures)
+        has_opaque_parent = has_opaque_parent or has_opaque_plugin
+        if resolved_plugin_fixtures is not None:
+            for module_name, fixture_attr_map in plugin_module_fixtures.items():
+                resolved_plugin_fixtures.setdefault(module_name, {}).update(fixture_attr_map)
+
     return ancestor_fixtures, has_opaque_parent, ancestor_trees
 
 
 def _scope_entry_depends_on_items(
-    old_tree: ast.Module | None,
-    new_tree: ast.Module | None,
-    modified_items: set[str],
+    ancestor_trees: Sequence[ast.Module | None],
+    local_trees: Sequence[ast.Module | None],
+    modified_fixtures: set[str],
+    modified_functions: set[str] | None = None,
+    has_opaque_parent: bool = False,
+    resolved_plugin_fixtures: dict[str, dict[str, str]] | None = None,
 ) -> bool:
     """Return whether any autouse fixture, pytest hook, or dynamic fixture depends on modified items.
 
+    Builds a graph with separated node namespaces across ``ancestor_trees``
+    (ancestor ``conftest.py`` modules and resolved static in-repo
+    ``pytest_plugins`` modules) and ``local_trees`` (the modified conftest's
+    base/new ASTs), walking module-scope statements in execution order
+    (descending into compound blocks via ``_iter_module_scope_statements``):
+
+    - ``("local", tree_index, name)`` nodes track module-local Python symbol
+      references (functions, classes, plain-name assignments/annotated
+      assignments, and complex/unpacking assignments), preventing an ancestor
+      helper from falsely colliding with a same-named helper in the local
+      conftest.  For ``@pytest.fixture`` definitions in ``local_trees``, a
+      reverse edge from the local symbol node to ``("fixture", registered_name)``
+      is also added, and local nodes for ``modified_fixtures`` are included in
+      ``target_nodes``, so local hooks, autouse fixtures, and helpers
+      referencing modified local fixtures or re-exports by Python symbol name
+      reach ``target_nodes`` without leaking into ancestor namespaces.
+    - ``("fixture", fixture_name)`` nodes track cross-module pytest fixture
+      dependencies (``@pytest.fixture`` parameters and literal
+      ``getfixturevalue(...)`` requests), including built-in names in
+      ``_PYTEST_BUILTIN_FIXTURES`` so overrides or modifications of built-in
+      fixtures (or leaf fixtures requested by those overrides) are traversed.
+      ``_PYTEST_BUILTIN_FIXTURES`` is exempted only from the undefined-fixture
+      check under ``has_opaque_scope``; explicit unparsed imports or opaque
+      factory assignments overriding a built-in fixture still fail closed.
+      Non-fixture ``pytest_*`` hooks do not treat hook parameters as fixture
+      dependencies — only local symbol references and ``getfixturevalue(...)``
+      calls.
+    - Plain-name ``Assign`` and ``AnnAssign`` statements link
+      ``("fixture", target_name)`` to their local symbol node (without adding
+      ``target_name`` to ``defined_fixtures``) so fixture aliases traverse into
+      referenced symbols.  When the assigned value is a bare ``ast.Name``, a
+      cross-namespace edge is also added in statement order from
+      ``("fixture", target_name)`` to ``("fixture", registered_name)`` (when
+      the RHS currently names a ``@pytest.fixture`` function in the same tree)
+      or ``("fixture", rhs_name)`` otherwise, so aliases to unparsed
+      ``ImportFrom`` fixtures, factory-assigned fixtures, or resolved plugin
+      fixtures traverse into the target fixture node.  Non-``ast.Name``
+      assignments (such as factory calls), unpacking/non-plain assignments,
+      augmented assignments, and other complex binding statements record their
+      bound names in ``tree_opaque_assigns`` unless subsequently overwritten in
+      statement order by an unconditional top-level ``@pytest.fixture`` in that
+      same tree.
+
+    Only unconditional top-level ``@pytest.fixture`` definitions that survive
+    in statement order (not later overwritten, deleted, cleared by a star
+    import, or conflicted by a dynamic-name or conditional redefinition)
+    populate ``defined_fixtures``.
+    Any star import in ``ancestor_trees`` or ``local_trees`` (including inside
+    module-scope compound blocks) marks the scope opaque
+    (``has_opaque_scope = True``).  Per-tree non-star ``from ... import``
+    statements are exempted only when ``level == 0``, the imported module is in
+    ``resolved_plugin_fixtures``, and the original imported attribute name maps
+    to a registered ``@pytest.fixture`` name in that module (adding an edge
+    from ``("fixture", alias_name)`` to ``("fixture", registered_name)`` when
+    they differ); otherwise the alias name is recorded in
+    ``tree_opaque_imports`` unless subsequently overwritten in statement order
+    by an unconditional top-level ``@pytest.fixture`` in that same tree.
+    During traversal, reaching any fixture node in
+    ``opaque_imported_fixtures`` or ``opaque_assigned_fixtures``, or any
+    non-builtin fixture node absent from ``defined_fixtures`` while
+    ``has_opaque_scope`` is ``True``, fails closed.
+
     Args:
-        old_tree: Parsed base conftest module, or ``None`` when unavailable.
-        new_tree: Parsed new conftest module, or ``None`` when unavailable.
-        modified_items: Names of modified fixtures or functions in the conftest.
+        ancestor_trees: Parsed ancestor ``conftest.py`` and statically resolved
+            in-repo ``pytest_plugins`` module ASTs; ``None`` entries are
+            ignored.
+        local_trees: Parsed local ``conftest.py`` module ASTs (such as base and
+            new revisions); ``None`` entries are ignored.
+        modified_fixtures: Cross-module fixture names modified or overridden by
+            the change.
+        modified_functions: Optional local non-fixture symbol names modified in
+            ``local_trees``.
+        has_opaque_parent: Whether an unreadable/unparsable ancestor conftest,
+            star import, dynamic fixture name, or dynamic/external/unreadable
+            ``pytest_plugins`` makes part of the scope opaque.
+        resolved_plugin_fixtures: Optional mapping of statically resolved
+            in-repo dotted plugin module names to
+            ``{python_attr_name: registered_fixture_name}`` dictionaries;
+            absolute ``from <module> import <orig> [as <alias>]`` statements
+            targeting these modules with ``orig`` in the module's attribute map
+            are exempted from ``opaque_imported_fixtures`` and linked into
+            ``("fixture", registered_name)`` when ``alias != registered_name``.
 
     Returns:
-        ``True`` when any top-level autouse fixture, ``pytest_*`` hook, or
-        fixture with a dynamic ``name=`` in ``old_tree`` or ``new_tree``
-        matches or directly/transitively depends on a symbol in
-        ``modified_items`` (via parameter names, function/symbol references,
-        registered fixture aliases, or literal ``getfixturevalue`` calls), or
-        reaches a dynamic ``getfixturevalue`` call while ``modified_items`` is
-        non-empty.
+        ``True`` when any module-scope autouse fixture, ``pytest_*`` hook, or
+        fixture with a dynamic ``name=`` across ``ancestor_trees`` and
+        ``local_trees`` matches or directly/transitively depends on
+        ``modified_fixtures`` or local ``modified_functions``, reaches a
+        dynamic ``getfixturevalue`` call, reaches an opaque unparsed
+        ``ImportFrom`` override or factory-assigned fixture, or reaches a
+        non-builtin fixture node undefined under an opaque scope.
     """
-    if not modified_items:
+    effective_modified_functions = modified_functions or set()
+    if not modified_fixtures and not effective_modified_functions:
         return False
-    for tree in (old_tree, new_tree):
+
+    all_trees = [*ancestor_trees, *local_trees]
+    local_tree_indices = set(range(len(ancestor_trees), len(all_trees)))
+    effective_resolved_plugins = resolved_plugin_fixtures or {}
+
+    edges: dict[ScopeGraphNode, set[ScopeGraphNode]] = {}
+    defined_fixtures: set[str] = set()
+    opaque_assigned_fixtures: set[str] = set()
+    opaque_imported_fixtures: set[str] = set()
+    dynamic_gfv_nodes: set[ScopeGraphNode] = set()
+    entry_nodes: set[ScopeGraphNode] = set()
+    has_opaque_scope = has_opaque_parent
+
+    for tree_index, tree in enumerate(all_trees):
         if tree is None:
             continue
-        deps_by_symbol: dict[str, set[str]] = {}
-        dynamic_getfixturevalue_symbols: set[str] = set()
-        entry_names: set[str] = set()
-        for stmt in tree.body:
+        top_level_stmt_ids = {id(stmt) for stmt in tree.body}
+        tree_func_to_registered_fixture: dict[str, str] = {}
+        tree_defined_fixture_attrs: dict[str, str] = {}
+        tree_opaque_assigns: set[str] = set()
+        tree_opaque_imports: set[str] = set()
+        for item in _iter_module_scope_statements(body=tree.body):
+            if not isinstance(item, ast.stmt):
+                header_bound_names, header_exprs = item
+                header_gfv_names: set[str] = set()
+                header_has_dynamic_gfv = False
+                header_local_refs: set[str] = set()
+                for header_expr in header_exprs:
+                    call_visitor = FunctionCallVisitor()
+                    call_visitor.visit(node=header_expr)
+                    header_local_refs.update(call_visitor.function_calls | call_visitor.referenced_symbols)
+                    expr_gfv_names, expr_has_dynamic_gfv = _collect_getfixturevalue_requests(node=header_expr)
+                    header_gfv_names.update(expr_gfv_names)
+                    header_has_dynamic_gfv = header_has_dynamic_gfv or expr_has_dynamic_gfv
+                if header_bound_names:
+                    for bound_name in header_bound_names:
+                        tree_func_to_registered_fixture.pop(bound_name, None)
+                        tree_defined_fixture_attrs.pop(bound_name, None)
+                        tree_opaque_assigns.add(bound_name)
+                        local_node: ScopeGraphNode = ("local", tree_index, bound_name)
+                        local_edges = edges.setdefault(local_node, set())
+                        local_edges.update(("local", tree_index, ref) for ref in header_local_refs)
+                        local_edges.update(("fixture", fixture_name) for fixture_name in header_gfv_names)
+                        edges.setdefault(("fixture", bound_name), set()).add(local_node)
+                        if header_has_dynamic_gfv:
+                            dynamic_gfv_nodes.add(local_node)
+                if header_exprs and (header_gfv_names or header_has_dynamic_gfv):
+                    header_node: ScopeGraphNode = ("local", tree_index, f"<header:{id(header_exprs[0])}>")
+                    entry_nodes.add(header_node)
+                    header_edges = edges.setdefault(header_node, set())
+                    header_edges.update(("local", tree_index, ref) for ref in header_local_refs)
+                    header_edges.update(("fixture", fixture_name) for fixture_name in header_gfv_names)
+                    if header_has_dynamic_gfv:
+                        dynamic_gfv_nodes.add(header_node)
+                continue
+            stmt = item
+            is_unconditional = id(stmt) in top_level_stmt_ids
+            bound_names = _bound_names_in_scope(statement=stmt)
+            if "*" in bound_names:
+                has_opaque_scope = True
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                param_names = {arg.arg for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)}
-                literal_gfv_names, has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
-                func_deps = param_names | _collect_function_symbol_references(func_node=stmt) | literal_gfv_names
-                deps_by_symbol.setdefault(stmt.name, set()).update(func_deps)
-                if has_dynamic_gfv:
-                    dynamic_getfixturevalue_symbols.add(stmt.name)
-
                 registered_name, has_dynamic_name = _registered_fixture_name(node=stmt)
-                if registered_name is not None and registered_name != stmt.name:
-                    deps_by_symbol.setdefault(registered_name, set()).update(func_deps)
-                    deps_by_symbol.setdefault(registered_name, set()).add(stmt.name)
-                    deps_by_symbol.setdefault(stmt.name, set()).add(registered_name)
-                    if has_dynamic_gfv:
-                        dynamic_getfixturevalue_symbols.add(registered_name)
-
-                if has_dynamic_name or any(
+                is_autouse = any(
                     _is_autouse_fixture_decorator(decorator=decorator) for decorator in stmt.decorator_list
-                ):
-                    entry_names.add(stmt.name)
+                )
+                is_hook = stmt.name.startswith("pytest_")
+                literal_gfv_names, has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
+
+                local_node = ("local", tree_index, stmt.name)
+                local_edges = edges.setdefault(local_node, set())
+                local_edges.update(
+                    ("local", tree_index, ref) for ref in _collect_function_symbol_references(func_node=stmt)
+                )
+                local_edges.update(("fixture", fixture_name) for fixture_name in literal_gfv_names)
+
+                for extra_bound in bound_names - {stmt.name, "*"}:
+                    tree_func_to_registered_fixture.pop(extra_bound, None)
+                    tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_opaque_assigns.add(extra_bound)
+
+                if registered_name is not None:
+                    if not has_dynamic_name:
+                        tree_func_to_registered_fixture[stmt.name] = registered_name
+                        if is_unconditional:
+                            tree_defined_fixture_attrs[stmt.name] = registered_name
+                            tree_opaque_assigns.discard(stmt.name)
+                            tree_opaque_imports.discard(stmt.name)
+                        elif tree_defined_fixture_attrs.get(stmt.name) != registered_name:
+                            tree_defined_fixture_attrs.pop(stmt.name, None)
+                    else:
+                        tree_func_to_registered_fixture.pop(stmt.name, None)
+                        tree_defined_fixture_attrs.pop(stmt.name, None)
+                    param_names = {arg.arg for arg in (*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs)}
+                    local_edges.update(("fixture", param_name) for param_name in param_names)
+                    fixture_node: ScopeGraphNode = ("fixture", registered_name)
+                    edges.setdefault(fixture_node, set()).add(local_node)
+                    if tree_index in local_tree_indices:
+                        local_edges.add(fixture_node)
+                else:
+                    tree_func_to_registered_fixture.pop(stmt.name, None)
+                    tree_defined_fixture_attrs.pop(stmt.name, None)
+
+                if has_dynamic_gfv:
+                    dynamic_gfv_nodes.add(local_node)
                     if registered_name is not None:
-                        entry_names.add(registered_name)
-                if stmt.name.startswith("pytest_"):
-                    entry_names.add(stmt.name)
+                        dynamic_gfv_nodes.add(("fixture", registered_name))
+
+                if has_dynamic_name or is_autouse or is_hook:
+                    entry_nodes.add(local_node)
+                    if registered_name is not None:
+                        entry_nodes.add(("fixture", registered_name))
             elif isinstance(stmt, ast.ClassDef):
+                tree_func_to_registered_fixture.pop(stmt.name, None)
+                tree_defined_fixture_attrs.pop(stmt.name, None)
+                for extra_bound in bound_names - {stmt.name, "*"}:
+                    tree_func_to_registered_fixture.pop(extra_bound, None)
+                    tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_opaque_assigns.add(extra_bound)
                 call_visitor = FunctionCallVisitor()
                 call_visitor.visit(node=stmt)
                 class_gfv_names, class_has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
-                deps_by_symbol.setdefault(stmt.name, set()).update(
-                    call_visitor.function_calls | call_visitor.referenced_symbols | class_gfv_names
+                local_node = ("local", tree_index, stmt.name)
+                local_edges = edges.setdefault(local_node, set())
+                local_edges.update(
+                    ("local", tree_index, ref)
+                    for ref in (call_visitor.function_calls | call_visitor.referenced_symbols)
                 )
+                local_edges.update(("fixture", fixture_name) for fixture_name in class_gfv_names)
                 if class_has_dynamic_gfv:
-                    dynamic_getfixturevalue_symbols.add(stmt.name)
+                    dynamic_gfv_nodes.add(local_node)
             elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
                 call_visitor = FunctionCallVisitor()
                 call_visitor.visit(node=stmt.value)
                 assign_gfv_names, assign_has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt.value)
-                assign_deps = call_visitor.function_calls | call_visitor.referenced_symbols | assign_gfv_names
+                assign_local_refs = call_visitor.function_calls | call_visitor.referenced_symbols
+                rhs_registered = (
+                    tree_func_to_registered_fixture.get(stmt.value.id) if isinstance(stmt.value, ast.Name) else None
+                )
+                rhs_is_opaque_assign = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_assigns
+                rhs_is_opaque_import = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_imports
+                plain_target_names: set[str] = set()
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
-                        deps_by_symbol.setdefault(target.id, set()).update(assign_deps)
+                        plain_target_names.add(target.id)
+                        tree_func_to_registered_fixture.pop(target.id, None)
+                        tree_defined_fixture_attrs.pop(target.id, None)
+                        local_node = ("local", tree_index, target.id)
+                        local_edges = edges.setdefault(local_node, set())
+                        local_edges.update(("local", tree_index, ref) for ref in assign_local_refs)
+                        local_edges.update(("fixture", fixture_name) for fixture_name in assign_gfv_names)
+                        edges.setdefault(("fixture", target.id), set()).add(local_node)
+                        if isinstance(stmt.value, ast.Name):
+                            if rhs_registered is not None:
+                                edges.setdefault(("fixture", target.id), set()).add(("fixture", rhs_registered))
+                            else:
+                                edges.setdefault(("fixture", target.id), set()).add(("fixture", stmt.value.id))
+                            if rhs_is_opaque_assign:
+                                tree_opaque_assigns.add(target.id)
+                            if rhs_is_opaque_import:
+                                tree_opaque_imports.add(target.id)
+                        else:
+                            tree_opaque_assigns.add(target.id)
                         if assign_has_dynamic_gfv:
-                            dynamic_getfixturevalue_symbols.add(target.id)
+                            dynamic_gfv_nodes.add(local_node)
+                for extra_bound in bound_names - plain_target_names - {"*"}:
+                    tree_func_to_registered_fixture.pop(extra_bound, None)
+                    tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_opaque_assigns.add(extra_bound)
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 call_visitor = FunctionCallVisitor()
                 call_visitor.visit(node=stmt.annotation)
@@ -7033,24 +8412,114 @@ def _scope_entry_depends_on_items(
                 if stmt.value is not None:
                     call_visitor.visit(node=stmt.value)
                     ann_gfv_names, ann_has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt.value)
-                deps_by_symbol.setdefault(stmt.target.id, set()).update(
-                    call_visitor.function_calls | call_visitor.referenced_symbols | ann_gfv_names
+                local_node = ("local", tree_index, stmt.target.id)
+                local_edges = edges.setdefault(local_node, set())
+                local_edges.update(
+                    ("local", tree_index, ref)
+                    for ref in (call_visitor.function_calls | call_visitor.referenced_symbols)
                 )
+                local_edges.update(("fixture", fixture_name) for fixture_name in ann_gfv_names)
+                edges.setdefault(("fixture", stmt.target.id), set()).add(local_node)
+                if stmt.value is not None:
+                    rhs_registered = (
+                        tree_func_to_registered_fixture.get(stmt.value.id) if isinstance(stmt.value, ast.Name) else None
+                    )
+                    rhs_is_opaque_assign = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_assigns
+                    rhs_is_opaque_import = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_imports
+                    tree_func_to_registered_fixture.pop(stmt.target.id, None)
+                    tree_defined_fixture_attrs.pop(stmt.target.id, None)
+                    if isinstance(stmt.value, ast.Name):
+                        if rhs_registered is not None:
+                            edges.setdefault(("fixture", stmt.target.id), set()).add(("fixture", rhs_registered))
+                        else:
+                            edges.setdefault(("fixture", stmt.target.id), set()).add(("fixture", stmt.value.id))
+                        if rhs_is_opaque_assign:
+                            tree_opaque_assigns.add(stmt.target.id)
+                        if rhs_is_opaque_import:
+                            tree_opaque_imports.add(stmt.target.id)
+                    else:
+                        tree_opaque_assigns.add(stmt.target.id)
                 if ann_has_dynamic_gfv:
-                    dynamic_getfixturevalue_symbols.add(stmt.target.id)
+                    dynamic_gfv_nodes.add(local_node)
+                for extra_bound in bound_names - {stmt.target.id, "*"}:
+                    tree_func_to_registered_fixture.pop(extra_bound, None)
+                    tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_opaque_assigns.add(extra_bound)
+            elif isinstance(stmt, ast.ImportFrom):
+                if any(alias.name == "*" for alias in stmt.names):
+                    has_opaque_scope = True
+                    tree_defined_fixture_attrs.clear()
+                    tree_func_to_registered_fixture.clear()
+                else:
+                    for alias in stmt.names:
+                        orig_name = alias.name
+                        alias_name = alias.asname or orig_name
+                        tree_func_to_registered_fixture.pop(alias_name, None)
+                        tree_defined_fixture_attrs.pop(alias_name, None)
+                        registered_name = (
+                            effective_resolved_plugins[stmt.module].get(orig_name)
+                            if stmt.level == 0 and stmt.module in effective_resolved_plugins
+                            else None
+                        )
+                        if registered_name is not None:
+                            if alias_name != registered_name:
+                                edges.setdefault(("fixture", alias_name), set()).add(("fixture", registered_name))
+                        else:
+                            tree_opaque_imports.add(alias_name)
+            elif isinstance(stmt, (ast.Import, ast.Delete)):
+                for bound_name in bound_names:
+                    tree_func_to_registered_fixture.pop(bound_name, None)
+                    tree_defined_fixture_attrs.pop(bound_name, None)
+            else:
+                non_star_bound_names = bound_names - {"*"}
+                if non_star_bound_names:
+                    call_visitor = FunctionCallVisitor()
+                    call_visitor.visit(node=stmt)
+                    stmt_gfv_names, stmt_has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
+                    stmt_local_refs = call_visitor.function_calls | call_visitor.referenced_symbols
+                    for bound_name in non_star_bound_names:
+                        tree_func_to_registered_fixture.pop(bound_name, None)
+                        tree_defined_fixture_attrs.pop(bound_name, None)
+                        tree_opaque_assigns.add(bound_name)
+                        local_node = ("local", tree_index, bound_name)
+                        local_edges = edges.setdefault(local_node, set())
+                        local_edges.update(("local", tree_index, ref) for ref in stmt_local_refs)
+                        local_edges.update(("fixture", fixture_name) for fixture_name in stmt_gfv_names)
+                        edges.setdefault(("fixture", bound_name), set()).add(local_node)
+                        if stmt_has_dynamic_gfv:
+                            dynamic_gfv_nodes.add(local_node)
+        defined_fixtures.update(tree_defined_fixture_attrs.values())
+        opaque_assigned_fixtures.update(tree_opaque_assigns)
+        opaque_imported_fixtures.update(tree_opaque_imports)
 
-        if entry_names & (modified_items | dynamic_getfixturevalue_symbols):
+    target_nodes: set[ScopeGraphNode] = {("fixture", fixture_name) for fixture_name in modified_fixtures} | {
+        ("local", tree_index, name)
+        for tree_index in local_tree_indices
+        for name in (effective_modified_functions | modified_fixtures)
+    }
+
+    worklist = list(entry_nodes)
+    visited: set[ScopeGraphNode] = set()
+    while worklist:
+        current = worklist.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if current in target_nodes or current in dynamic_gfv_nodes:
             return True
-        worklist = [dep for entry_name in entry_names for dep in deps_by_symbol.get(entry_name, set())]
-        visited: set[str] = set()
-        while worklist:
-            current = worklist.pop()
-            if current in visited:
-                continue
-            visited.add(current)
-            if current in modified_items or current in dynamic_getfixturevalue_symbols:
+        if current[0] == "fixture":
+            fixture_name = current[1]
+            if (
+                fixture_name in opaque_imported_fixtures
+                or fixture_name in opaque_assigned_fixtures
+                or (
+                    has_opaque_scope
+                    and fixture_name not in defined_fixtures
+                    and fixture_name not in _PYTEST_BUILTIN_FIXTURES
+                )
+            ):
                 return True
-            worklist.extend(deps_by_symbol.get(current, set()) - visited)
+        worklist.extend(edges.get(current, set()) - visited)
     return False
 
 
@@ -8255,10 +9724,12 @@ class MarkerTestAnalyzer:
         force_all_tests = False
         if self.github_pr_info:
             next_head_ref: str | None = None
+            last_failure_reason = "prefetch_failed"
             for _attempt in range(2):
                 attempt_head_before = next_head_ref or _fetch_pr_head_sha(github_pr_info=self.github_pr_info)
                 next_head_ref = None
                 if attempt_head_before is None:
+                    last_failure_reason = "head_fetch_failed"
                     continue
                 attempt_previous_filenames: dict[str, str] = {}
                 attempt_diffs, attempt_statuses = _prefetch_pr_diffs(
@@ -8269,14 +9740,23 @@ class MarkerTestAnalyzer:
                     previous_filenames_out=attempt_previous_filenames,
                 )
                 observed_rename_pairs.update(attempt_previous_filenames.items())
-                attempt_head_after = (
-                    _fetch_pr_head_sha(github_pr_info=self.github_pr_info) if attempt_diffs is not None else None
-                )
-                if attempt_diffs is not None and attempt_head_after == attempt_head_before:
+                if attempt_diffs is None:
+                    last_failure_reason = "prefetch_failed"
+                    logger.warning(
+                        msg="PR diff prefetch failed (API/pagination error or patch ref mismatch)",
+                        extra={
+                            "pr_number": self.github_pr_info["pr_number"],
+                            "head_sha_before": attempt_head_before,
+                        },
+                    )
+                    continue
+                attempt_head_after = _fetch_pr_head_sha(github_pr_info=self.github_pr_info)
+                if attempt_head_after == attempt_head_before:
                     pr_head_ref = attempt_head_before
                     pr_diffs_cache = attempt_diffs
                     pr_file_statuses = attempt_statuses
                     break
+                last_failure_reason = "head_mismatch"
                 logger.warning(
                     msg="PR head SHA mismatch during diff prefetch",
                     extra={
@@ -8287,9 +9767,18 @@ class MarkerTestAnalyzer:
                 )
                 next_head_ref = attempt_head_after
             else:
+                failure_msg = (
+                    "PR head SHA mismatch persisted after retry — flagging all marked tests conservatively"
+                    if last_failure_reason == "head_mismatch"
+                    else "PR diff prefetch or head verification failed after retry — "
+                    "flagging all marked tests conservatively"
+                )
                 logger.warning(
-                    msg="PR head SHA mismatch persisted after retry — flagging all marked tests conservatively",
-                    extra={"pr_number": self.github_pr_info["pr_number"]},
+                    msg=failure_msg,
+                    extra={
+                        "pr_number": self.github_pr_info["pr_number"],
+                        "failure_reason": last_failure_reason,
+                    },
                 )
                 pr_head_mismatch = True
                 pr_head_mismatch_persistent = True
@@ -8361,6 +9850,9 @@ class MarkerTestAnalyzer:
 
         runtime_docstring_cache: dict[Path, bool] = {}
         sources_by_file: dict[Path, SourcesCache] = {}
+        pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] = {}
+        commit_exists_cache: dict[str, bool] = {}
+        parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] = {}
         for changed_file in changed_set:
             if changed_file.suffix != ".py":
                 continue
@@ -8409,6 +9901,9 @@ class MarkerTestAnalyzer:
                     sources_cache=file_sources,
                     check_external_docstring_readers=check_external_docstring_readers,
                     local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    commit_exists_cache=commit_exists_cache,
+                    parsed_tree_cache=parsed_tree_cache,
                 )
             else:
                 modified_symbols_cache[changed_file] = _extract_modified_symbols(
