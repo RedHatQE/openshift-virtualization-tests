@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Any
 
+from ocp_resources.datavolume import DataVolume
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.storage_class import StorageClass
 from ocp_resources.virtual_machine_cluster_preference import VirtualMachineClusterPreference
@@ -30,14 +31,16 @@ from tests.storage.wsfc.utils import verify_iscsi_worker_prerequisites
 from utilities.constants.cluster import WORKER_NODE_LABEL_KEY
 from utilities.constants.images import OS_FLAVOR_WINDOWS
 from utilities.constants.storage import HOTPLUG_DISK_SCSI_BUS
+from utilities.constants.timeouts import TIMEOUT_30MIN
 from utilities.constants.virt import DV_DISK, ES_NONE
 from utilities.infra import get_node_selector_dict, get_nodes_with_label
 from utilities.storage import data_volume_template_with_source_ref_dict
 from utilities.virt import (
     VirtualMachineForTests,
+    assert_vm_not_error_status,
     get_or_create_golden_image_data_source,
     get_windows_os_dict,
-    running_vm,
+    wait_for_running_vm,
 )
 
 if TYPE_CHECKING:
@@ -178,5 +181,31 @@ def created_shared_iscsi_vms(
 
 @fixture
 def started_shared_iscsi_vms(created_shared_iscsi_vms: list[VirtualMachineForTests]) -> list[VirtualMachineForTests]:
-    """Start the Windows VMs and wait until they are running."""
-    return [running_vm(vm=vm, check_ssh_connectivity=False) for vm in created_shared_iscsi_vms]
+    """Request startup for the Windows VMs."""
+    for vm in created_shared_iscsi_vms:
+        vm.start()
+    return created_shared_iscsi_vms
+
+
+@fixture
+def shared_iscsi_vms_with_ready_boot_disks(
+    started_shared_iscsi_vms: list[VirtualMachineForTests],
+) -> list[VirtualMachineForTests]:
+    """Wait for each Windows VM's boot DataVolume."""
+    for vm in started_shared_iscsi_vms:
+        assert_vm_not_error_status(vm=vm)
+        boot_disk = vm.instance.spec.dataVolumeTemplates[0]
+        DataVolume(client=vm.client, namespace=vm.namespace, name=boot_disk.metadata.name).wait_for_dv_success(
+            timeout=TIMEOUT_30MIN
+        )
+    return started_shared_iscsi_vms
+
+
+@fixture
+def running_shared_iscsi_vms(
+    shared_iscsi_vms_with_ready_boot_disks: list[VirtualMachineForTests],
+) -> list[VirtualMachineForTests]:
+    """Wait for the Windows VMIs to be running with interfaces ready."""
+    for vm in shared_iscsi_vms_with_ready_boot_disks:
+        wait_for_running_vm(vm=vm, check_ssh_connectivity=False)
+    return shared_iscsi_vms_with_ready_boot_disks
