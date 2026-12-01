@@ -1,17 +1,14 @@
 import contextlib
-import json
 import logging
 import re
 import time
 from ipaddress import IPv4Address, IPv4Interface, IPv6Interface, ip_interface
-from typing import Final, cast
+from typing import Final
 
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.client import ResourceField
 from ocp_resources.resource import ResourceEditor
-from ocp_utilities.exceptions import CommandExecFailed
-from pexpect.exceptions import EOF
-from timeout_sampler import TimeoutExpiredError, TimeoutSampler, retry
+from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from libs.net.ip import random_ipv4_address
 from libs.net.vmspec import (
@@ -27,7 +24,6 @@ from libs.vm.vm import BaseVirtualMachine, add_volume_disk, cloudinitdisk_storag
 from tests.network.libs import cloudinit
 from tests.network.libs.cloudinit import primary_iface_cloud_init
 from tests.network.libs.connectivity import ARP_ISOLATION_SYSCTL_CMD
-from tests.network.libs.guest import read_guest_interface_ipv4
 from tests.network.utils import update_cloud_init_extra_user_data
 from utilities import console
 from utilities.constants.cluster import NODE_TYPE_WORKER_LABEL
@@ -35,25 +31,18 @@ from utilities.constants.components import KUBEMACPOOL_MAC_CONTROLLER_MANAGER
 from utilities.constants.networking import LINUX_BRIDGE, SRIOV
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_2MIN, TIMEOUT_5SEC
 from utilities.infra import get_pod_by_name_prefix
-from utilities.jira import is_jira_open
 from utilities.network import (
     cloud_init_network_data,
     compose_cloud_init_data_dict,
     network_device,
     ping,
 )
-from utilities.virt import VirtualMachineForTests, fedora_vm_body, prepare_cloud_init_user_data, vm_console_run_commands
+from utilities.virt import VirtualMachineForTests, fedora_vm_body, prepare_cloud_init_user_data
 
 LOGGER = logging.getLogger(__name__)
 
-
-class GuestInterfaceNotFoundError(Exception):
-    pass
-
-
 LINUX_BRIDGE_IFACE_NAME_1: Final[str] = "linux-bridge-1"
 LINUX_BRIDGE_IFACE_NAME_2: Final[str] = "linux-bridge-2"
-
 
 NETWORK_MANAGER_UNMANAGE_RUNCMD = [
     'sudo echo -e "[main]\nno-auto-default=*\nignore-carrier=*" > /etc/NetworkManager/conf.d/no-nm-ownership.conf',
@@ -145,9 +134,6 @@ def hot_plug_interface(
 
     update_hot_plug_config_in_vm(vm=vm, interfaces=interfaces, networks=networks)
 
-    if is_jira_open(jira_id="CNV-98650"):
-        return _lookup_hotplugged_iface_via_console(vm=vm, spec_interface_name=hot_plugged_interface_name)
-
     return lookup_iface_status(
         vm=vm,
         iface_name=hot_plugged_interface_name,
@@ -221,22 +207,8 @@ def set_secondary_static_ip_address(
     with console.Console(vm=vm) as vm_console:
         vm_console.sendline(console_command)
 
-    # Verify the IP address was set successfully.
-    # The function fails on timeout if the interface or its address are not found,
-    # so there's no need to check its return code.
     expected_ipv4_address = IPv4Address(address=ipv4_address)
-    if is_jira_open(jira_id="CNV-98650"):
-        hot_plugged_interface_ip = read_guest_interface_ipv4(
-            vm=vm, interface_name=vmi_interface.interfaceName, expected_ip=expected_ipv4_address
-        ).ip
-        LOGGER.warning(
-            f"CNV-98650: Verified IP {hot_plugged_interface_ip} on {vmi_interface.name} via console "
-            f"(guest-agent not reporting on VM {vm.name})."
-        )
-    else:
-        hot_plugged_interface_ip = cast(
-            IPv4Address, lookup_iface_status_ip(vm=vm, iface_name=vmi_interface.name, ip_family=4)
-        )
+    hot_plugged_interface_ip = lookup_iface_status_ip(vm=vm, iface_name=vmi_interface.name, ip_family=4)
     if hot_plugged_interface_ip != expected_ipv4_address:
         raise IpNotFound(
             f"Expected IPv4 address {expected_ipv4_address} was not found on "
@@ -269,61 +241,6 @@ def hot_plug_interface_and_set_address(
     return iface
 
 
-@retry(
-    wait_timeout=120,
-    sleep=10,
-    exceptions_dict={
-        VMInterfaceStatusNotFoundError: [],
-        GuestInterfaceNotFoundError: [],
-        json.JSONDecodeError: [],
-        IndexError: [],
-        CommandExecFailed: [],
-        EOF: [],
-    },
-)
-def _lookup_hotplugged_iface_via_console(
-    vm: VirtualMachineForTests | BaseVirtualMachine,
-    spec_interface_name: str,
-) -> ResourceField:
-    """Look up a hot-plugged interface via console when guest-agent is dead (CNV-98650).
-
-    Args:
-        vm: The virtual machine to query.
-        spec_interface_name: The spec-level interface name.
-
-    Returns:
-        A ResourceField with interface data gathered from the guest.
-
-    Raises:
-        VMInterfaceStatusNotFoundError: If the interface has not yet appeared in the VMI spec.
-        GuestInterfaceNotFoundError: If no guest interface with the expected MAC is found.
-    """
-    vmi_iface = _lookup_vmi_interface(vmi=vm.vmi, interface_name=spec_interface_name)
-    if not vmi_iface:
-        raise VMInterfaceStatusNotFoundError(f"Interface {spec_interface_name} not in VMI spec of {vm.name}")
-
-    LOGGER.warning(
-        f"CNV-98650: Guest agent did not report interface {spec_interface_name} on VM {vm.name}, "
-        f"falling back to console lookup by MAC {vmi_iface['macAddress']}."
-    )
-    cmd = "ip -j addr show"
-    output = vm_console_run_commands(vm=vm, commands=[cmd])
-    guest_interfaces = json.loads(output[cmd][1])
-
-    visible_ifaces = [{"ifname": iface.get("ifname"), "address": iface.get("address")} for iface in guest_interfaces]
-    LOGGER.info(
-        f"CNV-98650: looking for MAC {vmi_iface['macAddress']} in guest {vm.name}, visible interfaces: {visible_ifaces}"
-    )
-    for guest_iface in guest_interfaces:
-        if guest_iface.get("address", "").lower() == vmi_iface["macAddress"].lower():
-            LOGGER.info(
-                f"Console fallback found interface {guest_iface['ifname']} for {spec_interface_name} on VM {vm.name}."
-            )
-            return ResourceField(params={"name": spec_interface_name, "interfaceName": guest_iface["ifname"]})
-
-    raise GuestInterfaceNotFoundError(f"No interface associated with {spec_interface_name} found in VM guest {vm.name}")
-
-
 @contextlib.contextmanager
 def create_vm_for_hot_plug(
     namespace_name,
@@ -346,263 +263,3 @@ def create_vm_for_hot_plug(
         vm.start(wait=True)
         vm.wait_for_agent_connected()
         yield vm
-
-
-def check_mac_released(
-    kubemacpool_controller_log,
-    interface_mac_address,
-):
-    if re.search(
-        rf"(?=.*released [a ]*mac)(?=.*{interface_mac_address})",
-        kubemacpool_controller_log,
-        re.MULTILINE,
-    ):
-        return True
-
-
-def search_hot_plugged_interface_in_vmi(vm, interface_name):
-    try:
-        return wait_for_interface_hot_plug_completion(vmi=vm.vmi, interface_name=interface_name)
-    except TimeoutExpiredError:
-        raise VMInterfaceStatusNotFoundError(f"Interface {interface_name} not found in VM {vm.name} status")
-
-
-def get_kubemacpool_controller_log(
-    client,
-    namespace_name,
-    log_start_time,
-):
-    kmp_controller_pod = get_pod_by_name_prefix(
-        client=client,
-        pod_prefix=KUBEMACPOOL_MAC_CONTROLLER_MANAGER,
-        namespace=namespace_name,
-    )
-
-    # Instead of getting the entire log of the kubemacpool-mac-controller-manager pod, get only the relevant part,
-    # with an extra buffer of 10 seconds (to make sure no valid data was missed).
-    required_log_duration = round(time.time() - log_start_time + 10)
-    return kmp_controller_pod.log(container="manager", since_seconds=required_log_duration)
-
-
-def get_primary_and_hot_plugged_mac_addresses(vm, hot_plugged_interface):
-    primary_interface = vm.instance.spec.template.spec.domain.devices.interfaces[0]
-    hot_plugged_interface_mac = search_hot_plugged_interface_in_vmi(
-        vm=vm,
-        interface_name=hot_plugged_interface,
-    ).macAddress
-    return [
-        {primary_interface.name: primary_interface.macAddress},
-        {hot_plugged_interface: hot_plugged_interface_mac},
-    ]
-
-
-def wait_for_no_packet_loss_after_connection(src_vm, dst_ip, interface=None):
-    sleep_count_value = 10
-
-    def _get_ping_state():
-        return (
-            ping(
-                src_vm=src_vm,
-                dst_ip=dst_ip,
-                count=sleep_count_value,
-                interface=interface,
-            )
-            == 0
-        )
-
-    try:
-        for sample in TimeoutSampler(
-            wait_timeout=TIMEOUT_2MIN,
-            sleep=sleep_count_value,
-            func=_get_ping_state,
-        ):
-            if sample:
-                return
-    except TimeoutExpiredError:
-        LOGGER.error(f"Ping from {src_vm.name} to {dst_ip} failed.")
-        raise
-
-
-def secondary_network_vm(
-    namespace: str,
-    name: str,
-    client: DynamicClient,
-    nad_name: str,
-    secondary_iface_name: str,
-    secondary_iface_addresses: list[IPv4Interface | IPv6Interface],
-    affinity: Affinity | None = None,
-    labels: dict[str, str] | None = None,
-) -> BaseVirtualMachine:
-    """Create a Fedora VM with a masquerade primary interface and a secondary Linux bridge interface.
-
-    Args:
-        namespace: Namespace to deploy the VM in.
-        name: VM name.
-        client: Kubernetes dynamic client.
-        nad_name: NetworkAttachmentDefinition name for the secondary interface.
-        secondary_iface_name: Name of the secondary network interface in the VM spec.
-        secondary_iface_addresses: IP interface objects for the secondary interface, one per supported IP family.
-        affinity: Optional node or pod affinity rules for scheduling.
-        labels: Optional labels to apply to the VM template metadata for pod scheduling.
-    """
-    spec = base_vmspec()
-    spec.template.spec.domain.devices.interfaces = [  # type: ignore
-        Interface(name="default", masquerade={}),
-        Interface(name=secondary_iface_name, bridge={}),
-    ]
-    spec.template.spec.networks = [
-        Network(name="default", pod={}),
-        Network(name=secondary_iface_name, multus=Multus(networkName=nad_name)),
-    ]
-    if affinity:
-        spec.template.spec.affinity = affinity
-
-    if labels:
-        spec.template.metadata = spec.template.metadata or Metadata()
-        spec.template.metadata.labels = spec.template.metadata.labels or {}
-        spec.template.metadata.labels.update(labels)
-
-    ethernets = {}
-    primary = primary_iface_cloud_init()
-    if primary:
-        ethernets["eth0"] = primary
-    ethernets["eth1"] = cloudinit.EthernetDevice(addresses=[str(addr) for addr in secondary_iface_addresses])
-
-    disk, volume = cloudinitdisk_storage(
-        data=CloudInitNoCloud(
-            networkData=cloudinit.asyaml(no_cloud=cloudinit.NetworkData(ethernets=ethernets)),
-            userData=cloudinit.format_cloud_config(userdata=cloudinit.UserData(users=[])),
-        )
-    )
-    spec.template.spec = add_volume_disk(vmi_spec=spec.template.spec, volume=volume, disk=disk)
-    return fedora_vm(namespace=namespace, name=name, client=client, spec=spec)
-
-
-@contextlib.contextmanager
-def bridge_attached_vm(
-    name,
-    namespace,
-    interfaces,
-    ip_addresses,
-    mpls_local_tag,
-    mpls_dest_ip,
-    mpls_dest_tag,
-    mpls_route_next_hop,
-    mpls_local_ip,
-    client,
-    dhcp_interface_config,
-    cloud_init_extra_user_data=None,
-    node_selector=None,
-):
-    cloud_init_data = _cloud_init_data(
-        ip_addresses=ip_addresses,
-        mpls_local_ip=mpls_local_ip,
-        mpls_local_tag=mpls_local_tag,
-        mpls_dest_ip=mpls_dest_ip,
-        mpls_dest_tag=mpls_dest_tag,
-        mpls_route_next_hop=mpls_route_next_hop,
-        cloud_init_extra_user_data=cloud_init_extra_user_data,
-        dhcp_interface_config=dhcp_interface_config,
-    )
-    with VirtualMachineAttachedToBridge(
-        namespace=namespace,
-        name=name,
-        interfaces=interfaces,
-        ip_addresses=ip_addresses,
-        mpls_local_tag=mpls_local_tag,
-        mpls_local_ip=mpls_local_ip,
-        mpls_dest_ip=mpls_dest_ip,
-        mpls_dest_tag=mpls_dest_tag,
-        mpls_route_next_hop=mpls_route_next_hop,
-        client=client,
-        cloud_init_data=cloud_init_data,
-        node_selector=node_selector,
-    ) as vm:
-        yield vm
-
-
-def _cloud_init_data(
-    ip_addresses,
-    mpls_local_ip,
-    mpls_local_tag,
-    mpls_dest_ip,
-    mpls_dest_tag,
-    mpls_route_next_hop,
-    cloud_init_extra_user_data,
-    dhcp_interface_config,
-):
-    network_data_data = {
-        "ethernets": {
-            "eth1": {"addresses": [f"{ip_addresses[0]}/24"]},
-            "eth2": {"addresses": [f"{ip_addresses[1]}/24"]},
-            "eth4": {"addresses": [f"{ip_addresses[3]}/24"]},
-            DHCP_INTERFACE_NAME: dhcp_interface_config,
-        },
-    }
-
-    runcmd = [
-        "modprobe mpls_router",  # In order to test mpls we need to load driver
-        "sysctl -w net.mpls.platform_labels=1000",  # Activate mpls labeling feature
-        "sysctl -w net.mpls.conf.eth4.input=1",  # Allow incoming mpls traffic
-        *ARP_ISOLATION_SYSCTL_CMD,
-        f"ip addr add {mpls_local_ip} dev lo",
-        f"ip -f mpls route add {mpls_local_tag} dev lo",
-        "nmcli connection up eth4",  # In order to add mpls route we need to make sure that connection is UP
-        f"ip route add {mpls_dest_ip} encap mpls {mpls_dest_tag} via inet {mpls_route_next_hop}",
-        "nmcli connection up eth2",
-        "ip route add 224.0.0.0/4 dev eth2",
-    ]
-
-    cloud_init_data = prepare_cloud_init_user_data(section="runcmd", data=runcmd)
-    cloud_init_data.update(cloud_init_network_data(data=network_data_data))
-
-    if cloud_init_extra_user_data:
-        update_cloud_init_extra_user_data(
-            cloud_init_data=cloud_init_data["userData"],
-            cloud_init_extra_user_data=cloud_init_extra_user_data,
-        )
-
-    return cloud_init_data
-
-
-class VirtualMachineAttachedToBridge(VirtualMachineForTests):
-    def __init__(
-        self,
-        name: str,
-        namespace: str,
-        interfaces: list[str],
-        ip_addresses: list[str],
-        mpls_local_tag: int,
-        mpls_local_ip: str,
-        mpls_dest_ip: str,
-        mpls_dest_tag: int,
-        mpls_route_next_hop: str,
-        client: DynamicClient,
-        cloud_init_data: dict[str, dict] | None = None,
-        node_selector: dict[str, str] | None = None,
-    ):
-        self.cloud_init_data = cloud_init_data
-        self.mpls_local_tag = mpls_local_tag
-        self.ip_addresses = ip_addresses
-        self.mpls_local_ip = ip_interface(address=mpls_local_ip).ip
-        self.mpls_dest_ip = mpls_dest_ip
-        self.mpls_dest_tag = mpls_dest_tag
-        self.mpls_route_next_hop = mpls_route_next_hop
-
-        networks = {}
-        for network in interfaces:
-            networks.update({network: network})
-
-        super().__init__(  # type: ignore[no-untyped-call]
-            name=name,
-            namespace=namespace,
-            interfaces=interfaces,
-            networks=networks,
-            client=client,
-            cloud_init_data=cloud_init_data,
-            node_selector=node_selector,
-        )
-
-    def to_dict(self) -> None:
-        self.body = fedora_vm_body(name=self.name)
-        super().to_dict()  # type: ignore[no-untyped-call]
