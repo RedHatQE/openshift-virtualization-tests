@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
     from ocp_resources.virtual_machine_backup import VirtualMachineBackup
 
-    from tests.storage.cbt.restore import _RestoredDiskStorageClassProperties
+    from tests.storage.cbt.restore import RestoredDiskStorageClassProperties
     from utilities.virt import VirtualMachineForTests
 
 LOGGER = getLogger(name=__name__)
@@ -300,7 +300,7 @@ def completed_push_backup_chain(
 def source_vm_boot_disk_claim(
     vm_with_cbt_label: VirtualMachineForTests,
     completed_push_backup_chain: list[VirtualMachineBackup],
-) -> _RestoredDiskStorageClassProperties:
+) -> RestoredDiskStorageClassProperties:
     """Storage class, volume mode, and access mode of the source VM boot disk.
 
     Read while the source VM still exists. The restored disk uses these values.
@@ -315,7 +315,7 @@ def source_vm_boot_disk_claim(
 def deleted_cbt_source_vm(
     vm_with_cbt_label: VirtualMachineForTests,
     completed_push_backup_chain: list[VirtualMachineBackup],
-    source_vm_boot_disk_claim: _RestoredDiskStorageClassProperties,
+    source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
 ) -> Generator[VirtualMachineForTests]:
     """Source VM removed after the push backup, so the restored VM can reuse its name.
 
@@ -343,7 +343,7 @@ def restored_vm_from_push_chain(
     deleted_cbt_source_vm: VirtualMachineForTests,
     completed_push_backup_chain: list[VirtualMachineBackup],
     push_backup_pvc: PersistentVolumeClaim,
-    source_vm_boot_disk_claim: _RestoredDiskStorageClassProperties,
+    source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
 ) -> Generator[VirtualMachineForTests]:
     """Running VM restored from the completed push-mode full backup.
 

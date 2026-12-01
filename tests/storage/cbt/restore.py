@@ -95,7 +95,7 @@ class CbtVolumeRestoreSpec:
 
 
 @dataclass(frozen=True)
-class _RestoredDiskStorageClassProperties:
+class RestoredDiskStorageClassProperties:
     """Storage class, volume mode, and access mode of the source VM boot disk.
 
     The restored disk uses these values from that disk's PVC.
@@ -313,10 +313,10 @@ def _full_backup_volume_name(backup: VirtualMachineBackup) -> str:
     return volume_names[0]
 
 
-def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> _RestoredDiskStorageClassProperties:
+def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskStorageClassProperties:
     """Return the storage class, volume mode, and access mode of the source VM boot disk.
 
-    The values come from that disk's PVC, and the PVC must record a volume mode.
+    The values come from that disk's PVC. The PVC must name its storage class, volume mode, and access mode.
 
     Raises:
         CbtRestoreError: When the boot disk PVC is missing or has no storage class, volume mode,
@@ -335,9 +335,11 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> _RestoredDiskS
         raise CbtRestoreError(
             f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has no {missing_field}"
         ) from missing_field
-    if not volume_mode or not access_modes:
-        raise CbtRestoreError(f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has no volume mode or access mode")
-    return _RestoredDiskStorageClassProperties(
+    if not storage_class or not volume_mode or not access_modes:
+        raise CbtRestoreError(
+            f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has no storage class, volume mode, or access mode"
+        )
+    return RestoredDiskStorageClassProperties(
         storage_class=storage_class,
         volume_mode=volume_mode,
         access_mode=access_modes[0],
@@ -613,6 +615,35 @@ def _target_pvc_size(virtual_size_bytes: int, volume_mode: str) -> str:
     return f"{source_gib + headroom_gib}Gi"
 
 
+def _find_backup_files_command(name: str | None = None) -> list[str]:
+    """Return a find command for regular files under the backup mount.
+
+    ``lost+found`` is pruned. On an ext4 backup PVC it is mode 0700 and owned by root.
+    The restore pod mounts that PVC read-only as non-root, so entering the directory
+    makes find exit 1. ``Pod.execute`` then fails the restore even when the qcow2 file
+    was found. ``-print`` stays on the right side of ``-o`` so the pruned directory
+    itself is not listed.
+
+    Args:
+        name: File name pattern, such as ``*.qcow2``. Omit it to list every regular file.
+
+    Returns:
+        list[str]: Arguments for ``find``.
+    """
+    command = [
+        "find",
+        CBT_BACKUP_DIR,
+        "-path",
+        f"{CBT_BACKUP_DIR}/lost+found",
+        "-prune",
+        "-o",
+    ]
+    if name is not None:
+        command.extend(["-name", name])
+    command.extend(["-type", "f", "-print"])
+    return command
+
+
 def _list_qcow2_files(pod: Pod) -> list[str]:
     """Return every qcow2 file under the backup mount.
 
@@ -620,14 +651,14 @@ def _list_qcow2_files(pod: Pod) -> list[str]:
         CbtRestoreError: When the backup mount contains no qcow2 files.
     """
     output = pod.execute(
-        command=["find", CBT_BACKUP_DIR, "-name", "*.qcow2", "-type", "f"],
+        command=_find_backup_files_command(name="*.qcow2"),
         timeout=TIMEOUT_2MIN,
     )
     qcow2_files = [line.strip() for line in output.splitlines() if line.strip()]
     if qcow2_files:
         return qcow2_files
     listing = pod.execute(
-        command=["find", CBT_BACKUP_DIR, "-type", "f"],
+        command=_find_backup_files_command(),
         timeout=TIMEOUT_2MIN,
     )
     raise CbtRestoreError(f"No qcow2 files under {CBT_BACKUP_DIR}. Files:\n{listing}")
