@@ -166,6 +166,7 @@ def created_shared_iscsi_vms(
                     node_selector=get_node_selector_dict(node_selector=worker.hostname),
                     os_flavor=OS_FLAVOR_WINDOWS,
                     cpu_cores=WINDOWS_CPU_CORES,
+                    cpu_sockets=1,
                     memory_guest=WINDOWS_MEMORY,
                     eviction_strategy=ES_NONE,
                     vm_preference=VirtualMachineClusterPreference(client=admin_client, name=preference),
