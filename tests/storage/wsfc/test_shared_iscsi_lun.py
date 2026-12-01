@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 def test_windows_vms_see_shared_iscsi_luns(
     admin_client: DynamicClient,
     workers_utility_pods: list[Pod],
-    started_shared_iscsi_vms: list[VirtualMachineForTests],
+    running_shared_iscsi_vms: list[VirtualMachineForTests],
 ) -> None:
     """
     Verify that three Windows Server VMs see the same pair of Trident iSCSI LUNs.
@@ -53,7 +53,7 @@ def test_windows_vms_see_shared_iscsi_luns(
     lun_sizes = {name: int(parse_quantity(quantity=size)) for name, size in SHARED_LUNS.items()}
     expected_wwids: dict[str, str] = {}
     expected_guest_ids: dict[str, str] = {}
-    for vm in started_shared_iscsi_vms:
+    for vm in running_shared_iscsi_vms:
         wwid_by_lun = {
             name: verify_vm_lun_multipath(
                 vm=vm, lun_name=name, admin_client=admin_client, utility_pods=workers_utility_pods
