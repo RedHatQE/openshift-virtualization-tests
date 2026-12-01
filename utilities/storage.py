@@ -754,7 +754,9 @@ def assert_persisted_hotplug_volume(vm, volume_name, restart=False):
     assert volume_status, (
         f"Persisted hotplug volume {volume_name} is missing from VMI status{' after restart' if restart else ''}"
     )
-    assert HOTPLUG_VOLUME in volume_status, (
+    # Use .get(): volumeStatus entries are ResourceField-like objects where
+    # `key in status` does not reliably check field names (false negatives).
+    assert volume_status.get(HOTPLUG_VOLUME) is not None, (
         f"Persisted volume {volume_name} should remain hotplugged (still unpluggable); status={volume_status}"
     )
 
