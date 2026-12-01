@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.resource import Resource
@@ -25,7 +25,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def wait_for_upload_response_code(
-    token: str, data: str, response_code: int, client: DynamicClient | None = None, asynchronous: bool = False
+    token: str, data: str, response_code: int, client: DynamicClient, asynchronous: bool = False
 ) -> None:
     """Wait for upload to complete with expected response code.
 
@@ -33,20 +33,18 @@ def wait_for_upload_response_code(
         token: Upload token from UploadTokenRequest.
         data: File/data to upload.
         response_code: Expected HTTP response code.
-        client: Kubernetes dynamic client.
+        client: Kubernetes dynamic client with access to the upload proxy Route.
         asynchronous: Whether to use the async upload endpoint.
     """
-    kwargs: dict[str, Any] = {
-        "wait_timeout": TIMEOUT_1MIN,
-        "sleep": 5,
-        "func": upload_image,
-        "token": token,
-        "data": data,
-        "client": client,
-    }
-    if asynchronous:
-        kwargs["asynchronous"] = asynchronous
-    sampler = TimeoutSampler(**kwargs)
+    sampler = TimeoutSampler(
+        wait_timeout=TIMEOUT_1MIN,
+        sleep=5,
+        func=upload_image,
+        token=token,
+        data=data,
+        client=client,
+        asynchronous=asynchronous,
+    )
     for sample in sampler:
         if sample == response_code:
             LOGGER.info(f"Upload response code: {sample} (expected)")
