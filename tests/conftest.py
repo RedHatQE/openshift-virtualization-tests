@@ -204,7 +204,6 @@ from utilities.virt import (
     target_vm_from_cloning_job,
     vm_instance_from_template,
     wait_for_kv_stabilize,
-    wait_for_windows_vm,
 )
 
 LOGGER = logging.getLogger(__name__)
