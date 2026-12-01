@@ -30,7 +30,14 @@ from utilities import console
 from utilities.constants import Images
 from utilities.constants.cluster import LS_COMMAND
 from utilities.constants.components import CDI_UPLOADPROXY
-from utilities.constants.timeouts import TIMEOUT_2MIN, TIMEOUT_5MIN, TIMEOUT_5SEC, TIMEOUT_20SEC, TIMEOUT_30MIN
+from utilities.constants.timeouts import (
+    TIMEOUT_1MIN,
+    TIMEOUT_2MIN,
+    TIMEOUT_5MIN,
+    TIMEOUT_5SEC,
+    TIMEOUT_20SEC,
+    TIMEOUT_30MIN,
+)
 from utilities.exceptions import DataVolumeConditionMessageNotFoundError
 from utilities.infra import (
     get_pod_by_name_prefix,
@@ -147,7 +154,9 @@ def upload_image(token, data, client, asynchronous=False):
         )
         fd_data = data
 
-    return requests.post(url=uploadproxy_url, data=fd_data, headers=headers, verify=False).status_code
+    return requests.post(
+        url=uploadproxy_url, data=fd_data, headers=headers, verify=False, timeout=TIMEOUT_1MIN
+    ).status_code
 
 
 class HttpService(Service):
