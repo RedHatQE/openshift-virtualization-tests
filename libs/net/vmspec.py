@@ -6,6 +6,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final
 
 from kubernetes.dynamic.client import ResourceField
+from kubernetes.dynamic.exceptions import NotFoundError
 from ocp_resources.utils.resource_constants import ResourceConstants
 from ocp_resources.virtual_machine import VirtualMachine
 from timeout_sampler import retry
@@ -71,21 +72,27 @@ def lookup_iface_status(
         iface (ResourceField): The requested interface.
 
     Raises:
-        VMInterfaceStatusNotFoundError: If the requested interface was not found in the vmi status.
+        VMInterfaceStatusNotFoundError: If the VMI is absent, or if the requested interface
+            was not found in the vmi status within the timeout.
     """
-    vmi = vm.vmi
-    vmi_instance = vmi.instance
-    if iface := _lookup_iface_status(
-        interfaces=vmi_instance.status.interfaces, iface_name=iface_name, predicate=predicate
-    ):
-        return iface
+    try:
+        vmi = vm.vmi
+        vmi_instance = vmi.instance
+        if iface := _lookup_iface_status(
+            interfaces=vmi_instance.status.interfaces, iface_name=iface_name, predicate=predicate
+        ):
+            return iface
 
-    for event in vmi.watcher(timeout=timeout, resource_version=vmi_instance.metadata.resourceVersion):
-        if event["type"] != "MODIFIED":
-            continue
-        if interfaces := event["object"].status.interfaces:
-            if iface := _lookup_iface_status(interfaces=interfaces, iface_name=iface_name, predicate=predicate):
-                return iface
+        for event in vmi.watcher(timeout=timeout, resource_version=vmi_instance.metadata.resourceVersion):
+            if event["type"] != "MODIFIED":
+                continue
+            if interfaces := event["object"].status.interfaces:
+                if iface := _lookup_iface_status(interfaces=interfaces, iface_name=iface_name, predicate=predicate):
+                    return iface
+    except NotFoundError as error:
+        raise VMInterfaceStatusNotFoundError(
+            f"VMI {vm.namespace}/{vm.name} is absent while looking for network interface {iface_name}."
+        ) from error
 
     raise VMInterfaceStatusNotFoundError(f"Network interface named {iface_name} was not found in VM {vm.name}.")
 
