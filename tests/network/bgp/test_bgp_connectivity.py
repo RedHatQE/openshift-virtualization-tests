@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from libs.net.traffic_generator import PodTcpClient, TcpServer
 
 pytestmark = [
+    pytest.mark.special_infra,
     pytest.mark.bgp,
     pytest.mark.ipv4,
     pytest.mark.usefixtures("bgp_setup_ready"),

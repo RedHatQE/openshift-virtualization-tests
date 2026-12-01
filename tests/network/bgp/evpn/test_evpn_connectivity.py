@@ -4,6 +4,7 @@ STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob
 Markers:
     - bgp
     - ipv4
+    - special_infra
 
 Preconditions:
     - OVN-K in Local Gateway Mode.
@@ -48,6 +49,7 @@ _L2_ENDPOINT_IPV6: str = str(random_ipv6_address(net_seed=EVPN_CUDN_NET_SEED, ho
 
 
 pytestmark = [
+    pytest.mark.special_infra,
     pytest.mark.bgp,
     pytest.mark.ipv4,
     pytest.mark.usefixtures("evpn_setup_ready"),

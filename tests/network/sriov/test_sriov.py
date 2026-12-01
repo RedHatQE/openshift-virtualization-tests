@@ -127,6 +127,7 @@ class TestSriovLiveMigration:
 @pytest.mark.sno
 @pytest.mark.tier3
 @pytest.mark.dpdk
+@pytest.mark.hugepages
 class TestSriovDpdk:
     @pytest.mark.polarion("CNV-7887")
     def test_sriov_dpdk_testpmd(

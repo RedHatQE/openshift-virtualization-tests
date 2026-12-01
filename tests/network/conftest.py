@@ -3,8 +3,10 @@ Pytest conftest file for CNV network tests
 """
 
 import logging
+from pathlib import Path
 
 import pytest
+from bitmath import parse_string
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from ocp_resources.namespace import Namespace
@@ -14,8 +16,11 @@ from ocp_resources.pod import Pod
 from timeout_sampler import TimeoutExpiredError
 
 from libs.net.cluster import ipv4_supported_cluster, ipv6_supported_cluster
+from tests.utils import verify_hugepages_1gi
 from utilities.constants.components import CLUSTER, CLUSTER_NETWORK_ADDONS_OPERATOR, VIRT_HANDLER
 from utilities.constants.namespaces import NamespacesNames
+from utilities.constants.virt import NODE_HUGE_PAGES_1GI_KEY
+from utilities.exceptions import ResourceValueError
 from utilities.infra import (
     get_deployment_by_name,
     wait_for_pods_running,
@@ -145,6 +150,7 @@ def network_sanity(
     istio_system_namespace,
     cluster_network_mtu,
     network_overhead,
+    ovn_kubernetes_cluster,
     sriov_workers,
     conformance_tests,
     nmstate_namespace,
@@ -159,7 +165,8 @@ def network_sanity(
     return code and a message recorded in JUnit XML.
     """
     failure_msgs = []
-    collected_tests = request.session.items
+    network_root = Path(request.config.rootpath) / "tests" / "network"
+    collected_tests = [item for item in request.session.items if item.path.is_relative_to(network_root)]
 
     def _verify_multi_nic(_request):
         marker_args = _request.config.getoption("-m")
@@ -240,17 +247,20 @@ def network_sanity(
             else:
                 LOGGER.info(f"Cluster supports jumbo frame tests with an MTU of {cluster_network_mtu}")
 
-    def _verify_sriov():
-        if any(test.get_closest_marker("sriov") for test in collected_tests):
+    def _verify_sriov() -> None:
+        sriov_tests = [test for test in collected_tests if test.get_closest_marker("sriov")]
+        if sriov_tests:
             LOGGER.info("Verifying if the cluster supports running SRIOV tests...")
             if not sriov_namespace.exists:
                 failure_msgs.append(
                     f"SRIOV operator is not installed, the '{sriov_namespace.name}' namespace does not exist"
                 )
                 return
-            if len(sriov_workers) < 2:
+            required_sriov_workers = 1 if all(test.get_closest_marker("sno") for test in sriov_tests) else 2
+            if len(sriov_workers) < required_sriov_workers:
                 failure_msgs.append(
-                    "SRIOV tests require at least 2 SRIOV-capable worker nodes, but fewer were detected"
+                    f"SRIOV tests require at least {required_sriov_workers} SRIOV-capable worker node(s), "
+                    f"but {len(sriov_workers)} detected"
                 )
                 return
             if not sriov_node_policy:
@@ -262,6 +272,47 @@ def network_sanity(
                 f"has {len(sriov_workers)} SRIOV-capable worker nodes "
                 f"and '{sriov_node_policy.name}' {sriov_node_policy.kind}"
             )
+
+    def _verify_hugepages() -> None:
+        hugepages_tests = [test for test in collected_tests if test.get_closest_marker("hugepages")]
+        if hugepages_tests:
+            hugepages_gib_values = request.getfixturevalue(argname="hugepages_gib_values")
+            try:
+                verify_hugepages_1gi(hugepages_gib_values=hugepages_gib_values)
+            except ResourceValueError as error:
+                failure_msgs.append(str(error))
+                return
+
+            if sriov_workers and any(test.get_closest_marker("sriov") for test in hugepages_tests):
+                has_sriov_1gi_hugepages = any(
+                    parse_string(s=value, strict=False).GiB >= 1
+                    for worker in sriov_workers
+                    if (value := worker.instance.status.allocatable.get(NODE_HUGE_PAGES_1GI_KEY))
+                )
+                if not has_sriov_1gi_hugepages:
+                    failure_msgs.append(f"No SR-IOV worker node has allocatable {NODE_HUGE_PAGES_1GI_KEY}")
+                    return
+
+            LOGGER.info("Validated network lane is running against a cluster with 1Gi hugepages")
+
+    def _verify_bgp() -> None:
+        if any(test.get_closest_marker("bgp") for test in collected_tests):
+            LOGGER.info("Verifying if the cluster supports running BGP tests...")
+            schedulable_nodes = request.getfixturevalue(argname="schedulable_nodes")
+            bgp_failures = []
+            if not ovn_kubernetes_cluster:
+                bgp_failures.append("BGP tests require OVNKubernetes CNI")
+            if len(schedulable_nodes) < 3:
+                bgp_failures.append(
+                    f"BGP tests require at least 3 schedulable worker nodes, but {len(schedulable_nodes)} detected"
+                )
+            if bgp_failures:
+                failure_msgs.extend(bgp_failures)
+            else:
+                LOGGER.info(
+                    "Validated network lane is running against a BGP-capable cluster with OVNKubernetes CNI "
+                    f"and {len(schedulable_nodes)} schedulable worker nodes"
+                )
 
     def _verify_ip_family(family, is_supported_in_cluster):
         if any(test.get_closest_marker(family) for test in collected_tests):
@@ -306,6 +357,8 @@ def network_sanity(
     _verify_service_mesh()
     _verify_jumbo_frame()
     _verify_sriov()
+    _verify_hugepages()
+    _verify_bgp()
     _verify_ip_family(family="ipv4", is_supported_in_cluster=ipv4_supported_cluster())
     _verify_ip_family(family="ipv6", is_supported_in_cluster=ipv6_supported_cluster())
     _verify_nmstate_running_pods(_admin_client=admin_client, namespace=nmstate_namespace)
