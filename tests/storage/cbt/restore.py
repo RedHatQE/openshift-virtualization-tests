@@ -288,28 +288,30 @@ def _backed_up_vm_name(backup: VirtualMachineBackup, namespace: str, client: Dyn
 def _full_backup_volume_name(backup: VirtualMachineBackup) -> str:
     """Return the single volume recorded on a full backup.
 
-    Backup type is ``status.type``. ``includedVolumes`` entries carry only ``volumeName``.
+    The backup type is ``includedVolumes[].type``. A full restore requires that volume to be Full.
 
     Raises:
         CbtRestoreError: When the backup is missing, is not full, or does not record exactly one volume.
             The original lookup error is chained.
     """
     try:
-        status = backup.instance.to_dict()["status"]
-        backup_type = status["type"]
-        included_volumes = status["includedVolumes"]
+        included_volumes = backup.instance.to_dict()["status"]["includedVolumes"]
     except NotFoundError as missing_backup:
         raise CbtRestoreError(f"Backup {backup.name} not found") from missing_backup
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} is missing {missing_field}") from missing_field
-    if backup_type != CBT_BACKUP_TYPE_FULL:
-        raise CbtRestoreError(f"Backup {backup.name} type is {backup_type!r}, expected {CBT_BACKUP_TYPE_FULL!r}")
     try:
         volume_names = [str(volume["volumeName"]) for volume in included_volumes]
+        volume_types = [str(volume["type"]) for volume in included_volumes]
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} volume is missing {missing_field}") from missing_field
     if len(volume_names) != 1:
         raise CbtRestoreError(f"Backup {backup.name} full restore expects one volume, got {volume_names}")
+    volume_type = volume_types[0]
+    if volume_type != CBT_BACKUP_TYPE_FULL:
+        raise CbtRestoreError(
+            f"Backup {backup.name} volume {volume_names[0]} type is {volume_type!r}, expected {CBT_BACKUP_TYPE_FULL!r}"
+        )
     return volume_names[0]
 
 
