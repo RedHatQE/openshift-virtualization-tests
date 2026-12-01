@@ -15,7 +15,7 @@ from utilities.constants import HOTPLUG_DISK_SERIAL
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.storage import (
     assert_disk_serial,
-    assert_hotplugvolume_nonexist_optional_restart,
+    assert_persisted_hotplug_volume,
     create_dv,
     data_volume,
     virtctl_volume,
@@ -187,8 +187,15 @@ class TestHotPlugWithPersist:
         fedora_vm_for_hotplug_scope_class,
         hotplug_volume_scope_class,
     ):
-        wait_for_vm_volume_ready(vm=fedora_vm_for_hotplug_scope_class)
-        assert_hotplugvolume_nonexist_optional_restart(vm=fedora_vm_for_hotplug_scope_class, restart=True)
+        wait_for_vm_volume_ready(
+            vm=fedora_vm_for_hotplug_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+        )
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+            restart=True,
+        )
 
     @pytest.mark.polarion("CNV-11390")
     @pytest.mark.dependency(depends=["test_hotplug_volume_with_persist"])
@@ -223,9 +230,16 @@ class TestHotPlugWithSerialPersist:
         fedora_vm_for_hotplug_scope_class,
         hotplug_volume_scope_class,
     ):
-        wait_for_vm_volume_ready(vm=fedora_vm_for_hotplug_scope_class)
+        wait_for_vm_volume_ready(
+            vm=fedora_vm_for_hotplug_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+        )
         assert_disk_serial(vm=fedora_vm_for_hotplug_scope_class)
-        assert_hotplugvolume_nonexist_optional_restart(vm=fedora_vm_for_hotplug_scope_class, restart=True)
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+            restart=True,
+        )
 
     @pytest.mark.polarion("CNV-6425b")
     @pytest.mark.dependency(depends=["test_hotplug_volume_with_persist"])
@@ -274,13 +288,17 @@ class TestHotPlugWindows:
         started_windows_vm_scope_class,
         hotplug_volume_windows_scope_class,
     ):
-        wait_for_vm_volume_ready(vm=vm_instance_from_template_multi_storage_scope_class)
+        wait_for_vm_volume_ready(
+            vm=vm_instance_from_template_multi_storage_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+        )
         assert_disk_serial(
             command=shlex.split("wmic diskdrive get SerialNumber"),
             vm=vm_instance_from_template_multi_storage_scope_class,
         )
-        assert_hotplugvolume_nonexist_optional_restart(
+        assert_persisted_hotplug_volume(
             vm=vm_instance_from_template_multi_storage_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
             restart=True,
         )
 

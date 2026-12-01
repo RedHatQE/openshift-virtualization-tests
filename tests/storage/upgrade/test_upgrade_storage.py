@@ -19,7 +19,7 @@ from tests.upgrade_params import (
 from utilities.constants import DEPENDENCY_SCOPE_SESSION
 from utilities.storage import (
     assert_disk_serial,
-    assert_hotplugvolume_nonexist_optional_restart,
+    assert_persisted_hotplug_volume,
     run_command_on_vm_and_check_output,
     wait_for_vm_volume_ready,
 )
@@ -97,9 +97,13 @@ class TestUpgradeStorage:
         fedora_vm_for_hotplug_upg,
         hotplug_volume_upg,
     ):
-        wait_for_vm_volume_ready(vm=fedora_vm_for_hotplug_upg)
+        wait_for_vm_volume_ready(vm=fedora_vm_for_hotplug_upg, volume_name="blank-dv")
         assert_disk_serial(vm=fedora_vm_for_hotplug_upg)
-        assert_hotplugvolume_nonexist_optional_restart(vm=fedora_vm_for_hotplug_upg, restart=True)
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_upg,
+            volume_name="blank-dv",
+            restart=True,
+        )
 
     """ Post-upgrade tests """
 
@@ -193,5 +197,5 @@ class TestUpgradeStorage:
         fedora_vm_for_hotplug_upg_ssh_connectivity,
     ):
         assert_disk_serial(vm=fedora_vm_for_hotplug_upg)
-        assert_hotplugvolume_nonexist_optional_restart(vm=fedora_vm_for_hotplug_upg)
+        assert_persisted_hotplug_volume(vm=fedora_vm_for_hotplug_upg, volume_name="blank-dv")
         migrate_vm_and_verify(vm=fedora_vm_for_hotplug_upg, check_ssh_connectivity=True)
