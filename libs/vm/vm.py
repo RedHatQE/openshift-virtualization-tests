@@ -11,7 +11,6 @@ from ocp_resources.virtual_machine import VirtualMachine
 from ocp_resources.virtual_machine_instance import VirtualMachineInstance
 from pytest_testconfig import config as py_config
 
-from libs.net.vmspec import VMInterfaceSpecNotFoundError
 from libs.vm.affinity import wait_for_vmi_template_affinity
 from libs.vm.spec import (
     Affinity,
