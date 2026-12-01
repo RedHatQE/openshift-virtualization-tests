@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Final
@@ -7,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Final
 from ocp_resources.hyperconverged import HyperConverged
 
 from libs.net.ip import random_cidr_addresses_by_family
+from libs.net.vmspec import wait_for_ifaces_status
 from libs.vm.factory import base_vmspec, fedora_vm
 from libs.vm.spec import (
     Devices,
@@ -158,3 +160,25 @@ def ovs_dpdk_vm_spec(resource_claim_name: str) -> VMSpec:
         Interface(name=OVS_DPDK_INTERFACE_NAME, binding=NetBinding(name=OVS_DPDK_NETWORK_BINDING_NAME)),
     ]
     return spec
+
+
+def wait_for_ovs_dpdk_ifaces_status(
+    vms: tuple[BaseVirtualMachine, ...],
+) -> None:
+    """Wait until each VM's OVS-DPDK spec interface reports its cloud-init addresses.
+
+    Use after start, guest reboot, or any event that resets guest networking while the
+    cloud-init assignment is unchanged.
+
+    Args:
+        vms: VMs whose OVS-DPDK interface should match cloud-init.
+    """
+    for vm in vms:
+        cloud_init_addresses = vm.cloud_init_network_data.ethernets[GUEST_OVS_DPDK_IFACE_NAME].addresses or []
+        expected_host_ips = [str(ipaddress.ip_interface(address=address).ip) for address in cloud_init_addresses]
+        wait_for_ifaces_status(
+            vm=vm,
+            ip_addresses_by_spec_net_name={
+                OVS_DPDK_INTERFACE_NAME: expected_host_ips,
+            },
+        )
