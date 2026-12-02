@@ -10,7 +10,9 @@ from ocp_resources.datavolume import DataVolume
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
-from tests.storage.cdi_import.utils import wait_dv_and_get_importer
+from tests.storage.cdi_import.utils import (
+    wait_dv_and_get_importer,
+)
 from tests.storage.constants import (
     ALPINE_QCOW2_IMG,
     HTTP,
@@ -24,12 +26,22 @@ from tests.storage.utils import (
     get_file_url,
     wait_for_importer_container_message,
 )
-from utilities.constants import QUARANTINED, TIMEOUT_1MIN, TIMEOUT_5MIN, Images
+from utilities.constants import (
+    QUARANTINED,
+    TIMEOUT_1MIN,
+    TIMEOUT_5MIN,
+    Images,
+)
 from utilities.ssp import validate_os_info_vmi_vs_windows_os
-from utilities.storage import ErrorMsg, create_dv
+from utilities.storage import (
+    ErrorMsg,
+    create_dv,
+)
 from utilities.virt import running_vm
 
-pytestmark = [pytest.mark.post_upgrade]
+pytestmark = [
+    pytest.mark.post_upgrade,
+]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -45,10 +57,14 @@ LATEST_WINDOWS_OS_DICT = py_config.get("latest_windows_os_dict", {})
 @pytest.mark.s390x
 def test_invalid_url(dv_non_exist_url):
     dv_non_exist_url.wait_for_status(
-        status=DataVolume.Status.IMPORT_IN_PROGRESS, timeout=TIMEOUT_5MIN, stop_status=DataVolume.Status.SUCCEEDED
+        status=DataVolume.Status.IMPORT_IN_PROGRESS,
+        timeout=TIMEOUT_5MIN,
+        stop_status=DataVolume.Status.SUCCEEDED,
     )
     dv_non_exist_url.wait_for_condition(
-        condition=DataVolume.Condition.Type.READY, status=DataVolume.Condition.Status.FALSE, timeout=TIMEOUT_5MIN
+        condition=DataVolume.Condition.Type.READY,
+        status=DataVolume.Condition.Status.FALSE,
+        timeout=TIMEOUT_5MIN,
     )
 
 
@@ -71,10 +87,22 @@ def test_empty_url(namespace, storage_class_name_scope_module):
 @pytest.mark.gating
 @pytest.mark.parametrize(
     "dv_from_http_import",
-    [pytest.param({"dv_name": "cnv-377", "file_name": ISO_IMG}, marks=pytest.mark.polarion("CNV-377"))],
+    [
+        pytest.param(
+            {
+                "dv_name": "cnv-377",
+                "file_name": ISO_IMG,
+            },
+            marks=pytest.mark.polarion("CNV-377"),
+        ),
+    ],
     indirect=True,
 )
-def test_successful_import_image(dv_from_http_import, storage_class_name_scope_module, cluster_csi_drivers_names):
+def test_successful_import_image(
+    dv_from_http_import,
+    storage_class_name_scope_module,
+    cluster_csi_drivers_names,
+):
     assert_use_populator(
         pvc=dv_from_http_import.pvc,
         storage_class=storage_class_name_scope_module,
@@ -94,7 +122,7 @@ def test_successful_import_image(dv_from_http_import, storage_class_name_scope_m
                 "configmap_name": INTERNAL_HTTP_CONFIGMAP_NAME,
             },
             marks=pytest.mark.polarion("CNV-2338"),
-        )
+        ),
     ],
     indirect=True,
 )
@@ -106,7 +134,10 @@ def test_successful_import_secure_archive(
     assert_num_files_in_pod(pod=running_pod_with_dv_pvc, expected_num_of_files=3)
 
 
-@pytest.mark.xfail(reason=f"{QUARANTINED}: regression, timeout failure; CNV-70094", run=False)
+@pytest.mark.xfail(
+    reason=f"{QUARANTINED}: regression, timeout failure; CNV-70094",
+    run=False,
+)
 @pytest.mark.parametrize(
     "dv_from_http_import",
     [
@@ -118,7 +149,7 @@ def test_successful_import_secure_archive(
                 "configmap_name": INTERNAL_HTTP_CONFIGMAP_NAME,
             },
             marks=pytest.mark.polarion("CNV-2719"),
-        )
+        ),
     ],
     indirect=True,
 )
@@ -136,7 +167,7 @@ def test_successful_import_secure_image(internal_http_configmap, dv_from_http_im
             DataVolume.ContentType.KUBEVIRT,
             Images.Alpine.RAW_IMG_XZ,
             marks=(pytest.mark.polarion("CNV-784"), pytest.mark.smoke()),
-        )
+        ),
     ],
 )
 @pytest.mark.s390x
@@ -177,13 +208,19 @@ def test_successful_import_basic_auth(
                 "content_type": DataVolume.ContentType.ARCHIVE,
             },
             marks=pytest.mark.polarion("CNV-2144"),
-        )
+        ),
     ],
     indirect=True,
 )
-def test_wrong_content_type(admin_client, dv_from_http_import):
+def test_wrong_content_type(
+    admin_client,
+    dv_from_http_import,
+):
     wait_for_importer_container_message(
-        importer_pod=wait_dv_and_get_importer(dv=dv_from_http_import, admin_client=admin_client),
+        importer_pod=wait_dv_and_get_importer(
+            dv=dv_from_http_import,
+            admin_client=admin_client,
+        ),
         msg=ErrorMsg.EXIT_STATUS_2,
     )
 
@@ -200,7 +237,7 @@ def test_wrong_content_type(admin_client, dv_from_http_import):
                 "source": HTTPS,
                 "configmap_name": HTTPS_CONFIG_MAP_NAME,
             },
-            marks=pytest.mark.polarion("CNV-2812"),
+            marks=(pytest.mark.polarion("CNV-2812")),
         ),
         pytest.param(
             {"data": None},
@@ -210,13 +247,17 @@ def test_wrong_content_type(admin_client, dv_from_http_import):
                 "source": HTTPS,
                 "configmap_name": HTTPS_CONFIG_MAP_NAME,
             },
-            marks=pytest.mark.polarion("CNV-2813"),
+            marks=(pytest.mark.polarion("CNV-2813")),
         ),
     ],
     indirect=True,
 )
 @pytest.mark.s390x
-def test_certconfigmap_incorrect_cert(admin_client, https_config_map, dv_from_http_import):
+def test_certconfigmap_incorrect_cert(
+    admin_client,
+    https_config_map,
+    dv_from_http_import,
+):
     wait_for_importer_container_message(
         importer_pod=wait_dv_and_get_importer(dv=dv_from_http_import, admin_client=admin_client),
         msg=ErrorMsg.CERTIFICATE_SIGNED_UNKNOWN_AUTHORITY,
@@ -236,7 +277,7 @@ def test_certconfigmap_incorrect_cert(admin_client, https_config_map, dv_from_ht
                 "wait": False,
             },
             marks=pytest.mark.polarion("CNV-2815"),
-        )
+        ),
     ],
     indirect=True,
 )
@@ -252,17 +293,30 @@ def test_certconfigmap_missing_or_wrong_cm(data_volume_multi_storage_scope_funct
         ):
             if sample:
                 LOGGER.error(
-                    f"DV status is not as expected.Expected: {DataVolume.Status.IMPORT_SCHEDULED}. Found: {data_volume_multi_storage_scope_function.status}"
+                    f"DV status is not as expected."
+                    f"Expected: {DataVolume.Status.IMPORT_SCHEDULED}. "
+                    f"Found: {data_volume_multi_storage_scope_function.status}"
                 )
 
 
 @pytest.mark.sno
 @pytest.mark.parametrize(
     "number_of_dvs",
-    [pytest.param(1, marks=pytest.mark.polarion("CNV-2151")), pytest.param(4, marks=pytest.mark.polarion("CNV-2001"))],
+    [
+        pytest.param(
+            1,
+            marks=(pytest.mark.polarion("CNV-2151")),
+        ),
+        pytest.param(
+            4,
+            marks=(pytest.mark.polarion("CNV-2001")),
+        ),
+    ],
 )
 @pytest.mark.s390x
-def test_successful_concurrent_blank_disk_import(created_vm_list):
+def test_successful_concurrent_blank_disk_import(
+    created_vm_list,
+):
     for vm in created_vm_list:
         running_vm(vm=vm)
 
