@@ -134,6 +134,7 @@ def test_cdi_uploadproxy_route_owner_references(admin_client, hco_namespace):
     ],
 )
 def test_successful_upload_with_supported_formats(
+    admin_client,
     unprivileged_client,
     namespace,
     tmpdir,
@@ -150,7 +151,11 @@ def test_successful_upload_with_supported_formats(
         client=unprivileged_client,
     ) as dv:
         storage_utils.upload_token_request(
-            storage_ns_name=namespace.name, pvc_name=dv.pvc.name, data=local_name, client=unprivileged_client
+            storage_ns_name=namespace.name,
+            pvc_name=dv.pvc.name,
+            data=local_name,
+            client=unprivileged_client,
+            uploadproxy_client=admin_client,
         )
         dv.wait_for_dv_success(stop_status_func=dv_stop_status_restart_threshold, dv=dv)
         create_vm_from_dv(client=unprivileged_client, dv=dv)
@@ -175,6 +180,7 @@ def test_successful_upload_with_supported_formats(
 @pytest.mark.polarion("CNV-2018")
 @pytest.mark.s390x
 def test_successful_upload_token_validity(
+    admin_client,
     unprivileged_client,
     namespace,
     data_volume_multi_storage_scope_function,
@@ -189,7 +195,9 @@ def test_successful_upload_token_validity(
         pvc_name=dv.pvc.name,
     ) as utr:
         token = utr.create().status.token
-        wait_for_upload_response_code(token=shuffle(list(token)), data="test", response_code=HTTP_UNAUTHORIZED)
+        wait_for_upload_response_code(
+            token=shuffle(list(token)), data="test", response_code=HTTP_UNAUTHORIZED, client=admin_client
+        )
     with UploadTokenRequest(
         client=unprivileged_client,
         name=dv.name,
@@ -197,7 +205,7 @@ def test_successful_upload_token_validity(
         pvc_name=dv.pvc.name,
     ) as utr:
         token = utr.create().status.token
-        wait_for_upload_response_code(token=token, data=upload_file_path, response_code=HTTP_OK)
+        wait_for_upload_response_code(token=token, data=upload_file_path, response_code=HTTP_OK, client=admin_client)
         dv.wait_for_dv_success(stop_status_func=dv_stop_status_restart_threshold, dv=dv)
 
 
@@ -219,7 +227,9 @@ def test_successful_upload_token_validity(
 @pytest.mark.sno
 @pytest.mark.polarion("CNV-2011")
 @pytest.mark.s390x
-def test_successful_upload_token_expiry(unprivileged_client, namespace, data_volume_multi_storage_scope_function):
+def test_successful_upload_token_expiry(
+    admin_client, unprivileged_client, namespace, data_volume_multi_storage_scope_function
+):
     dv = data_volume_multi_storage_scope_function
     dv.wait_for_status(status=DataVolume.Status.UPLOAD_READY, timeout=TIMEOUT_3MIN)
     with UploadTokenRequest(
@@ -231,7 +241,7 @@ def test_successful_upload_token_expiry(unprivileged_client, namespace, data_vol
         token = utr.create().status.token
         LOGGER.info("Wait until token expires ...")
         time.sleep(310)
-        wait_for_upload_response_code(token=token, data="test", response_code=HTTP_UNAUTHORIZED)
+        wait_for_upload_response_code(token=token, data="test", response_code=HTTP_UNAUTHORIZED, client=admin_client)
 
 
 @pytest.mark.sno
@@ -300,6 +310,7 @@ def test_successful_concurrent_uploads(
 )
 @pytest.mark.s390x
 def test_print_response_body_on_error_upload(
+    admin_client,
     unprivileged_client,
     namespace,
     download_specified_image,
@@ -324,5 +335,6 @@ def test_print_response_body_on_error_upload(
             token=token,
             data=download_specified_image,
             response_code=400,
+            client=admin_client,
             asynchronous=True,
         )
