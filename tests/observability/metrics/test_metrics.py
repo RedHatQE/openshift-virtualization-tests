@@ -136,3 +136,23 @@ class TestVMIMetricsWindowsVms:
         """
 
     test_kubevirt_vmi_info_has_panic_device_false_windows.__test__ = False
+
+    @pytest.mark.manual
+    def test_kubevirt_vmi_info_has_panic_device_true_windows(self):
+        """
+        Test that kubevirt_vmi_info reports has_panic_device="true" for a Windows virtual machine
+        configured with a panic device.
+
+        Jira: https://redhat.atlassian.net/browse/CNV-95849  # <skip-jira-utils-check>
+
+        Preconditions:
+            - Running Windows virtual machine configured with a panic device
+
+        Steps:
+            1. Query kubevirt_vmi_info for the virtual machine
+
+        Expected:
+            - The has_panic_device label on kubevirt_vmi_info equals "true"
+        """
+
+    test_kubevirt_vmi_info_has_panic_device_true_windows.__test__ = False
