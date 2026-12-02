@@ -45,12 +45,14 @@ pytestmark = [
 def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nodes, hostpath_provisioner_scope_module):
     if hostpath_provisioner_scope_module.exists:
         yaml_object = io.StringIO(yaml.dump(hostpath_provisioner_scope_module.instance.to_dict()))
-        LOGGER.warning(f"Custom Resource {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} already exists, deleting it")
         is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hostpath_provisioner_scope_module)
-        hostpath_provisioner_scope_module.clean_up()
         # Restore the original HPP CR even if setup fails after the deletion, otherwise the
         # cluster is left without a hostpath provisioner for all subsequent tests.
         try:
+            LOGGER.warning(
+                f"Custom Resource {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} already exists, deleting it"
+            )
+            hostpath_provisioner_scope_module.clean_up()
             verify_hpp_cr_deleted_successfully(
                 hco_namespace=hco_namespace,
                 schedulable_nodes=schedulable_nodes,
@@ -63,14 +65,25 @@ def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nod
             recreated_hpp_cr = HostPathProvisioner(
                 name=HostPathProvisioner.Name.HOSTPATH_PROVISIONER, client=admin_client
             )
-            recreated_hpp_cr.yaml_file = yaml_object
-            recreated_hpp_cr.deploy()
-            verify_hpp_cr_installed_successfully(
-                hco_namespace=hco_namespace,
-                schedulable_nodes=schedulable_nodes,
-                admin_client=admin_client,
-                hpp_custom_resource=recreated_hpp_cr,
-            )
+            existing_cr = recreated_hpp_cr.exists
+            if existing_cr and existing_cr.metadata.get("deletionTimestamp"):
+                # Deletion was accepted but did not complete; let it finish before recreating.
+                recreated_hpp_cr.wait_deleted()
+                existing_cr = recreated_hpp_cr.exists
+            if not existing_cr:
+                recreated_hpp_cr.yaml_file = yaml_object
+                recreated_hpp_cr.deploy()
+                verify_hpp_cr_installed_successfully(
+                    hco_namespace=hco_namespace,
+                    schedulable_nodes=schedulable_nodes,
+                    admin_client=admin_client,
+                    hpp_custom_resource=recreated_hpp_cr,
+                )
+            else:
+                # clean_up() failed before the CR was deleted; the original is still in place.
+                LOGGER.warning(
+                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} was not deleted, keeping the existing resource"
+                )
     else:
         yield
 
