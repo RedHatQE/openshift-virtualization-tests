@@ -10,6 +10,7 @@ from ocp_resources.datavolume import DataVolume
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
+from tests.storage.cdi_import.utils import wait_dv_and_get_importer
 from tests.storage.constants import (
     ALPINE_QCOW2_IMG,
     HTTP,
@@ -180,7 +181,10 @@ def test_successful_import_basic_auth(
     indirect=True,
 )
 def test_wrong_content_type(admin_client, dv_from_http_import):
-    wait_for_importer_container_message(importer_pod=dv_from_http_import.pod, msg=ErrorMsg.EXIT_STATUS_2)
+    wait_for_importer_container_message(
+        importer_pod=wait_dv_and_get_importer(dv=dv_from_http_import, admin_client=admin_client),
+        msg=ErrorMsg.EXIT_STATUS_2,
+    )
 
 
 @pytest.mark.sno
@@ -213,7 +217,8 @@ def test_wrong_content_type(admin_client, dv_from_http_import):
 @pytest.mark.s390x
 def test_certconfigmap_incorrect_cert(admin_client, https_config_map, dv_from_http_import):
     wait_for_importer_container_message(
-        importer_pod=dv_from_http_import.pod, msg=ErrorMsg.CERTIFICATE_SIGNED_UNKNOWN_AUTHORITY
+        importer_pod=wait_dv_and_get_importer(dv=dv_from_http_import, admin_client=admin_client),
+        msg=ErrorMsg.CERTIFICATE_SIGNED_UNKNOWN_AUTHORITY,
     )
 
 
