@@ -4,23 +4,27 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-import requests
-from bs4 import BeautifulSoup
+from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
+from ocp_resources.data_import_cron import DataImportCron
+from ocp_resources.data_source import DataSource
 from ocp_resources.datavolume import DataVolume
+from ocp_resources.image_stream import ImageStream
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.template import Template
 from ocp_resources.volume_snapshot import VolumeSnapshot
 
 if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
-    from ocp_resources.data_source import DataSource
     from ocp_resources.namespace import Namespace
 
-from packaging.version import Version
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler, retry
 
-from tests.infrastructure.golden_images.constants import DATA_SOURCE_READY_FOR_CONSUMPTION_MESSAGE
+from tests.infrastructure.golden_images.constants import (
+    DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION,
+    DATA_IMPORT_CRON_UP_TO_DATE_CONDITION,
+    DATA_SOURCE_READY_FOR_CONSUMPTION_MESSAGE,
+)
 from utilities.constants import Images
 from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
 from utilities.constants.storage import BIND_IMMEDIATE_ANNOTATION, REGISTRY_STR, WILDCARD_CRON_EXPRESSION
@@ -32,7 +36,6 @@ from utilities.constants.timeouts import (
     TIMEOUT_30SEC,
 )
 from utilities.exceptions import ResourceValueError
-from utilities.infra import generate_openshift_pull_secret_file
 from utilities.ssp import (
     get_data_import_crons,
     matrix_auto_boot_data_import_cron_prefixes,
@@ -43,7 +46,6 @@ from utilities.storage import (
     RESOURCE_MANAGED_BY_DATA_IMPORT_CRON_LABEL,
     construct_datavolume_source_dict,
 )
-from utilities.virt import get_oc_image_info
 
 LOGGER = logging.getLogger(__name__)
 
@@ -116,74 +118,129 @@ def get_all_dic_volume_names(client: DynamicClient, namespace: str) -> list[str]
     return _fetch_volume_names(PersistentVolumeClaim) + _fetch_volume_names(VolumeSnapshot)
 
 
-def get_all_release_versions_from_docs(major_ver_num: int) -> list[int]:
+def get_image_stream_current_digest(client: DynamicClient, namespace: Namespace, name: str) -> str | None:
     """
-    Parse the documentation index page to get all release notes versions.
+    Get the current image digest of an image stream's first imported tag.
 
-    Fetches the Red Hat Enterprise Linux documentation index page for the specified
-    major version and extracts all available minor release version numbers from
-    the release notes links.
+    The golden image streams define a single spec tag, so the first status tag
+    is the relevant one.
 
     Args:
-        major_ver_num: Major version number (e.g., 8, 9, 10).
+        client: Client for resource queries.
+        namespace: Namespace of the image stream.
+        name: Image stream name.
 
     Returns:
-        Sorted list of minor version numbers (e.g., [0, 1, 2, 3, 4, 5, 6, 7]).
+        The digest (e.g., "sha256:...") of the most recently imported image, or None
+        if the image stream exists but has not imported any image yet.
 
     Raises:
-        requests.RequestException: If the HTTP request to the documentation page fails.
+        ResourceNotFoundError: If the image stream does not exist, or its imported
+            tag has no digest.
     """
-    url = f"https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/{major_ver_num}/"
-    # docs.redhat.com returns 403 unless the User-Agent starts with "curl/"
-    response = requests.get(
-        url=url,
-        timeout=TIMEOUT_30SEC,
-        headers={"User-Agent": "curl/openshift-virtualization-tests"},
-    )
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    versions = []
-    pattern = re.compile(
-        rf"/en/documentation/red_hat_enterprise_linux/{major_ver_num}/"
-        rf"(?:html/{major_ver_num}\.|whats_new-red_hat_enterprise_linux_{major_ver_num}_)"
-        rf"(\d+)_release_notes"
-    )
-
-    for link in soup.find_all("a", href=True):
-        match = pattern.search(string=link.get("href", ""))
-        if match:
-            versions.append(int(match.group(1)))
-    versions = sorted(set(versions))
-    return versions
+    image_stream = ImageStream(client=client, name=name, namespace=namespace.name)
+    try:
+        status_tags = image_stream.instance.status.tags
+    except NotFoundError as error:
+        raise ResourceNotFoundError(f"ImageStream {namespace.name}/{name} does not exist") from error
+    try:
+        tag_items = status_tags[0].items if status_tags else []
+        if not tag_items:
+            return None
+        return tag_items[0].image
+    except AttributeError as error:
+        raise ResourceNotFoundError(f"ImageStream {namespace.name}/{name} imported tag has no digest") from error
 
 
-def get_image_version(image: str) -> str | None:
+def get_data_import_cron_imported_image_digest(data_import_cron: DataImportCron) -> str | None:
     """
-    Extract the major.minor version from an image's version label.
-
-    Retrieves image information and extracts the version label, returning
-    only the major and minor version components (e.g., "8.9" from "8.9.0").
+    Get the image digest a DataImportCron last resolved from its image stream.
 
     Args:
-        image: Image reference string.
+        data_import_cron: The DataImportCron to read the annotation from.
 
     Returns:
-        Version string in "major.minor" format (e.g., "8.9"), or None if:
-        - The image information cannot be retrieved
-        - The version label is not present in the image metadata
+        The digest (e.g., "sha256:...") recorded by CDI for the last import, or None if
+        CDI has not resolved the image stream yet.
     """
-    image_info = get_oc_image_info(
-        image=image,
-        pull_secret=generate_openshift_pull_secret_file(),
-    )
-    full_version = image_info.get("config", {}).get("config", {}).get("Labels", {}).get("version")
+    image_ref = data_import_cron.instance.metadata.annotations.get(DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION)
+    _, separator, digest = (image_ref or "").rpartition("@")
+    return digest if separator else None
+
+
+def get_data_import_cron_up_to_date(data_import_cron: DataImportCron) -> bool:
+    """
+    Check whether a DataImportCron's latest import is up to date.
+
+    CDI sets the UpToDate condition to True only after the import matching the
+    current desired digest completed successfully, so it serves as the import
+    completion signal (the desired-digest annotation alone is set before the
+    import starts and stays set if the import fails).
+
+    Args:
+        data_import_cron: The DataImportCron to check.
+
+    Returns:
+        True if the UpToDate condition is set to True, False otherwise, including
+        when the conditions are not populated yet.
+    """
+    # status.conditions are conditionally populated before the first import
     try:
-        version = Version(version=full_version)
-        return f"{version.major}.{version.minor}"
-    except ValueError, AttributeError, TypeError:
-        LOGGER.warning(f"No RHEL version was found from: {image}")
-        return None
+        conditions = data_import_cron.instance.status.conditions
+    except AttributeError:
+        return False
+    for condition in conditions:
+        if condition["type"] == DATA_IMPORT_CRON_UP_TO_DATE_CONDITION:
+            return condition["status"] == "True"
+    return False
+
+
+def wait_for_data_import_cron_tracks_image_stream(
+    admin_client: DynamicClient, namespace: Namespace, data_import_cron: DataImportCron
+) -> None:
+    """
+    Wait until a DataImportCron delivers the current image of its image stream.
+
+    Polls until the digest recorded by the DataImportCron matches the current digest
+    of the image stream it imports from, and the DataImportCron's UpToDate condition
+    confirms the import of that digest completed successfully. CDI updates the managed
+    DataSource to the completed import in the same reconcile pass that sets UpToDate,
+    so a completed wait also means the DataSource serves the current image.
+
+    Args:
+        admin_client: Admin client for resource queries.
+        namespace: Namespace holding the image stream.
+        data_import_cron: The DataImportCron to verify.
+
+    Raises:
+        TimeoutExpiredError: If the DataImportCron does not deliver the image stream's
+            current image within the timeout.
+    """
+    image_stream_name = data_import_cron.instance.spec.template.spec.source.registry.imageStream
+
+    def _data_import_cron_tracks_image_stream() -> bool:
+        return get_image_stream_current_digest(
+            client=admin_client,
+            namespace=namespace,
+            name=image_stream_name,
+        ) == get_data_import_cron_imported_image_digest(
+            data_import_cron=data_import_cron
+        ) and get_data_import_cron_up_to_date(data_import_cron=data_import_cron)
+
+    try:
+        for sample in TimeoutSampler(
+            wait_timeout=TIMEOUT_10MIN,
+            sleep=TIMEOUT_5SEC,
+            func=_data_import_cron_tracks_image_stream,
+        ):
+            if sample:
+                return
+    except TimeoutExpiredError:
+        LOGGER.error(
+            f"DataImportCron {data_import_cron.name} does not deliver the current image "
+            f"of image stream {image_stream_name}"
+        )
+        raise
 
 
 def wait_for_existing_auto_update_data_import_crons(admin_client: DynamicClient, namespace: Namespace) -> None:
