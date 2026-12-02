@@ -37,7 +37,7 @@ from ocp_resources.namespace import Namespace
 from ocp_resources.package_manifest import PackageManifest
 from ocp_resources.pod import Pod
 from ocp_resources.project_request import ProjectRequest
-from ocp_resources.resource import NamespacedResource, Resource, ResourceEditor
+from ocp_resources.resource import Resource, ResourceEditor
 from ocp_resources.secret import Secret
 from ocp_resources.subscription import Subscription
 from packaging.version import Version
@@ -1040,21 +1040,16 @@ def login_to_account(login_command):
         return False
 
 
-def get_resources_by_name_prefix(
-    prefix: str,
-    namespace: str,
-    api_resource_name: type[NamespacedResource],
-    client: DynamicClient,
-) -> list[NamespacedResource]:
+def get_resources_by_name_prefix(prefix, namespace, api_resource_name, client):
     """
     Args:
-        prefix (str): Name prefix to match.
+        prefix (str): str
         namespace (str): Namespace name.
-        api_resource_name (type[NamespacedResource]): Resource class to list.
+        api_resource_name (str): API Object name
         client (DynamicClient): Client used to list the resources.
 
     Returns:
-        list[NamespacedResource]: All resources in the namespace whose name starts with the prefix.
+         A list of all matching objects in the given resource
     """
     return [
         resource_object
