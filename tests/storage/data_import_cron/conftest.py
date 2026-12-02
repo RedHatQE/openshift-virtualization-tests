@@ -57,7 +57,7 @@ def vm_for_data_source_import(
         ),
         memory_guest=Images.Fedora.DEFAULT_MEMORY_SIZE,
     ) as vm:
-        running_vm(vm=vm)
+        running_vm(vm=vm, check_ssh_connectivity=False)
         yield vm
 
 
