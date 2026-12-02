@@ -25,6 +25,7 @@ from tests.storage.utils import (
     wait_for_importer_container_message,
 )
 from utilities.constants import QUARANTINED, TIMEOUT_1MIN, TIMEOUT_5MIN, Images
+from utilities.ssp import validate_os_info_vmi_vs_windows_os
 from utilities.storage import ErrorMsg, create_dv
 from utilities.virt import running_vm
 
@@ -264,3 +265,51 @@ def test_certconfigmap_missing_or_wrong_cm(data_volume_multi_storage_scope_funct
 def test_successful_concurrent_blank_disk_import(created_vm_list):
     for vm in created_vm_list:
         running_vm(vm=vm)
+
+
+@pytest.mark.parametrize(
+    "data_volume_multi_storage_scope_function",
+    [{"dv_name": "cnv-2004", "source": "blank", "image": "", "dv_size": SMALL_DV_SIZE}],
+    indirect=True,
+)
+@pytest.mark.sno
+@pytest.mark.polarion("CNV-2004")
+@pytest.mark.s390x
+def test_blank_disk_import_validate_status(data_volume_multi_storage_scope_function):
+    data_volume_multi_storage_scope_function.wait_for_dv_success(timeout=TIMEOUT_5MIN)
+
+
+@pytest.mark.tier3
+@pytest.mark.parametrize(
+    "data_volume_multi_storage_scope_function,"
+    "vm_instance_from_template_multi_storage_scope_function,"
+    "started_windows_vm",
+    [
+        pytest.param(
+            {
+                "dv_name": "dv-win-19",
+                "source": HTTP,
+                "image": f"{Images.Windows.UEFI_WIN_DIR}/{Images.Windows.WIN19_RAW}",
+                "dv_size": Images.Windows.DEFAULT_DV_SIZE,
+            },
+            {
+                "vm_name": f"vm-win-{LATEST_WINDOWS_OS_DICT.get('os_version')}",
+                "template_labels": LATEST_WINDOWS_OS_DICT.get("template_labels"),
+                "ssh": True,
+            },
+            {"os_version": LATEST_WINDOWS_OS_DICT.get("os_version")},
+            marks=pytest.mark.polarion("CNV-3637"),
+        ),
+    ],
+    indirect=True,
+)
+def test_successful_vm_from_imported_dv_windows(
+    unprivileged_client,
+    namespace,
+    data_volume_multi_storage_scope_function,
+    vm_instance_from_template_multi_storage_scope_function,
+    started_windows_vm,
+):
+    validate_os_info_vmi_vs_windows_os(
+        vm=vm_instance_from_template_multi_storage_scope_function,
+    )
