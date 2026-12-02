@@ -9,13 +9,13 @@ from typing import Final
 
 from libs.net.ip import filter_link_local_addresses
 from libs.net.vmspec import lookup_iface_status
-from tests.network.libs.connectivity import poll_tcp_connectivity
 from tests.network.l2_bridge.bandwidth.lib_helpers import (
     BANDWIDTH_RATE_BPS,
     BANDWIDTH_SECONDARY_IFACE_NAME,
     active_tcp_connection_output,
     assert_bidir_throughput_within_limit,
 )
+from tests.network.libs.connectivity import poll_tcp_connectivity
 
 _BANDWIDTH_TOLERANCE: Final[float] = 1.1
 
