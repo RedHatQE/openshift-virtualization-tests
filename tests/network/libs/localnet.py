@@ -29,6 +29,7 @@ LOCALNET_OVS_BRIDGE_INTERFACE = "localnet-iface-ovs-bridge"
 LOCALNET_IPAM_INTERFACE = "localnet-ipam-iface"
 LOCALNET_TEST_LABEL = {"test": "localnet"}
 LOCALNET_VM_ANTI_AFFINITY = new_pod_anti_affinity(label=next(iter(LOCALNET_TEST_LABEL.items())))
+SHARED_HOSTNAME_VM_LABEL: Final[str] = "localnet-shared-hostname"
 LINK_STATE_UP = "up"
 LINK_STATE_DOWN = "down"
 NNCP_INTERFACE_TYPE_ETHERNET = "ethernet"
@@ -303,6 +304,7 @@ def localnet_vms_with_shared_hostname(
         The list of created VMs.
     """
     shared_hostname = f"shared-{uuid.uuid4().hex[:4]}"
+    (default_label_key,) = LOCALNET_TEST_LABEL
     with contextlib.ExitStack() as stack:
         vms = [
             stack.enter_context(
@@ -327,6 +329,7 @@ def localnet_vms_with_shared_hostname(
                             }
                         )
                     ),
+                    vm_labels={default_label_key: SHARED_HOSTNAME_VM_LABEL},
                     hostname=shared_hostname,
                 )
             )
