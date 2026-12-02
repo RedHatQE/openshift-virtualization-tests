@@ -167,6 +167,7 @@ def delete_hpp_pool_pvcs(hco_namespace):
         prefix=HPP_POOL,
         namespace=hco_namespace.name,
         api_resource_name=PersistentVolumeClaim,
+        client=hco_namespace.client,
     )
     [pvc.delete() for pvc in pvcs]
     [pvc.wait_deleted() for pvc in pvcs]
