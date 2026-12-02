@@ -9,6 +9,7 @@ from typing import Final
 
 from libs.net.ip import filter_link_local_addresses
 from libs.net.vmspec import lookup_iface_status
+from tests.network.libs.connectivity import poll_tcp_connectivity
 from tests.network.l2_bridge.bandwidth.lib_helpers import (
     BANDWIDTH_RATE_BPS,
     BANDWIDTH_SECONDARY_IFACE_NAME,
@@ -50,6 +51,11 @@ def test_bandwidth_limit_enforced_on_secondary_interface(
     iface = lookup_iface_status(vm=server_vm, iface_name=BANDWIDTH_SECONDARY_IFACE_NAME)
     for server_ip in filter_link_local_addresses(ip_addresses=iface.ipAddresses):
         with subtests.test(msg=f"Bandwidth limit for {server_ip}"):
+            poll_tcp_connectivity(
+                client_vm=client_vm,
+                server_vm=server_vm,
+                server_ip=str(server_ip),
+            )
             json_output = active_tcp_connection_output(
                 server_vm=server_vm,
                 client_vm=client_vm,
