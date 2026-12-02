@@ -227,6 +227,47 @@ def test_wrong_content_type(
 
 @pytest.mark.sno
 @pytest.mark.parametrize(
+    "dv_from_http_import",
+    [
+        pytest.param(
+            {
+                "dv_name": "cnv-2220",
+                "file_name": Images.Cirros.RAW_IMG_XZ,
+                "content_type": DataVolume.ContentType.ARCHIVE,
+                "size": SMALL_DV_SIZE,
+            },
+            marks=pytest.mark.polarion("CNV-2220"),
+            id="compressed_xz_archive_content_type",
+        ),
+        pytest.param(
+            {
+                "dv_name": "cnv-2710",
+                "file_name": Images.Cirros.RAW_IMG_GZ,
+                "content_type": DataVolume.ContentType.ARCHIVE,
+                "size": SMALL_DV_SIZE,
+            },
+            marks=pytest.mark.polarion("CNV-2710"),
+            id="compressed_gz_archive_content_type",
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.s390x
+def test_unpack_compressed(
+    admin_client,
+    dv_from_http_import,
+):
+    wait_for_importer_container_message(
+        importer_pod=wait_dv_and_get_importer(
+            dv=dv_from_http_import,
+            admin_client=admin_client,
+        ),
+        msg=ErrorMsg.EXIT_STATUS_2,
+    )
+
+
+@pytest.mark.sno
+@pytest.mark.parametrize(
     "https_config_map, dv_from_http_import",
     [
         pytest.param(
