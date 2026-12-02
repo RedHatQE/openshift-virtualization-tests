@@ -1,11 +1,8 @@
 import contextlib
 import logging
-import re
-import time
-from ipaddress import IPv4Address, IPv4Interface, IPv6Interface, ip_interface
+from ipaddress import IPv4Address
 from typing import Final
 
-from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.client import ResourceField
 from ocp_resources.resource import ResourceEditor
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
@@ -13,31 +10,20 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 from libs.net.ip import random_ipv4_address
 from libs.net.vmspec import (
     IpNotFound,
-    VMInterfaceStatusNotFoundError,
     lookup_iface_status,
     lookup_iface_status_ip,
     wait_for_missing_iface_status,
 )
-from libs.vm.factory import base_vmspec, fedora_vm
-from libs.vm.spec import Affinity, CloudInitNoCloud, Interface, Metadata, Multus, Network
-from libs.vm.vm import BaseVirtualMachine, add_volume_disk, cloudinitdisk_storage
-from tests.network.libs import cloudinit
-from tests.network.libs.cloudinit import primary_iface_cloud_init
-from tests.network.libs.connectivity import ARP_ISOLATION_SYSCTL_CMD
 from tests.network.utils import update_cloud_init_extra_user_data
 from utilities import console
 from utilities.constants.cluster import NODE_TYPE_WORKER_LABEL
-from utilities.constants.components import KUBEMACPOOL_MAC_CONTROLLER_MANAGER
 from utilities.constants.networking import LINUX_BRIDGE, SRIOV
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_2MIN, TIMEOUT_5SEC
-from utilities.infra import get_pod_by_name_prefix
 from utilities.network import (
-    cloud_init_network_data,
     compose_cloud_init_data_dict,
     network_device,
-    ping,
 )
-from utilities.virt import VirtualMachineForTests, fedora_vm_body, prepare_cloud_init_user_data
+from utilities.virt import VirtualMachineForTests, fedora_vm_body
 
 LOGGER = logging.getLogger(__name__)
 
