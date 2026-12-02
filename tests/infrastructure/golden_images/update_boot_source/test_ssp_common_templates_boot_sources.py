@@ -158,8 +158,8 @@ def test_vm_from_auto_update_boot_source(
     Polarion: CNV-7586
     """
     LOGGER.info(f"Verify {auto_update_boot_source_vm.name} OS version and virtctl info")
-    if OS_FLAVOR_FEDORA in boot_source_os_from_data_source_dict and latest_fedora_release_version:
-        boot_source_os_from_data_source_dict = f"fedora{latest_fedora_release_version}"
+    if OS_FLAVOR_FEDORA in boot_source_os_from_data_source_dict:
+        boot_source_os_from_data_source_dict = f"{OS_FLAVOR_FEDORA}{latest_fedora_release_version}"
     assert_os_version_mismatch_in_vm(
         vm=auto_update_boot_source_vm,
         expected_os=boot_source_os_from_data_source_dict,
