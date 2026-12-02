@@ -10,6 +10,7 @@ import pytest
 import yaml
 from ocp_resources.hostpath_provisioner import HostPathProvisioner
 from ocp_resources.storage_class import StorageClass
+from timeout_sampler import TimeoutExpiredError
 
 from tests.storage.hpp.utils import (
     check_disk_count_in_vm_and_image_location,
@@ -61,7 +62,11 @@ def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nod
             existing_cr = recreated_hpp_cr.exists
             if existing_cr and existing_cr.metadata.get("deletionTimestamp"):
                 # Deletion was accepted but did not complete; let it finish before recreating.
-                recreated_hpp_cr.wait_deleted()
+                if not recreated_hpp_cr.wait_deleted():
+                    raise TimeoutExpiredError(
+                        f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} did not finish deleting, "
+                        "cannot restore the original HPP Custom Resource"
+                    )
                 existing_cr = recreated_hpp_cr.exists
             if not existing_cr:
                 recreated_hpp_cr.yaml_file = yaml_object
