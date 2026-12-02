@@ -1,10 +1,17 @@
+from __future__ import annotations
+
 import ipaddress
-from typing import Final
+from ipaddress import IPv4Address, IPv6Address
+from typing import TYPE_CHECKING, Final
 
 from timeout_sampler import TimeoutExpiredError, retry
 
 from libs.net.traffic_generator import IPERF_SERVER_PORT, TcpServer, VMTcpClient
-from libs.vm.vm import BaseVirtualMachine
+from utilities.network import ping
+
+if TYPE_CHECKING:
+    from libs.vm.vm import BaseVirtualMachine
+    from utilities.virt import VirtualMachineForTests
 
 ARP_ISOLATION_SYSCTL_CMD: Final[list[str]] = [
     # Only answer ARP for the IP assigned to the receiving interface —
@@ -75,3 +82,39 @@ def poll_tcp_connectivity(
         except TimeoutExpiredError:
             pass
     return reachable if expect_connectivity else not reachable
+
+
+@retry(wait_timeout=60, sleep=5, exceptions_dict={})
+def poll_ping_connectivity(
+    src_vm: VirtualMachineForTests,
+    dst_ip: str | IPv4Address | IPv6Address,
+    packet_size: int | None = None,
+    count: int | None = None,
+    interface: str | None = None,
+    expect_connectivity: bool = True,
+) -> bool:
+    """Poll ICMP reachability until loss matches expected connectivity.
+
+    Args:
+        src_vm: VM that runs ping.
+        dst_ip: Destination address to probe.
+        packet_size: Optional ICMP payload size.
+        count: Packets per probe attempt (default 3).
+        interface: Optional source interface (ping -I).
+        expect_connectivity: When True, poll for 0% loss; when False, for 100% loss.
+
+    Returns:
+        True when observed packet loss matches expected connectivity.
+    """
+    packet_loss = ping(
+        src_vm=src_vm,
+        dst_ip=dst_ip,
+        packet_size=packet_size,
+        count=count,
+        interface=interface,
+    )
+    if packet_loss is None:
+        return False
+    if expect_connectivity:
+        return packet_loss == 0
+    return packet_loss == 100

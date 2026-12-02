@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import contextlib
 import ipaddress
 import logging
@@ -5,6 +7,8 @@ import os
 import random
 import re
 import shlex
+from ipaddress import IPv4Address, IPv6Address
+from typing import TYPE_CHECKING
 
 import netaddr
 from ocp_resources.network_attachment_definition import (
@@ -39,6 +43,9 @@ from utilities.constants.timeouts import (
     TIMEOUT_8MIN,
     TIMEOUT_90SEC,
 )
+
+if TYPE_CHECKING:
+    from utilities.virt import VirtualMachineForTests
 
 LOGGER = logging.getLogger(__name__)
 IFACE_UP_STATE = NodeNetworkConfigurationPolicy.Interface.State.UP
@@ -503,7 +510,15 @@ def cloud_init_network_data(data):
     return network_data
 
 
-def ping(src_vm, dst_ip, packet_size=None, count=None, quiet_output=True, interface=None, windows=False):
+def ping(
+    src_vm: VirtualMachineForTests,
+    dst_ip: str | IPv4Address | IPv6Address,
+    packet_size=None,
+    count: int | None = None,
+    quiet_output: bool = True,
+    interface: str | None = None,
+    windows: bool = False,
+) -> float | None:
     """
     Ping from source VM to destination IP.
 
@@ -532,6 +547,7 @@ def ping(src_vm, dst_ip, packet_size=None, count=None, quiet_output=True, interf
     if match:
         LOGGER.info(f"ping returned {match.string.strip()}")
         return float(match.group(1))
+    return None
 
 
 def assert_ping_successful(

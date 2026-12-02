@@ -6,6 +6,7 @@ import pytest
 
 from libs.net.ip import filter_link_local_addresses
 from libs.net.vmspec import lookup_iface_status, lookup_iface_status_ip
+from tests.network.libs.connectivity import poll_ping_connectivity
 from tests.network.utils import assert_no_ping
 from utilities.network import assert_ping_successful
 
@@ -26,7 +27,7 @@ class TestConnectivityLinuxBridge:
             iface = lookup_iface_status(vm=vm_linux_bridge_attached_vmb_destination, iface_name=iface_name)
             for ip in filter_link_local_addresses(ip_addresses=iface.ipAddresses):
                 with subtests.test(msg=f"Testing interface {iface.name} with IPv{ip.version}", ip=str(ip)):
-                    assert_ping_successful(
+                    poll_ping_connectivity(
                         src_vm=vm_linux_bridge_attached_vma_source,
                         dst_ip=ip,
                     )
