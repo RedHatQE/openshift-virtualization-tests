@@ -40,13 +40,14 @@ This enables CI pipelines to skip expensive test suites when changes don't affec
    - conftest.py files in directory hierarchy
    - Transitive imports (2 levels deep)
    - Fixture dependency graph (fixtures using other fixtures)
-   - Functions called by fixtures
+   - Symbols called or referenced by fixtures (functions, constants, classes, and attributes, in bodies, decorators, and default arguments)
 4. **Match changed files** - Compare changed files against dependency trees
 5. **Return decision** - Output JSON or Markdown with affected tests list
 
 ## Decision Logic
 
 ### RUN tests if:
+
 - Changed file is in a marked test's dependency tree (includes direct imports, fixtures, conftest in hierarchy, and transitive imports)
 - For conftest.py changes: Only run tests that use affected fixtures
   - Uses git diff to identify which specific fixtures/functions were modified
@@ -55,29 +56,67 @@ This enables CI pipelines to skip expensive test suites when changes don't affec
   - Changes to `pytest_plugins` variable trigger all dependent tests (structural change)
 
 ### SKIP tests if:
+
 - No marked test dependencies are affected
 - Changes are documentation-only
+- Modified files, symbols, class members and conftest fixtures/functions are behaviorally equal to the merge base (see [AST behavioral-equivalence filtering](#ast-behavioral-equivalence-filtering))
 - conftest.py modified but only changed fixtures NOT used by marked tests
 
 ### Smart conftest.py Detection:
-- Parses git diff to identify modified function/fixture names
-- Uses AST to determine which functions are fixtures
+
+- Maps changed and deleted git diff lines to their enclosing functions/fixtures using the parsed revisions' AST line ranges (rather than relying on hunk headers alone), falling back to hunk parsing only when a revision is unavailable or unparsable
+- Uses AST to determine which functions are fixtures; both base and new revisions are parsed, so deleted fixtures and fixtures whose `@pytest.fixture` decorator was removed still classify as modified
 - Computes transitive impact (fixtures that depend on modified fixtures)
 - Only triggers marked tests that actually use affected fixtures
-- Falls back to conservative behavior if git diff fails
+- Adding, removing, or behaviorally modifying `@pytest.fixture(autouse=True)` fixtures — as well as adding, editing, or removing `pytest_*` hooks in `conftest.py` (in both local and PR modes), editing items transitively referenced/requested by an existing `autouse` fixture or `pytest_*` hook (resolving `@pytest.fixture(name=...)` registered names and tracking `request.getfixturevalue(...)`, failing closed to `(None, None)` on computed/dynamic fixture names or when a fixture with a dynamic `name=` is directly modified or transitively depends on modified items), renaming a `conftest.py` (scope change), or adding a new `conftest.py` that is unreadable/unparsable or defines `pytest_plugins`, `pytest_*` hooks, `autouse` fixtures, or structural statements — returns `(None, None)` (flagging all dependent tests in scope); newly added fixtures (in added or existing child `conftest.py` files) that override a parent `conftest.py` fixture are retained as modified and also checked against ancestor `autouse` fixtures / `pytest_*` hooks (returning `(None, None)` if reached), while unused non-overriding fixture additions and docstring-only edits to existing `autouse` fixtures remain filtered when docstring stripping is allowed. Removed and renamed `conftest.py` files match tests by their former (and destination) directory scopes
+- Signal is `(None, None)` — flag every depending test — whenever the change cannot be classified: neither revision parses, or the change includes a structural module-level edit (`pytest_plugins` edits/deletions, star imports, attribute/subscript/unpacking assignments, cross-symbol top-level statement reordering, or added/modified/deleted non-definition executable module-level statements such as plugin registration calls — including when one revision is unavailable and the other contains structural statements), which always returns `(None, None)` even alongside fixture edits. Other unattributed changes return `(None, None)` unconditionally when the base revision is unavailable or unparsable, and when the new revision is unavailable on a partial diff with missing diff content, uncovered deleted lines, or no modified fixtures or functions remaining (a new conftest revision that exists but fails to parse always returns `(None, None)`). AST-level comparison of top-level constants/classes, rebindings, and `import` / `from ... import` statements (including multi-line imports and removed `conftest.py` files) propagates changed or deleted bindings and referenced imports to referencing fixtures, and modified/removed `from ... import` re-exports to dependent fixtures (`modified_fixtures`), while ordinary (non-autouse, non-overriding) purely additive fixtures with standard blank lines and proven docstring-only or comment-only edits still return empty sets. On diff retrieval failure, structural checks (`pytest_plugins`, `autouse` fixtures, `pytest_*` hooks, and their transitive dependencies, structural module-level edits, or cross-symbol reordering) are evaluated on the parsed revision(s) first and return `(None, None)` when the new revision is unreadable/unparsable or structural changes cannot be ruled out; otherwise the non-structural diff-failure fallback flags every fixture and `from ... import` name of either revision plus any changed non-fixture bindings (returning `(None, None)` when both fallback sets are empty)
 
 ### Opaque conftest import narrowing:
+
 - When a conftest opaquely imports a changed file (e.g., `from module import *` or re-exports), the analyzer performs symbol-level narrowing before flagging all tests
-- Checks whether any fixture in the conftest actually calls a modified symbol
+- Checks whether any fixture in the conftest calls or references a modified symbol (including constants, classes, and attributes, in bodies, decorators, and default arguments)
 - Falls back to file-level flagging only when symbol-level analysis is inconclusive
 
 ### Symbol extraction from diffs:
+
 - Decorator lines are included in symbol line ranges, so marker-only changes (e.g., adding `@pytest.mark.polarion`) correctly map to the decorated function or class
 - Pure-deletion hunks extract deleted `def`/`class` names for symbol-level narrowing instead of triggering a conservative full-file fallback
 
+### AST behavioral-equivalence filtering:
+
+- Before a change is reported, the merge base and new versions are parsed and compared with `ast.dump(include_attributes=False)`, which drops line/column numbers
+- This applies at every level: whole modified files, top-level symbols, class members, and conftest fixtures/functions
+- Docstring-only, comment-only, blank-line-only and formatting-only edits are therefore filtered out as non-behavioral
+- Docstring stripping is decided once per file and is automatically disabled when either version of the changed file — or any dependent module (a marked test file depending on the changed file, or a file in its dependency tree) — references `__doc__`, `getdoc`, `get_docstring`, `doctest`, `pydoc`, `wraps`, or `update_wrapper` (aliased imports included); dependent-module runtime-docstring inspection runs lazily (only when a docstring actually changed in the modified file) and reads dependent modules (both changed and unchanged) at the pinned revision (the pinned `HEAD` commit SHA via `git show` in local mode, `pr_head_ref` via GitHub Contents API in PR mode), failing closed (disabling docstring stripping) if unreadable or unparsable, while comment-only and formatting-only edits remain filtered
+- When a runtime-observable module, class, or function docstring changes (with docstring stripping disabled), direct importers, self-modifying test files, and conftest pathways fall back to file-level tracking so consumers reading `__doc__`-derived values are not skipped
+- Decorators (including pytest markers), non-docstring string literals and any executable change remain behavioral
+- Falls back conservatively (nothing filtered) when either file version is unavailable or unparsable:
+  - the merge-base source (`_fetch_old_file_source`) — fetched via the GitHub Contents API in PR mode (`--repo`/`--pr`, including `--checkout`) without falling back to the local working tree, or via `git show` against the pinned merge-base commit SHA in local mode (`--base`)
+  - the new-version source (`_read_new_file_source`, plus both changed and unchanged dependent modules) — in PR mode (`--repo`/`--pr`, including `--checkout`), fetched via the GitHub Contents API at `pr_head_ref` (returning `None` / nothing filtered when `pr_head_ref` is missing or the fetch fails, without falling back to the local working tree); in local mode (`--base`), both `HEAD` (failing nonzero if `HEAD` cannot be resolved) and the merge base are resolved and pinned once to single commit SHAs used across discovery, diffs, and `git show <sha>:<path>` reads so both sides match a consistent commit range rather than uncommitted working-tree edits or concurrent ref updates
+- In PR mode, prefetched patches are verified against the PR head SHA and changed-file list used for source reads (and in `--checkout` mode, local checkout `HEAD` is verified against the pinned `pr_head_ref`), with three distinct mismatch outcomes:
+  - In `--checkout` mode, when local checkout `HEAD` differs from (or cannot be resolved against) the pinned `pr_head_ref`, `analyze_impact` raises `AnalyzerGitError` (`run_github_mode` exits nonzero)
+  - When a PR-head race occurs during patch prefetch, analysis retries once; if the race persists, it flags all marked tests unconditionally while preserving all observed rename scopes
+  - When the prefetched PR file list differs from the input `changed_files` list, analysis reconciles `changed_set`, falls back to file-level tracking across all pathways (including named conftest imports), and reports the reconciled sorted file set in `AnalysisResult.changed_files`
+- The duplicate-definition fallback applies at symbol level, for a file that already has other behavioral changes: names bound more than once in a module or class are never dropped. A file whose whole normalized module AST is identical is filtered at whole-file scope, before any symbol-level ambiguity check runs
+- Statement reordering stays conservative: top-level and class-member statements are compared only when shared statements keep their relative order and no unmatched executable statements exist (ignoring strippable leading docstrings and unmatched definitions proven effect-free — undecorated functions whose defaults and annotations are purely literal or bare-name expressions, with no calls, subscripts, attribute chains, `|` operators, or builtin shadowing; added assignments and decorated definitions stay conservative); otherwise every candidate name remains flagged
+- Binding tracking counts every way a scope name can be bound or mutated, so a name touched by more than one statement — or by any statement that is not a single plain definition — is treated as ambiguous and remains flagged: imports (including a star import, which makes the whole scope ambiguous), multi-target and unpacking assignments, augmented assignments, `del`, `for`/`with`/`except ... as` targets, `match` capture patterns (`as`, `*rest`, `**rest`), walrus expressions (`:=`), and assignments nested in a control-flow body (`if`/`for`/`while`/`with`/`try`/`except`/`match`). A nested function, class or lambda body is its own scope and never shadows the outer name; a comprehension target stays local, but a `:=` inside one binds in the enclosing scope. Definitions whose definition-time expressions (defaults, decorators, annotations, or class bases/body) reference a changed earlier binding also remain flagged
+- Class members are filtered *before* transitive expansion, so a docstring-only edit to a helper does not flag calling members
+
+### Deletion and unmapped-line attribution:
+
+- A changed new-file line that maps to no symbol is attributed, not treated as unattributed, under two distinct rules that both require a parsable base version:
+  - an added standalone comment is attributed whenever the base version is available and parses, even if docstrings are read at runtime (`__doc__`, etc.)
+  - a line in the new leading module docstring additionally requires docstring stripping to be enabled (not read at runtime by the changed file or dependent modules); when docstrings are in use, only this leading-docstring exemption is disabled while standalone comments remain attributed
+  - without a parsable base version, both stay conservatively flagged
+- Standalone comment lines are identified lexically with `tokenize`, so a `#` inside a multiline string literal or a runtime-read docstring is never mistaken for a comment. A module docstring sharing its line with another statement (e.g. `"""doc"""; setup()`) is not exempted, and for module-scope comments the exemption covers the added new-file line only: replacing a comment still leaves its deleted base line unattributed unless that base line sat inside a changed or behaviourally unchanged symbol, or in the base leading module docstring
+- A deleted line is attributed when the base version places it inside a symbol that also changed on the new side, or inside a symbol proven behaviorally unchanged (so the deleted line held only a docstring, comment or blank line) — this is how comments and docstrings beside a real edit stay attributed
+- A deleted module-level import whose bound names can be parsed is attributed: its names become removal symbols, so an import edit does not set `has_unattributed_changes`. A deleted star import, or an import line that cannot be parsed (e.g. unbalanced parentheses), stays unattributed. A deletion that maps to no changed new-file line, or whose base version is unavailable, also sets it
+- Pure-deletion diffs follow the same rules and also attribute lines of the base version's leading module docstring when docstrings may be stripped
+
 ### Safe-line heuristic:
-- Lines that do not map to any symbol are checked against a set of safe patterns before triggering a full-file fallback
-- Recognized safe patterns: `TYPE_CHECKING` guards, `__all__` assignments, closing parentheses/brackets, and import continuation lines
+
+- A changed new-file line outside every symbol is not silently dropped: comment and leading-module-docstring lines are attributed (see above), recognized safe patterns are reported as unattributed via `has_unattributed_changes`, and any other unmapped executable line falls back to file-level dependency tracking
+- Recognized safe patterns: blank lines, comment lines (when no base version is available), decorator lines (`@`), bare string-literal lines, a closing `)`, `if TYPE_CHECKING:` / `if typing.TYPE_CHECKING:` guards, `__all__` assignments, and import continuation lines (a trailing-comma identifier such as `TIMEOUT_2MIN,`) — generic closing brackets are *not* included
 
 **Note:** Infrastructure (utilities/, libs/) and conftest.py changes only trigger marked tests if they are actually imported/used by a marked test. Blanket rules that triggered on ANY infrastructure or conftest change have been removed to reduce false positives.
 
@@ -337,10 +376,12 @@ Shell wrapper for CI integration.
 
 ## GitHub API Integration
 
-When analyzing remote PRs (`--repo/--pr` without `--checkout`):
+When analyzing PRs (`--repo`/`--pr`, including `--checkout`):
 
 - Uses GitHub API to fetch PR file diffs instead of local git
-- Enables accurate fixture-level analysis without local checkout
+- Enables accurate fixture-level analysis without local checkout (when `--checkout` is omitted)
+- Fetches both merge-base (`_fetch_old_file_source`) and PR-head (`_read_new_file_source` at `pr_head_ref`, plus dependent modules) contents via the GitHub Contents API without falling back to the local working tree for the AST behavioral comparison (local `--base` mode reads both merge-base and `HEAD` via `git show`); these extra requests count toward API rate limits
+- A changed conftest is analysed once per run and memoized, so `_extract_modified_items_from_conftest` fetches each version at most once and reuses the same text for fixture discovery, the `pytest_plugins` check and the behavioral filter
 - Requires `GITHUB_TOKEN` for authentication and higher rate limits
 
 Example:
