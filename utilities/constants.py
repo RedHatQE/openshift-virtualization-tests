@@ -116,7 +116,6 @@ class ArchImages:
         Cdi = Cdi(QCOW2_IMG="cirros-qcow2.img")
 
     class ARM64:
-        BASE_CIRROS_NAME = "cirros-0.5.2-aarch64-disk"
         BASE_ALPINE_NAME = "alpine-aarch64-disk"
         BASE_VERSIONED_ALPINE_NAME = f"alpine-{ALPINE_VERSION}-aarch64-disk"
         Cirros = Cirros(
