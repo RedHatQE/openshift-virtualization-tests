@@ -4,7 +4,6 @@ import pytest
 from kubernetes.dynamic.exceptions import UnprocessibleEntityError
 from ocp_resources.data_import_cron import DataImportCron
 from ocp_resources.data_source import DataSource
-from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.infrastructure.golden_images.constants import (
@@ -12,12 +11,11 @@ from tests.infrastructure.golden_images.constants import (
     CUSTOM_DATA_SOURCE_NAME,
 )
 from tests.infrastructure.golden_images.update_boot_source.utils import (
-    get_image_version,
     wait_for_created_volume_from_data_import_cron,
+    wait_for_data_import_cron_tracks_image_stream,
     wait_for_existing_auto_update_data_import_crons,
 )
-from utilities.constants.architecture import MULTIARCH
-from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL, OS_FLAVOR_RHEL
+from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
 from utilities.constants.timeouts import (
     TIMEOUT_2MIN,
     TIMEOUT_5MIN,
@@ -36,29 +34,48 @@ LOGGER = logging.getLogger(__name__)
 pytestmark = [pytest.mark.post_upgrade, pytest.mark.arm64]
 
 
-def test_updated_rhel_image(golden_images_data_import_crons_scope_class, latest_rhel_release_versions_dict, subtests):
+def test_data_import_crons_track_image_streams(
+    admin_client,
+    golden_images_data_import_crons_scope_class,
+    golden_images_namespace,
+    subtests,
+):
     """
+    Verify the boot image delivery path from DataImportCron to DataSource.
+
+    Preconditions:
+        The golden images namespace contains the default DataImportCrons created by SSP,
+        including those importing RHEL images from OpenShift image streams.
+
+    Steps:
+        1. For each DataImportCron that imports from an OpenShift image stream, read the
+           digest of the image the DataImportCron last imported.
+        2. Read the current digest of the image stream the DataImportCron imports from.
+        3. Check that the DataImportCron reports its latest import as up to date,
+           confirming the import of the current digest completed successfully.
+
+    Expected:
+        The DataImportCron's imported image digest matches the image stream's current
+        digest, and the import of that digest completed successfully, so the managed
+        DataSource serves the current image.
+
     Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
-    Polarion: CNV-12414
     """
-    cpu_arch = py_config["cpu_arch"]
-    arch_suffix = f"-{cpu_arch}"
-    rhel_dics = [
+    image_stream_data_import_crons = [
         dic
         for dic in golden_images_data_import_crons_scope_class
-        if OS_FLAVOR_RHEL in dic.name.lower()
-        and (py_config.get("cluster_type") != MULTIARCH or dic.instance.spec.managedDataSource.endswith(arch_suffix))
+        if dic.instance.spec.template.spec.source.registry.imageStream
     ]
-    for rhel_dic in rhel_dics:
-        rhel_instance_dict = rhel_dic.instance
-        image_reference_version = get_image_version(
-            image=rhel_instance_dict.metadata.annotations.get("cdi.kubevirt.io/storage.import.imageStreamDockerRef")
-        )
-        with subtests.test(rhel_dic_name=rhel_dic.name, managed_data_source=rhel_instance_dict.spec.managedDataSource):
-            managed_data_source = rhel_instance_dict.spec.managedDataSource
-            assert managed_data_source, "spec.managedDataSource doesn't exists"
-            base_data_source = managed_data_source.removesuffix(arch_suffix)
-            assert latest_rhel_release_versions_dict[base_data_source] == image_reference_version
+    assert image_stream_data_import_crons, (
+        f"No DataImportCron with an image stream source found in {golden_images_namespace.name}"
+    )
+    for data_import_cron in image_stream_data_import_crons:
+        with subtests.test(data_import_cron_name=data_import_cron.name):
+            wait_for_data_import_cron_tracks_image_stream(
+                admin_client=admin_client,
+                namespace=golden_images_namespace,
+                data_import_cron=data_import_cron,
+            )
 
 
 class TestDataImportCronValidation:

@@ -1,4 +1,6 @@
 DATA_SOURCE_READY_FOR_CONSUMPTION_MESSAGE = "DataSource is ready to be consumed"
+DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION = "cdi.kubevirt.io/storage.import.imageStreamDockerRef"
+DATA_IMPORT_CRON_UP_TO_DATE_CONDITION = "UpToDate"
 CUSTOM_DATA_IMPORT_CRON_NAME = "custom-data-import-cron"
 CUSTOM_DATA_SOURCE_NAME = "custom-data-source"
 PVC_NOT_FOUND_ERROR = "PVC not found"
