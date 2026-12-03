@@ -16,7 +16,6 @@ pytestmark = [
 
 class TestJumboPodNetworkOnly:
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-9660")
     @pytest.mark.single_nic
     def test_jumbo_traffic_over_pod_network_separate_nodes(
         self,
@@ -24,6 +23,10 @@ class TestJumboPodNetworkOnly:
         running_vmb_jumbo_primary_interface_worker_2,
         cluster_network_mtu,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-4622 # <skip-jira-utils-check>
+        Polarion: CNV-9660
+        """
         assert_ping_successful(
             src_vm=running_vma_jumbo_primary_interface_worker_1,
             packet_size=cluster_network_mtu,
@@ -31,7 +34,6 @@ class TestJumboPodNetworkOnly:
         )
 
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-9671")
     @pytest.mark.single_nic
     def test_jumbo_traffic_over_pod_network_same_node(
         self,
@@ -39,6 +41,10 @@ class TestJumboPodNetworkOnly:
         running_vmc_jumbo_primary_interface_worker_1,
         cluster_network_mtu,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-4622 # <skip-jira-utils-check>
+        Polarion: CNV-9671
+        """
         assert_ping_successful(
             src_vm=running_vma_jumbo_primary_interface_worker_1,
             packet_size=cluster_network_mtu,
@@ -46,7 +52,6 @@ class TestJumboPodNetworkOnly:
         )
 
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-9672")
     @pytest.mark.single_nic
     def test_jumbo_negative_traffic_over_pod_network_with_oversized_traffic(
         self,
@@ -54,6 +59,10 @@ class TestJumboPodNetworkOnly:
         running_vmb_jumbo_primary_interface_worker_2,
         cluster_network_mtu,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-4622 # <skip-jira-utils-check>
+        Polarion: CNV-9672
+        """
         dst_ip = get_destination_ip_address(destination_vm=running_vmb_jumbo_primary_interface_worker_2)
         assert_no_ping(
             src_vm=running_vma_jumbo_primary_interface_worker_1,
@@ -64,7 +73,6 @@ class TestJumboPodNetworkOnly:
 
 class TestJumboPodNetworkAndSecondary:
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-9663")
     def test_jumbo_traffic_over_pod_network_while_secondary_traffic_flows(
         self,
         running_vmd_jumbo_primary_interface_and_secondary_interface,
@@ -72,6 +80,10 @@ class TestJumboPodNetworkAndSecondary:
         cluster_network_mtu,
         ping_over_secondary,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-4622 # <skip-jira-utils-check>
+        Polarion: CNV-9663
+        """
         assert_ping_successful(
             src_vm=running_vmd_jumbo_primary_interface_and_secondary_interface,
             packet_size=cluster_network_mtu,

@@ -27,11 +27,14 @@ def network_daemonset_deployment_resources(admin_client, hco_namespace):
     ]
 
 
-@pytest.mark.polarion("CNV-8255")
 @pytest.mark.single_nic
 def test_desired_number_of_cnao_pods_on_sno_cluster(
     network_daemonset_deployment_resources,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-12210 # <skip-jira-utils-check>
+    Polarion: CNV-8255
+    """
     desired_num_pods = 1
     invalid_resources = defaultdict(list)
     for resource in network_daemonset_deployment_resources:
