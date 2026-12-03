@@ -102,10 +102,15 @@ reviews:
         When an `STP:` link is present and linked-repo analysis finds missing or misaligned
         scenarios, you MUST post an INLINE review comment on the `STP:` line (or the module
         docstring when the STP line is unchanged) containing:
-        - **STP coverage: X/Y scenarios**
-        - A table of each STP scenario → covered / missing / misaligned / deleted
-        - CRITICAL severity for missing P0 scenarios without documented exclusion in the PR
-          description (justification + follow-up Jira link per scenario)
+        - **STP coverage: X/Y scenarios** (informational; partial X is expected during
+          incremental delivery)
+        - A table of each STP scenario → covered / on merge base / deferred (tracking Jira) /
+          excluded / misaligned / deleted
+        - CRITICAL severity for missing P0 scenarios without a documented exception in the PR
+          description: per-scenario exclusion (justification + follow-up Jira), or incremental
+          delivery (listed scenarios in this PR plus tracking Jira (epic or umbrella ticket)
+          for remaining in-repo scenarios per AGENTS.md). Do not flag P0 gaps covered by
+          documented incremental delivery.
         Do NOT report STP coverage gaps only in PR conversation chat.
 
         ## STP alignment on modification and deletion
@@ -280,6 +285,9 @@ reviews:
       - name: "PR Template Sections"
         mode: error
         instructions: |
+          Pre-merge summary: list all five custom checks by exact name with PASS or FAIL and
+          one concrete reason each; never only "pre-merge checks failing".
+
           Check the current PR description (the actual, live PR body — not a cached or
           per-file view of it) for required sections from `.github/pull_request_template.md`.
           Required sections (must be present, even if empty):
@@ -336,6 +344,17 @@ reviews:
       - name: "STP scenario coverage"
         mode: error
         instructions: |
+          PR description only — chat/review-thread incremental claims do not count.
+          **Incremental delivery (including first scenario only):** PASS when the PR delivers
+          one or more in-repo STP scenarios in this diff and the PR description (1) names each
+          scenario implemented here and (2) links the tracking Jira (epic or umbrella ticket)
+          for every other in-repo scenario not yet covered (AGENTS.md). Uncovered scenarios
+          alone — any count, any priority including P0 — are never FAIL when (1) and (2) are
+          present. On FAIL, name this check, tabulate scenarios,
+          and cite missing PR-description fields (scenario list, tracking Jira, exclusion).
+          Keep FAIL
+          if the author fixes only in chat; require a PR-body update before passing.
+
           Apply when this PR adds, modifies, or deletes `test_*.py` under `tests/` that
           reference an `STP:`, `Jira:`, or `RFE:` URL in a module,
           class, or test docstring. SKIP `utilities/unittests/`.
@@ -350,9 +369,10 @@ reviews:
           referenced STP and compare its test scenarios to STD/test declarations in the PR diff.
 
           *New/existing tests:*
-          PASS if every STP scenario has a corresponding STD/test declaration in the PR (or
-          existing file), OR the PR description documents intentional exclusion with a
-          follow-up Jira link per excluded scenario.
+          PASS if each in-repo scenario is in this PR, on the merge base, excluded with per-scenario
+          Jira, or deferred under documented incremental delivery as above. FAIL for misalignment
+          in changed tests or missing PR-description documentation — not for scenarios planned
+          in later incremental PRs.
           For every new or changed STP-linked test, also verify that:
           1. `Preconditions:`, `Steps:`, and `Expected:` docstring sections match the
              referenced STP scenario.
@@ -383,8 +403,9 @@ reviews:
              included in the PR description.
           FAIL if deleted without documented justification.
 
-          FAIL with a table: scenario summary | STP tier/priority | status (covered/missing/misaligned/deleted).
-          List every missing, misaligned, or unjustified-deleted scenario explicitly.
+          On FAIL only (misalignment, unjustified deletion, or missing PR-description fields for
+          deferral/exclusion): tabulate scenario summary | STP tier/priority | status. Do not FAIL
+          solely because scenarios are missing or deferred under documented incremental delivery.
 
           **When only `Jira:` or `RFE:` is present** (no STP) — traceability preservation only:
 
@@ -631,36 +652,25 @@ knowledge_base:
       instructions: |
         STPs under stps/<sig>/ define scenarios and acceptance criteria.
 
-        STRICT ENFORCEMENT (STD and test implementation PRs):
-        - CRITICAL: Every STD PR MUST cover ALL STP scenarios, except
-          explicitly excluded ones with justification and follow-up
-          Jira link. Missing scenarios block merge.
-        - CRITICAL: Every new product test under `tests/` MUST contain exact
-          `STP: <URL>` in its own function/method docstring when an STP exists, or
-          `Jira: <issue URL>` only when none exists (Jira/RFE issue, not a support case).
-          Search this repository before accepting the Jira fallback. Inherited module/class
-          links do not count. Jira lines also require `# <skip-jira-utils-check>` inline.
-        - CRITICAL: Each docstring-only STD test under `tests/` MUST directly
-          declare `@pytest.mark.manual` and have effective `__test__ = False`.
-          Manual classifies but does not suppress collection. Remove both when automated.
-          Other planned Phase 1 markers remain in docstrings until automation.
-        - HIGH: STD preconditions, steps, and expected results MUST
-          align with the STP scenario description.
-        - HIGH: Intentionally excluded STP scenarios require PR
-          description justification with a follow-up Jira link.
-        - HIGH: Every STP feature scenario needs a corresponding STD.
-          Exempt: regression scenarios excluded from the STP table,
-          and scenarios inherited from a parent STP via child-STP.
-        - HIGH: STP negative/edge-case scenarios MUST have tests.
-        - HIGH: Modified tests referencing an STP must keep docstring
-          and test body aligned with the STP scenario. Flag drift.
-        - HIGH: Deleted STP/Jira/RFE-linked tests require PR
-          justification. If scenario is still valid, include a
-          follow-up Jira link. Unjustified deletion blocks merge.
-        - Jira/RFE-only tests skip STP comparison but must retain
-          traceability links on modification, and justify deletion.
-          Historical labels and inherited links remain valid for legacy retention.
-        - Partial coverage without justification blocks merge.
+        STD/test PRs — strict:
+        - CRITICAL: Deferred scenarios require a PR-body scenario list and tracking Jira (epic
+          or umbrella ticket) per AGENTS.md incremental delivery, or per-scenario exclusion Jira.
+          Missing that docs
+          blocks merge; uncovered counts alone do not.
+        - CRITICAL: New `tests/` cases need exact `STP: <URL>` per function/method when an STP
+          exists; else `Jira: <URL>` with `# <skip-jira-utils-check>` after searching design-docs.
+          Inherited module/class links do not count.
+        - CRITICAL: Docstring-only STD placeholders need `@pytest.mark.manual` and effective
+          `__test__ = False` until automated.
+        - HIGH: STD Preconditions/Steps/Expected match the STP scenario; STP-linked edits must
+          keep docstring and body aligned.
+        - HIGH: Exclusions need PR justification + follow-up Jira. Each in-repo STP scenario
+          needs STD/test unless STP-table regression skip, parent STP inheritance, or deferral
+          under incremental delivery (above). Same deferral for negative/edge cases.
+        - HIGH: Deleting STP/Jira/RFE-linked tests needs PR justification; follow-up Jira if the
+          scenario remains valid.
+        - Jira/RFE-only: skip STP tables; retain links on edit; justify deletion. Legacy
+          inherited labels remain valid.
 
   # Enable code guidelines enforcement from AGENTS.md (single source of truth)
   code_guidelines:
