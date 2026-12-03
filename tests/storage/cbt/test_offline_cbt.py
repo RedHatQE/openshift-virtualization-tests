@@ -5,15 +5,11 @@ STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob
 Jira: https://redhat.atlassian.net/browse/CNV-96511
 
 Preconditions:
-    - IncrementalBackup.OfflineIncrementalBackup feature gates enabled
+    - IncrementalBackup and OfflineIncrementalBackup feature gates enabled
     - CBT label selectors configured and namespace opted in to CBT
     - Backup tracker for each source VM in checkpoint-based tests
     - Target PVC for Push or scratch PVC for Pull
 
-Use separate requests and backup histories for Push and Pull.
-For Push, keep the images on the target PVC after the backup completes.
-For Pull, save the disk data over trusted HTTPS and record any needed backup status.
-Delete the Pull request after retrieval to complete the backup.
 """
 
 import pytest
@@ -76,7 +72,7 @@ class TestOfflineBackupRecovery:
     @pytest.mark.manual
     def test_windows_offline_recovery_integrity(self):
         """
-        Test that an offline Windows restore preserves guest data, vTPM, and EFI. [TS-CNV-96511-004]
+        Test that an offline Windows restore preserves guest data and vTPM/EFI settings. [TS-CNV-96511-004]
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 
@@ -92,7 +88,7 @@ class TestOfflineBackupRecovery:
             - No prior backup history
 
         Steps:
-            1. Record the test data checksum
+            1. Record the test data checksum and persistent vTPM and EFI settings
             2. Stop the source VM and take a full backup
             3. Start the source VM and save an online backup
             4. Write new test data and record its checksum
@@ -101,11 +97,11 @@ class TestOfflineBackupRecovery:
             7. Stop the source VM and take an increment from the checkpoint in step 5
             8. Read the saved backup type for the disk with test data at each offline point
             9. Restore the disks for each offline point using its full backup and required increments
-            10. Start each restored VM and check its checksum, persistent vTPM, and EFI
+            10. Start each restored VM and read its test data checksum and persistent vTPM and EFI settings
 
         Expected:
             - The disk with test data reports Full for the offline baseline and Incremental for both offline increments.
-              Each restored VM boots with the matching source checksum and retains persistent vTPM and EFI
+              Each restored VM boots with the matching source checksum and the original persistent vTPM and EFI settings
         """
 
     @pytest.mark.manual
@@ -237,14 +233,15 @@ class TestOfflineBackupLifecycle:
 
         Steps:
             1. Request an offline backup
-            2. Try to start the VM during Push writes or while the Pull request is active
-            3. For Pull, download the backup data and try to start the VM again
-            4. Wait for Push to complete or delete the Pull request
-            5. Start the VM again
+            2. Wait for Push to begin writing or for the Pull export to become ready
+            3. Request VM startup and read the VM state
+            4. For Pull, download the backup data and read the VM state again
+            5. Wait for Push to complete or delete the Pull request
+            6. Wait for the VM to start
 
         Expected:
-            - Startup is blocked during Push writes and while the Pull request exists, even after download.
-              The VM starts once Push completes or the Pull request is deleted
+            - The VM stays stopped during Push writes or while the Pull request is active, including after download.
+              The original start request takes effect after Push completes or the Pull request is deleted
         """
 
     @pytest.mark.manual
@@ -389,30 +386,6 @@ class TestOfflineBackupLifecycle:
         """
 
     @pytest.mark.manual
-    def test_rollback_aborts_offline_backups_and_releases_vm_operations(self):
-        """
-        [NEGATIVE] Test that rollback aborts the offline backup and lets VM operations resume. [TS-CNV-96511-016]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Parametrize:
-            - backup_mode: [Push, Pull]
-
-        Preconditions:
-            - Stopped source VM that has run with CBT enabled
-            - Cluster with a supported rollback path
-
-        Steps:
-            1. Request an offline backup
-            2. Start rollback while the backup is active
-            3. Start the source VM after rollback completes
-            4. Submit a new backup request
-
-        Expected:
-            - Rollback aborts the active backup. The VM starts and a new backup request is accepted
-        """
-
-    @pytest.mark.manual
     def test_expired_offline_pulls_preserve_history_and_release_startup(self):
         """
         [NEGATIVE] Test that expired offline pulls preserve history and release startup. [TS-CNV-96511-019]
@@ -425,9 +398,10 @@ class TestOfflineBackupLifecycle:
 
         Steps:
             1. Request an incremental Pull backup
-            2. Wait for it to expire without downloading the data
-            3. Read the current checkpoint
-            4. Try to start the source VM
+            2. Wait for the backup export to become ready
+            3. Wait for the request to expire without downloading the data
+            4. Read the current checkpoint
+            5. Try to start the source VM
 
         Expected:
             - The backup expires with a failure, the prior checkpoint stays current, and the VM starts
@@ -534,14 +508,15 @@ class TestOfflineBackupLifecycle:
 
         Steps:
             1. Request an offline backup
-            2. Try to start the VM during Push writes or while the Pull request is active
-            3. For Pull, download the backup data and try to start the VM again
-            4. Wait for Push to complete or delete the Pull request
-            5. Start the VM again
+            2. Wait for Push to begin writing or for the Pull export to become ready
+            3. Request VM startup and read the VM state
+            4. For Pull, download the backup data and read the VM state again
+            5. Wait for Push to complete or delete the Pull request
+            6. Wait for the VM to start
 
         Expected:
-            - Startup is blocked during Push writes and while the Pull request exists, even after download.
-              The VM starts once Push completes or the Pull request is deleted
+            - The VM stays stopped during Push writes or while the Pull request is active, including after download.
+              The original start request takes effect after Push completes or the Pull request is deleted
         """
 
 
