@@ -54,6 +54,11 @@ def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nod
                 f"Custom Resource {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} already exists, deleting it"
             )
             hostpath_provisioner_scope_module.clean_up()
+            if hostpath_provisioner_scope_module.exists:
+                raise TimeoutExpiredError(
+                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} clean_up() failed, "
+                    "the HPP Custom Resource still exists"
+                )
             verify_hpp_cr_deleted_successfully(
                 hco_namespace=hco_namespace,
                 schedulable_nodes=schedulable_nodes,
@@ -75,20 +80,21 @@ def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nod
                         "cannot restore the original HPP Custom Resource"
                     )
                 existing_cr = recreated_hpp_cr.exists
-            if not existing_cr:
-                recreated_hpp_cr.yaml_file = yaml_object
-                recreated_hpp_cr.deploy()
-                verify_hpp_cr_installed_successfully(
-                    hco_namespace=hco_namespace,
-                    schedulable_nodes=schedulable_nodes,
-                    admin_client=admin_client,
-                    hpp_custom_resource=recreated_hpp_cr,
+            if existing_cr:
+                # clean_up() failed before the CR was deleted; fail instead of silently keeping
+                # the existing resource, as the tests expect the HPP CR to be gone.
+                raise TimeoutExpiredError(
+                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} clean_up() failed, "
+                    "the HPP Custom Resource still exists"
                 )
-            else:
-                # clean_up() failed before the CR was deleted; the original is still in place.
-                LOGGER.warning(
-                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} was not deleted, keeping the existing resource"
-                )
+            recreated_hpp_cr.yaml_file = yaml_object
+            recreated_hpp_cr.deploy()
+            verify_hpp_cr_installed_successfully(
+                hco_namespace=hco_namespace,
+                schedulable_nodes=schedulable_nodes,
+                admin_client=admin_client,
+                hpp_custom_resource=recreated_hpp_cr,
+            )
     else:
         yield
 
