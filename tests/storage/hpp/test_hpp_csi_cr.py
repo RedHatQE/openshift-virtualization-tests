@@ -15,6 +15,7 @@ from timeout_sampler import TimeoutExpiredError
 from tests.storage.hpp.utils import (
     check_disk_count_in_vm_and_image_location,
     cirros_dv_on_hpp,
+    clean_up_hpp_pool_resources,
     is_hpp_cr_with_pvc_template,
     verify_hpp_cr_deleted_successfully,
     verify_hpp_cr_installed_successfully,
@@ -37,59 +38,83 @@ pytestmark = pytest.mark.hpp
 
 @pytest.fixture(scope="module")
 def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nodes, hostpath_provisioner_scope_module):
-    if hostpath_provisioner_scope_module.exists:
-        yaml_object = io.StringIO(yaml.dump(hostpath_provisioner_scope_module.instance.to_dict()))
-        is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hostpath_provisioner_scope_module)
-        # Restore the original HPP CR even if setup fails after the deletion, otherwise the
-        # cluster is left without a hostpath provisioner for all subsequent tests.
-        try:
-            LOGGER.warning(
-                f"Custom Resource {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} already exists, deleting it"
+    """
+    Delete the pre-existing HPP CR before the module tests and restore it when they finish.
+
+    Yields:
+        bool | None: True when the deleted CR used pvcTemplate storage pools, False when it did not,
+            or None when there was no CR to delete.
+    """
+    if not hostpath_provisioner_scope_module.exists:
+        yield None
+        return
+
+    yaml_object = io.StringIO(yaml.dump(hostpath_provisioner_scope_module.instance.to_dict()))
+    is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hostpath_provisioner_scope_module)
+    # Restore the original HPP CR even if setup fails after the deletion, otherwise the
+    # cluster is left without a hostpath provisioner for all subsequent tests.
+    try:
+        LOGGER.warning(f"Custom Resource {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} already exists, deleting it")
+        hostpath_provisioner_scope_module.clean_up()
+        if hostpath_provisioner_scope_module.exists:
+            raise TimeoutExpiredError(
+                f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} clean_up() failed, "
+                "the HPP Custom Resource still exists"
             )
-            hostpath_provisioner_scope_module.clean_up()
-            if hostpath_provisioner_scope_module.exists:
+        yield is_cr_with_pvc_template
+    finally:
+        LOGGER.info(f"Recreating the original {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} Custom Resource")
+        recreated_hpp_cr = HostPathProvisioner(name=HostPathProvisioner.Name.HOSTPATH_PROVISIONER, client=admin_client)
+        existing_cr = recreated_hpp_cr.exists
+        if existing_cr and existing_cr.metadata.get("deletionTimestamp"):
+            # Deletion was accepted but did not complete; let it finish before recreating.
+            if not recreated_hpp_cr.wait_deleted():
                 raise TimeoutExpiredError(
-                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} clean_up() failed, "
-                    "the HPP Custom Resource still exists"
+                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} did not finish deleting, "
+                    "cannot restore the original HPP Custom Resource"
                 )
-            verify_hpp_cr_deleted_successfully(
-                hco_namespace=hco_namespace,
-                schedulable_nodes=schedulable_nodes,
-                admin_client=admin_client,
-                is_hpp_cr_with_pvc_template=is_cr_with_pvc_template,
-            )
-            yield
-        finally:
-            LOGGER.info(f"Recreating the original {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} Custom Resource")
-            recreated_hpp_cr = HostPathProvisioner(
-                name=HostPathProvisioner.Name.HOSTPATH_PROVISIONER, client=admin_client
-            )
             existing_cr = recreated_hpp_cr.exists
-            if existing_cr and existing_cr.metadata.get("deletionTimestamp"):
-                # Deletion was accepted but did not complete; let it finish before recreating.
-                if not recreated_hpp_cr.wait_deleted():
-                    raise TimeoutExpiredError(
-                        f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} did not finish deleting, "
-                        "cannot restore the original HPP Custom Resource"
-                    )
-                existing_cr = recreated_hpp_cr.exists
-            if existing_cr:
-                # clean_up() failed before the CR was deleted; fail instead of silently keeping
-                # the existing resource, as the tests expect the HPP CR to be gone.
-                raise TimeoutExpiredError(
-                    f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} clean_up() failed, "
-                    "the HPP Custom Resource still exists"
-                )
-            recreated_hpp_cr.yaml_file = yaml_object
-            recreated_hpp_cr.deploy()
-            verify_hpp_cr_installed_successfully(
-                hco_namespace=hco_namespace,
-                schedulable_nodes=schedulable_nodes,
-                admin_client=admin_client,
-                hpp_custom_resource=recreated_hpp_cr,
+        if existing_cr:
+            # clean_up() failed before the CR was deleted; fail instead of silently keeping
+            # the existing resource, as the tests expect the HPP CR to be gone.
+            raise TimeoutExpiredError(
+                f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} clean_up() failed, "
+                "the HPP Custom Resource still exists"
             )
-    else:
-        yield
+        recreated_hpp_cr.yaml_file = yaml_object
+        recreated_hpp_cr.deploy()
+        # Confirm the restoration brought the original hostpath provisioner back.
+        verify_hpp_cr_installed_successfully(
+            hco_namespace=hco_namespace,
+            schedulable_nodes=schedulable_nodes,
+            admin_client=admin_client,
+            hpp_custom_resource=recreated_hpp_cr,
+        )
+
+
+@pytest.fixture(scope="module")
+def verified_deleted_hostpath_provisioner_cr(
+    deteled_hostpath_provisioner_cr, admin_client, hco_namespace, schedulable_nodes
+):
+    """Wait for the deleted HPP CR workloads to be gone and its pool PVCs to stay Bound."""
+    if deteled_hostpath_provisioner_cr is not None:
+        verify_hpp_cr_deleted_successfully(
+            hco_namespace=hco_namespace,
+            schedulable_nodes=schedulable_nodes,
+            admin_client=admin_client,
+            is_hpp_cr_with_pvc_template=deteled_hostpath_provisioner_cr,
+        )
+    yield
+
+
+@pytest.fixture(scope="module")
+def cleaned_up_hpp_pool_resources(
+    verified_deleted_hostpath_provisioner_cr, deteled_hostpath_provisioner_cr, admin_client, hco_namespace
+):
+    """Delete the HPP pool resources left behind by the original pvcTemplate CR."""
+    if deteled_hostpath_provisioner_cr:
+        clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
+    yield
 
 
 @pytest.fixture()
@@ -98,7 +123,7 @@ def hpp_csi_custom_resource(
     admin_client,
     schedulable_nodes,
     hco_namespace,
-    deteled_hostpath_provisioner_cr,
+    cleaned_up_hpp_pool_resources,
 ):
     """
     Creates HPP CSI Custom resource from yaml
@@ -123,6 +148,8 @@ def hpp_csi_custom_resource(
         admin_client=admin_client,
         is_hpp_cr_with_pvc_template=is_cr_with_pvc_template,
     )
+    if is_cr_with_pvc_template:
+        clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
 
 
 @pytest.fixture(scope="module")

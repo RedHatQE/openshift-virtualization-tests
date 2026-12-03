@@ -260,10 +260,20 @@ def verify_hpp_cr_deleted_successfully(
             schedulable_nodes=schedulable_nodes,
             hco_namespace=hco_namespace,
         )
-        # Delete PVCs to cleanup the cluster
-        delete_hpp_pool_pvcs(hco_namespace=hco_namespace)
-        # Delete the Released PVs to cleanup the cluster
-        delete_hpp_pool_pvs(admin_client=admin_client)
+
+
+def clean_up_hpp_pool_resources(admin_client: DynamicClient, hco_namespace):
+    """
+    Delete the HPP pool PVCs and their Released PVs left behind after a pvcTemplate CR is deleted.
+
+    This is a destructive operation: it removes the storage resources created for the HPP pool.
+
+    Args:
+        admin_client (DynamicClient): Cluster client used to look up the PVs.
+        hco_namespace: Namespace holding the HPP pool PVCs.
+    """
+    delete_hpp_pool_pvcs(hco_namespace=hco_namespace)
+    delete_hpp_pool_pvs(admin_client=admin_client)
 
 
 def check_disk_count_in_vm_and_image_location(vm, dv, hpp_csi_storage_class, admin_client):
