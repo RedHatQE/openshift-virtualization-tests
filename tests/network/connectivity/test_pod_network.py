@@ -79,8 +79,8 @@ def cloud_init_ipv6_network_data(ipv6_primary_interface_cloud_init_data):
 @pytest.mark.parametrize(
     "pod_network_nic_model",
     [
-        pytest.param("virtio", marks=[pytest.mark.s390x, pytest.mark.polarion("CNV-16553")], id="#virtio#"),
-        pytest.param("e1000e", marks=[pytest.mark.polarion("CNV-16554")], id="#e1000e#"),
+        pytest.param("virtio", marks=[pytest.mark.s390x], id="#virtio#"),
+        pytest.param("e1000e", id="#e1000e#"),
     ],
     indirect=True,
     scope="module",
@@ -91,14 +91,12 @@ def cloud_init_ipv6_network_data(ipv6_primary_interface_cloud_init_data):
         pytest.param(
             IPV4_STR,
             marks=[
-                pytest.mark.polarion("CNV-2332"),
                 pytest.mark.ipv4,
             ],
         ),
         pytest.param(
             IPV6_STR,
             marks=[
-                pytest.mark.polarion("CNV-11845"),
                 pytest.mark.ipv6,
             ],
         ),
@@ -117,6 +115,12 @@ def test_connectivity_over_pod_network(
     namespace,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-4761 # <skip-jira-utils-check>
+    Polarion: CNV-16553
+    Polarion: CNV-16554
+    Polarion: CNV-2332
+    Polarion: CNV-11845
+
     Check connectivity
     """
     dst_ip = get_ip_from_vm_or_virt_handler_pod(family=ip_family, vm=pod_net_running_vmb)

@@ -13,7 +13,6 @@ from utilities.network import assert_ping_successful
 class TestConnectivityLinuxBridge:
     @pytest.mark.gating
     @pytest.mark.post_upgrade
-    @pytest.mark.polarion("CNV-11122")
     def test_linux_bridge(
         self,
         subtests,
@@ -21,7 +20,12 @@ class TestConnectivityLinuxBridge:
         vm_linux_bridge_attached_vma_source,
         vm_linux_bridge_attached_vmb_destination,
     ):
-        """Verify the Linux bridge interface connectivity while the pod network connectivity is preserved"""
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-11122
+
+        Verify the Linux bridge interface connectivity while the pod network connectivity is preserved
+        """
         for iface_name in ["default", nad_linux_bridge.name]:
             iface = lookup_iface_status(vm=vm_linux_bridge_attached_vmb_destination, iface_name=iface_name)
             for ip in filter_link_local_addresses(ip_addresses=iface.ipAddresses):
@@ -32,7 +36,6 @@ class TestConnectivityLinuxBridge:
                     )
 
     @pytest.mark.post_upgrade
-    @pytest.mark.polarion("CNV-11123")
     @pytest.mark.ipv4
     @pytest.mark.s390x
     def test_positive_vlan_linux_bridge(
@@ -41,6 +44,10 @@ class TestConnectivityLinuxBridge:
         vm_linux_bridge_attached_vma_source,
         vm_linux_bridge_attached_vmb_destination,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-11123
+        """
         assert_ping_successful(
             src_vm=vm_linux_bridge_attached_vma_source,
             dst_ip=lookup_iface_status_ip(
@@ -50,7 +57,6 @@ class TestConnectivityLinuxBridge:
             ),
         )
 
-    @pytest.mark.polarion("CNV-11131")
     @pytest.mark.ipv4
     @pytest.mark.s390x
     def test_negative_vlan_linux_bridge(
@@ -59,6 +65,10 @@ class TestConnectivityLinuxBridge:
         vm_linux_bridge_attached_vma_source,
         vm_linux_bridge_attached_vmb_destination,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-11131
+        """
         assert_no_ping(
             src_vm=vm_linux_bridge_attached_vma_source,
             dst_ip=lookup_iface_status_ip(
