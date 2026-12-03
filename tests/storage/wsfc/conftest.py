@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
 from ocp_resources.datavolume import DataVolume
@@ -33,7 +34,7 @@ from utilities.constants.images import OS_FLAVOR_WINDOWS
 from utilities.constants.storage import HOTPLUG_DISK_SCSI_BUS
 from utilities.constants.timeouts import TIMEOUT_30MIN
 from utilities.constants.virt import DV_DISK, ES_NONE
-from utilities.infra import get_node_selector_dict, get_nodes_with_label
+from utilities.infra import get_node_selector_dict, get_nodes_with_label, unique_name
 from utilities.storage import data_volume_template_with_source_ref_dict
 from utilities.virt import (
     VirtualMachineForTests,
@@ -49,6 +50,9 @@ if TYPE_CHECKING:
     from ocp_resources.namespace import Namespace
     from ocp_resources.node import Node
     from ocp_resources.pod import Pod
+
+
+LOGGER = getLogger(name=__name__)
 
 
 @fixture
@@ -80,19 +84,18 @@ def shared_iscsi_luns(
     with ExitStack() as stack:
         claims = []
         for name, size in SHARED_LUNS.items():
-            claims.append(
-                stack.enter_context(
-                    cm=PersistentVolumeClaim(
-                        name=name,
-                        namespace=namespace.name,
-                        client=unprivileged_client,
-                        storage_class=storage_class.name,
-                        accessmodes=PersistentVolumeClaim.AccessMode.RWX,
-                        volume_mode=PersistentVolumeClaim.VolumeMode.BLOCK,
-                        size=size,
-                    )
-                )
+            claim = PersistentVolumeClaim(
+                name=unique_name(name=name),
+                namespace=namespace.name,
+                client=unprivileged_client,
+                storage_class=storage_class.name,
+                accessmodes=PersistentVolumeClaim.AccessMode.RWX,
+                volume_mode=PersistentVolumeClaim.VolumeMode.BLOCK,
+                size=size,
             )
+            LOGGER.info(f"Creating shared iSCSI PVC {claim.name} ({size}) in {namespace.name}")
+            claims.append(stack.enter_context(cm=claim))
+            LOGGER.info(f"Created shared iSCSI PVC {claim.name}")
         yield claims
 
 
@@ -157,10 +160,10 @@ def created_shared_iscsi_vms(
                     },
                 },
             }
+            LOGGER.info(f"Creating Windows Server {version} VM with prefix {name} on {worker.hostname}")
             vm = stack.enter_context(
                 cm=VirtualMachineForTests(
                     name=name,
-                    generate_unique_name=False,
                     namespace=namespace.name,
                     client=admin_client,
                     body=body,
@@ -175,6 +178,7 @@ def created_shared_iscsi_vms(
                     vm_preference=VirtualMachineClusterPreference(client=admin_client, name=preference),
                 )
             )
+            LOGGER.info(f"Created Windows VM {vm.name}")
             vms.append(vm)
         yield vms
 
@@ -183,6 +187,7 @@ def created_shared_iscsi_vms(
 def started_shared_iscsi_vms(created_shared_iscsi_vms: list[VirtualMachineForTests]) -> list[VirtualMachineForTests]:
     """Request startup for the Windows VMs."""
     for vm in created_shared_iscsi_vms:
+        LOGGER.info(f"Starting Windows VM {vm.name}")
         vm.start()
     return created_shared_iscsi_vms
 
@@ -195,6 +200,7 @@ def shared_iscsi_vms_with_ready_boot_disks(
     for vm in started_shared_iscsi_vms:
         assert_vm_not_error_status(vm=vm)
         boot_disk = vm.instance.spec.dataVolumeTemplates[0]
+        LOGGER.info(f"Waiting for boot DataVolume {boot_disk.metadata.name} for VM {vm.name}")
         DataVolume(client=vm.client, namespace=vm.namespace, name=boot_disk.metadata.name).wait_for_dv_success(
             timeout=TIMEOUT_30MIN
         )
@@ -207,5 +213,7 @@ def running_shared_iscsi_vms(
 ) -> list[VirtualMachineForTests]:
     """Wait for the Windows VMIs to be running with interfaces ready."""
     for vm in shared_iscsi_vms_with_ready_boot_disks:
+        LOGGER.info(f"Waiting for Windows VM {vm.name} to be running with interfaces ready")
         wait_for_running_vm(vm=vm, check_ssh_connectivity=False)
+        LOGGER.info(f"Windows VM {vm.name} is running with interfaces ready")
     return shared_iscsi_vms_with_ready_boot_disks

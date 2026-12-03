@@ -152,6 +152,9 @@ def verify_vm_lun_multipath(
 
 def windows_lun_ids(vm: VirtualMachineForTests, expected_version: str, lun_sizes: dict[str, int]) -> dict[str, str]:
     """Verify the Windows version and return each shared LUN's guest identity by size."""
+    assert len(set(lun_sizes.values())) == len(lun_sizes), (
+        f"{vm.name}: shared LUN sizes must be distinct for disk matching, got {lun_sizes}"
+    )
     output = run_ssh_commands(
         host=vm.ssh_exec,
         commands=list(WINDOWS_INVENTORY_COMMAND),
