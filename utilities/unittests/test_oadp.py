@@ -276,6 +276,30 @@ class TestVeleroBackup:
         # 2. Ensure super().__exit__ was called
         mock_backup_exit.assert_called_once_with(None, None, None)
 
+    @patch("utilities.oadp.unique_name")
+    @patch("utilities.oadp.Backup.__init__")
+    @patch("utilities.oadp.Backup.to_dict")
+    def test_velero_backup_to_dict_sets_include_cluster_resources(
+        self, mock_backup_to_dict, mock_backup_init, mock_unique_name
+    ):
+        """VeleroBackup.to_dict injects includeClusterResources when requested."""
+        mock_backup_init.return_value = None
+        mock_unique_name.return_value = "test-backup-unique"
+
+        backup = VeleroBackup(
+            name="test-backup",
+            client=MagicMock(),
+            include_cluster_resources=True,
+        )
+        backup.res = {"spec": {}}
+
+        backup.to_dict()
+
+        mock_backup_to_dict.assert_called_once()
+        assert backup.res["spec"]["includeClusterResources"] is True, (
+            "Expected includeClusterResources=True on the Backup spec when requested"
+        )
+
 
 class TestCreateRhelVm:
     """Test cases for create_rhel_vm context manager"""
@@ -690,6 +714,30 @@ class TestVeleroRestore:
 
         # 2. Ensure super().__exit__ was called
         mock_restore_exit.assert_called_once_with(None, None, None)
+
+    @patch("utilities.oadp.unique_name")
+    @patch("utilities.oadp.Restore.__init__")
+    @patch("utilities.oadp.Restore.to_dict")
+    def test_velero_restore_to_dict_sets_include_cluster_resources(
+        self, mock_restore_to_dict, mock_restore_init, mock_unique_name
+    ):
+        """VeleroRestore.to_dict injects includeClusterResources when requested."""
+        mock_restore_init.return_value = None
+        mock_unique_name.return_value = "test-restore-unique"
+
+        restore = VeleroRestore(
+            name="test-restore",
+            client=MagicMock(),
+            include_cluster_resources=True,
+        )
+        restore.res = {"spec": {}}
+
+        restore.to_dict()
+
+        mock_restore_to_dict.assert_called_once()
+        assert restore.res["spec"]["includeClusterResources"] is True, (
+            "Expected includeClusterResources=True on the Restore spec when requested"
+        )
 
 
 class TestCheckFileInRunningVm:

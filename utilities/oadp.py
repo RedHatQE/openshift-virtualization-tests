@@ -105,9 +105,11 @@ class VeleroBackup(Backup):
         wait_complete: bool = True,
         snapshot_move_data: bool = False,
         storage_location: str | None = None,
+        include_cluster_resources: bool | None = None,
         timeout: int = TIMEOUT_5MIN,
         **kwargs,
     ) -> None:
+        # Upstream Backup has no includeClusterResources; set it in to_dict.
         super().__init__(
             name=unique_name(name=name),
             namespace=namespace,
@@ -120,8 +122,14 @@ class VeleroBackup(Backup):
             snapshot_move_data=snapshot_move_data,
             **kwargs,
         )
+        self.include_cluster_resources = include_cluster_resources
         self.wait_complete = wait_complete
         self.timeout = timeout
+
+    def to_dict(self) -> None:
+        super().to_dict()
+        if self.include_cluster_resources is not None:
+            self.res.setdefault("spec", {})["includeClusterResources"] = self.include_cluster_resources
 
     def __enter__(self) -> Self:
         super().__enter__()
@@ -210,17 +218,25 @@ class VeleroRestore(Restore):
         namespace: str = NamespacesNames.ADP_NAMESPACE,
         teardown: bool = True,
         wait_complete: bool = True,
+        include_cluster_resources: bool | None = None,
         timeout: int = TIMEOUT_5MIN,
         **kwargs: Any,
     ) -> None:
+        # Upstream Restore has no includeClusterResources; set it in to_dict.
         super().__init__(
             name=unique_name(name=name),
             namespace=namespace,
             teardown=teardown,
             **kwargs,
         )
+        self.include_cluster_resources = include_cluster_resources
         self.wait_complete = wait_complete
         self.timeout = timeout
+
+    def to_dict(self) -> None:
+        super().to_dict()
+        if self.include_cluster_resources is not None:
+            self.res.setdefault("spec", {})["includeClusterResources"] = self.include_cluster_resources
 
     def __enter__(self) -> Self:
         super().__enter__()
