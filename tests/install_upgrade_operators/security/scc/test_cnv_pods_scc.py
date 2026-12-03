@@ -37,6 +37,7 @@ POD_SCC_ALLOWLIST = [
     "ovs-cni-marker",
     "kubevirt-handler",
     "kubevirt-node-labeller",
+    "wasp"
 ]
 
 
