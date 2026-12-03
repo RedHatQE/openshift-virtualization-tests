@@ -5,6 +5,7 @@ Pytest conftest file for CNV CDI tests
 """
 
 import base64
+import ipaddress
 import logging
 import os
 import ssl
@@ -113,9 +114,11 @@ def hpp_resources(request, admin_client):
 @pytest.fixture(scope="module")
 def internal_http_configmap(namespace, internal_http_service, workers_utility_pods, worker_node1):
     svc_ip = internal_http_service.instance.to_dict()["spec"]["clusterIP"]
+    service_ip = ipaddress.ip_address(address=svc_ip)
+    connect_addr = f"[{service_ip}]:443" if service_ip.version == 6 else f"{service_ip}:443"
     cert = ExecCommandOnPod(utility_pods=workers_utility_pods, node=worker_node1).exec(
         command=(
-            f"openssl s_client -showcerts -connect {svc_ip}:443 </dev/null 2>/dev/null|"
+            f"openssl s_client -showcerts -connect {connect_addr} </dev/null 2>/dev/null|"
             "sed -n '/-----BEGIN/,/-----END/p'"
         )
     )
