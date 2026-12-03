@@ -190,25 +190,40 @@ reviews:
         outstanding migration debt and flag any extension, copy, or new occurrence.
 
         ## Error contract for resource lookups
-        Each helper that reads a resource MUST expose one documented absence
-        contract naming the resource: a contextual exception, or — when absence
-        is a normal outcome — a documented optional return (e.g.
-        `find_pod(...) -> Pod | None`). Flag as MEDIUM a helper that mixes error
-        styles for the same lookup (e.g. a hand-rolled `ValueError` for one
-        missing field plus an undocumented `KeyError`, `IndexError`, or client
-        `NotFoundError` for another), that both raises and returns `None` for
-        absence, or whose docstring `Raises:` section lists implementation-detail
-        exceptions instead of the contextual exception it raises. Wrapper signals
-        are inputs to that contract, not the contract itself: `.instance` raises
-        `kubernetes.dynamic.exceptions.NotFoundError`, `.exists` catches it and
-        returns `None` without raising, and the wrapper's existence check raises
-        `ResourceNotFoundError` when `ensure_exists=True` was passed (at
-        construction time, so a resource can still disappear later).
-        `ResourceNotFoundError` also comes from other paths — kubernetes API
-        discovery for an unknown kind, and helpers such as
-        `VirtualMachineInstance.get_virt_launcher_pod()` for a missing dependent
-        object. Require the helper to map whichever signal it uses onto its
-        documented contract.
+        Do NOT catch and re-wrap exceptions that `openshift-python-wrapper` (or
+        any underlying property/function) already raises with adequate context.
+        Check the linked `RedHatQE/openshift-python-wrapper` repository before
+        flagging error handling:
+        - `.instance` raises `kubernetes.dynamic.exceptions.NotFoundError`
+          naming the missing resource, while `ensure_exists=True` (checked only
+          at `__init__` time, so later `.instance` reads can still raise
+          `NotFoundError`), API discovery for an unknown kind, and wrapper
+          helpers such as `VirtualMachineInstance.get_virt_launcher_pod()`
+          (which raises `NotFoundError` if the VMI is absent and
+          `ResourceNotFoundError` if no launcher pod matches) raise
+          `kubernetes.dynamic.exceptions.ResourceNotFoundError`. Let these
+          propagate directly; do NOT ask callers to wrap them in `try/except`
+          just to re-raise a different exception.
+        - When absence is a normal outcome for a helper, return a documented
+          optional value (e.g. `find_pod(...) -> Pod | None`) consistently —
+          for named single-resource handles, check `.exists` (which catches
+          `NotFoundError`, not API-discovery `ResourceNotFoundError`, and
+          returns `ResourceInstance | None`, converting to `T | None` as
+          needed); for selector/collection queries, use `Resource.get(...)` and
+          return `None` when empty; helpers calling wrapper methods that raise
+          `ResourceNotFoundError` may translate it to `None` when optional.
+          Flag as MEDIUM if a helper both raises and returns `None` for the
+          same absence condition.
+        - For missing fields inside a fetched resource/dict that would raise an
+          uncontextual `AttributeError`, `TypeError`, `KeyError`, or
+          `IndexError` (`ResourceInstance`/`ResourceField` returns `None` for
+          absent fields, so chained attribute/index access raises
+          `AttributeError`/`TypeError`, whereas plain dicts raise `KeyError`
+          and empty lists raise `IndexError`), validate the field and raise one
+          consistent contextual exception naming the resource; flag as MEDIUM a
+          helper that mixes error styles across branches of the same lookup.
+        - Do NOT ask authors to modify untouched shared helpers outside the PR's
+          scope solely because a changed caller invokes them.
 
         ## Approval Policy
         You may approve the PR when ALL of the following are true:
@@ -661,6 +676,37 @@ knowledge_base:
           traceability links on modification, and justify deletion.
           Historical labels and inherited links remain valid for legacy retention.
         - Partial coverage without justification blocks merge.
+
+    # Link to openshift-python-wrapper so CodeRabbit inspects actual ocp_resources behavior
+    - repository: "RedHatQE/openshift-python-wrapper"
+      instructions: |
+        Provides the `ocp_resources` package used across
+        `openshift-virtualization-tests` for OpenShift/Kubernetes and KubeVirt
+        resources.
+
+        Version skew: this linked repo tracks upstream `main`, while PRs use
+        the version pinned in the target branch's `pyproject.toml`/`uv.lock`
+        (including `cnv-4.x`/`cnv-5.0`). Cross-check `pyproject.toml`/`uv.lock`
+        before flagging missing classes, changed signatures, or deprecations.
+
+        Inspect `ocp_resources` here before flagging error handling or API use:
+        - `Resource.instance` / `NamespacedResource.instance` call
+          `self.api.get(...)` and raise
+          `kubernetes.dynamic.exceptions.NotFoundError` when absent. Do NOT ask
+          callers to wrap `.instance` (or other raising wrapper properties/
+          methods) in `try/except` just to re-raise another exception.
+        - `Resource.exists` catches `NotFoundError` (not API-discovery
+          `kubernetes.dynamic.exceptions.ResourceNotFoundError` for unknown
+          kinds) and returns `ResourceInstance | None` for named handles.
+          Selector queries use `Resource.get(...)`.
+        - `ensure_exists=True` checks only at `__init__` and raises
+          `ResourceNotFoundError` (later `.instance` reads can still raise
+          `NotFoundError`). `VirtualMachineInstance.get_virt_launcher_pod()`
+          reads `self.instance` first (`NotFoundError` if VMI is absent) and
+          raises `ResourceNotFoundError` if no launcher pod matches. Let these
+          propagate unless recovery or an optional return contract is needed.
+        - `VirtualMachine.vmi` returns a `VirtualMachineInstance` handle;
+          reading `vmi.instance` fetches from the API and raises if absent.
 
   # Enable code guidelines enforcement from AGENTS.md (single source of truth)
   code_guidelines:
