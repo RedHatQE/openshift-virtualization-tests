@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tokenize
 import urllib.error
 import urllib.parse
@@ -789,7 +790,12 @@ class MarkedTest:
         file_path: Absolute path to the test file.
         test_name: Name of the test function/method.
         node_id: Pytest node id for the test.
-        dependencies: Set of resolved file paths that this test depends on.
+        dependencies: Set of resolved file paths that this test depends on via
+            Python imports or in-scope ``conftest.py`` files.
+        plugin_dependencies: Set of resolved in-repo ``pytest_plugins`` module
+            file paths loaded by in-scope ``conftest.py`` files (kept separate
+            from Python-import ``dependencies`` so plugin fixture loading is
+            not conflated with direct/transitive Python imports).
         fixtures: Set of fixture names used by this test.
         symbol_imports: Mapping of resolved dependency file path to the set of
             symbol names imported from that file. Files present in
@@ -801,6 +807,7 @@ class MarkedTest:
     test_name: str
     node_id: str
     dependencies: set[Path] = field(default_factory=set)
+    plugin_dependencies: set[Path] = field(default_factory=set)
     fixtures: set[str] = field(default_factory=set)
     symbol_imports: dict[Path, set[str]] = field(default_factory=dict)
 
@@ -825,6 +832,7 @@ class Fixture:
     file_path: Path | None
     fixture_deps: set[str] = field(default_factory=set)  # Other fixtures it uses
     function_calls: set[str] = field(default_factory=set)  # Functions called or symbols/attributes referenced
+    is_autouse: bool = False
 
 
 @dataclass
@@ -1103,12 +1111,14 @@ class FixtureDefinitionVisitor(ast.NodeVisitor):
             # Extract function calls and symbol references across decorators,
             # default argument expressions, and fixture body.
             function_calls = _collect_function_symbol_references(func_node=node)
+            is_autouse = any(_is_autouse_fixture_decorator(decorator=decorator) for decorator in node.decorator_list)
 
             fixture = Fixture(
                 name=registered_name,
                 file_path=self.file_path,
                 fixture_deps=fixture_deps,
                 function_calls=function_calls,
+                is_autouse=is_autouse,
             )
             self.fixtures[registered_name] = fixture
 
@@ -1350,6 +1360,13 @@ def _resolve_imports_helper(imports: set[str], repo_root: Path) -> set[Path]:
 def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> tuple[dict[Path, set[str]], set[Path]]:
     """Resolve ImportVisitor results to file paths, separating symbol and opaque imports.
 
+    Checks each ``from module import name`` entry to see whether ``module.name``
+    resolves to an in-repo submodule path (``from pkg import submod``) and adds
+    any such submodule path to ``opaque_deps`` while keeping non-submodule names
+    under ``module``'s resolved path in ``symbol_imports``. Enforces
+    ``Path``-level disjointness between ``symbol_imports`` and ``opaque_deps``
+    by removing any path present in ``opaque_deps`` from ``symbol_imports``.
+
     Args:
         visitor: ImportVisitor that has already visited an AST tree.
         repo_root: Repository root path for module resolution.
@@ -1358,28 +1375,70 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
         Tuple of (symbol_imports, opaque_deps) where:
         - symbol_imports maps resolved file paths to imported symbol names
           (only modules with explicit ``from module import name`` imports,
-          excluding opaque ones).
+          excluding any path present in ``opaque_deps``).
         - opaque_deps is the set of resolved file paths imported opaquely
-          (bare ``import`` or ``from module import *``).
+          (bare ``import``, ``from module import *``, or submodule
+          ``from pkg import submod`` imports).
     """
     symbol_imports: dict[Path, set[str]] = {}
     opaque_deps: set[Path] = set()
 
     for module, symbols in visitor.symbol_imports.items():
-        if module in visitor.opaque_imports:
+        non_submodule_symbols: set[str] = set()
+        for symbol_name in symbols:
+            submodule_path = _resolve_module_to_path(module=f"{module}.{symbol_name}", repo_root=repo_root)
+            if submodule_path is not None:
+                opaque_deps.add(submodule_path)
+            else:
+                non_submodule_symbols.add(symbol_name)
+        if module in visitor.opaque_imports or not non_submodule_symbols:
             continue
         resolved_path = _resolve_module_to_path(module=module, repo_root=repo_root)
         if resolved_path is not None:
             if resolved_path in symbol_imports:
-                symbol_imports[resolved_path].update(symbols)
+                symbol_imports[resolved_path].update(non_submodule_symbols)
             else:
-                symbol_imports[resolved_path] = set(symbols)
+                symbol_imports[resolved_path] = set(non_submodule_symbols)
 
     for module in visitor.opaque_imports:
         resolved_path = _resolve_module_to_path(module=module, repo_root=repo_root)
         if resolved_path is not None:
             opaque_deps.add(resolved_path)
 
+    for opaque_path in opaque_deps:
+        symbol_imports.pop(opaque_path, None)
+
+    return symbol_imports, opaque_deps
+
+
+def _extract_file_imports(file_path: Path, repo_root: Path) -> tuple[dict[Path, set[str]], set[Path]]:
+    """Extract both symbol-level and opaque imports from a Python file.
+
+    Parses the file with ``ImportVisitor`` and resolves explicit symbol imports
+    separately from opaque imports (bare ``import`` or ``from x import *``).
+
+    Args:
+        file_path: Path to the Python file to analyze.
+        repo_root: Repository root path for module resolution.
+
+    Returns:
+        Tuple ``(symbol_imports, opaque_deps)`` resolved to repository paths.
+        Returns ``({}, set())`` if the file cannot be read or parsed.
+    """
+    symbol_imports: dict[Path, set[str]] = {}
+    opaque_deps: set[Path] = set()
+    try:
+        source = file_path.read_text(encoding="utf-8")
+        tree = ast.parse(source=source, filename=str(file_path))
+        visitor = ImportVisitor()
+        visitor.visit(node=tree)
+
+        symbol_imports, opaque_deps = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=repo_root)
+    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+        logger.info(
+            msg="Error extracting imports from file",
+            extra={"file": str(file_path), "error": str(exc)},
+        )
     return symbol_imports, opaque_deps
 
 
@@ -1400,19 +1459,7 @@ def _extract_symbol_imports_from_file(file_path: Path, repo_root: Path) -> dict[
         Mapping of resolved file path to set of imported symbol names.
         Only includes modules with explicit symbol imports (not opaque).
     """
-    symbol_imports: dict[Path, set[str]] = {}
-    try:
-        source = file_path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(file_path))
-        visitor = ImportVisitor()
-        visitor.visit(node=tree)
-
-        symbol_imports, _ = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=repo_root)
-    except (SyntaxError, UnicodeDecodeError, OSError) as e:  # fmt: skip
-        logger.info(
-            msg="Error extracting symbol imports from file",
-            extra={"file": str(file_path), "error": str(e)},
-        )
+    symbol_imports, _ = _extract_file_imports(file_path=file_path, repo_root=repo_root)
     return symbol_imports
 
 
@@ -3085,7 +3132,7 @@ def _dependent_modules_use_runtime_docstrings(
     dependent_modules: set[Path] = set()
     for marked_test in marked_tests.values():
         resolved_test_path = marked_test.file_path.resolve()
-        resolved_deps = {dep.resolve() for dep in marked_test.dependencies}
+        resolved_deps = {dep.resolve() for dep in marked_test.dependencies | marked_test.plugin_dependencies}
         if resolved_changed in resolved_deps or resolved_test_path == resolved_changed:
             for candidate in {resolved_test_path} | resolved_deps:
                 if candidate != resolved_changed and candidate.suffix == ".py":
@@ -3544,6 +3591,26 @@ def _build_class_nodes(module: ast.Module | None) -> dict[str, ast.ClassDef]:
     }
 
 
+def _is_bare_string_statement(statement: ast.stmt) -> bool:
+    """Return whether ``statement`` is a standalone string-constant expression.
+
+    In Python only ``body[0]`` of a module, class, or function sets ``__doc__``;
+    any standalone string-constant expression at index ``>= 1`` compiles to zero
+    bytecode and has zero runtime effect.
+
+    Args:
+        statement: AST statement to inspect.
+
+    Returns:
+        ``True`` when ``statement`` is ``ast.Expr(value=ast.Constant(value=str))``.
+    """
+    return (
+        isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Constant)
+        and isinstance(statement.value.value, str)
+    )
+
+
 def _statement_skeleton(
     body: list[ast.stmt],
     definition_nodes: dict[str, ast.AST],
@@ -3553,7 +3620,10 @@ def _statement_skeleton(
 
     A statement is identified by the name it defines when it is the unambiguous
     definition of that name, and by its normalized AST otherwise, so moving any
-    statement relative to another is visible.
+    statement relative to another is visible.  Non-leading bare string-constant
+    expressions (index ``>= 1``) compile to no bytecode and are always omitted;
+    the leading docstring at index ``0`` is omitted only when
+    ``strip_docstrings`` is ``True``.
 
     Args:
         body: Body statements in source order.
@@ -3567,18 +3637,10 @@ def _statement_skeleton(
     Returns:
         One ``("def", name)`` or ``("other", dump)`` item per statement.
     """
-    statements = body
-    if (
-        strip_docstrings
-        and body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        statements = body[1:]
-
     skeleton: list[tuple[str, str]] = []
-    for statement in statements:
+    for index, statement in enumerate(body):
+        if _is_bare_string_statement(statement=statement) and (index > 0 or strip_docstrings):
+            continue
         name = _top_level_definition_name(node=statement)
         if name is not None and definition_nodes.get(name) is statement:
             skeleton.append(("def", name))
@@ -4755,6 +4817,678 @@ def _has_unattributed_scope_docstring_change(
     )
 
 
+def _infer_file_status_from_diff(diff_content: str) -> str | None:
+    """Infer file status (``"added"`` or ``"removed"``) from pre-hunk diff headers.
+
+    Inspects only pre-hunk header lines strictly before each ``@@ `` hunk
+    header (resetting on ``diff --git ``) so hunk content lines cannot spoof
+    file status.
+
+    Args:
+        diff_content: Unified diff text for a single file.
+
+    Returns:
+        ``"added"`` when pre-hunk headers indicate a newly created file
+        (``new file mode `` or ``--- /dev/null`` without ``+++ /dev/null``),
+        ``"removed"`` when pre-hunk headers indicate a deleted file
+        (``deleted file mode `` or ``+++ /dev/null`` without ``--- /dev/null``),
+        or ``None`` otherwise.
+    """
+    in_hunk = False
+    saw_old_dev_null = False
+    saw_new_dev_null = False
+    saw_new_file_mode = False
+    saw_deleted_file_mode = False
+
+    for diff_line in diff_content.splitlines():
+        if diff_line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if diff_line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if in_hunk:
+            continue
+        if diff_line.startswith("new file mode "):
+            saw_new_file_mode = True
+        elif diff_line.startswith("deleted file mode "):
+            saw_deleted_file_mode = True
+        elif diff_line == "--- /dev/null":
+            saw_old_dev_null = True
+        elif diff_line == "+++ /dev/null":
+            saw_new_dev_null = True
+
+    if (saw_new_file_mode or (saw_old_dev_null and not saw_new_dev_null)) and not saw_deleted_file_mode:
+        return "added"
+    if (saw_deleted_file_mode or (saw_new_dev_null and not saw_old_dev_null)) and not saw_new_file_mode:
+        return "removed"
+    return None
+
+
+def _binding_target_names(target: ast.AST) -> set[str]:
+    """Return local variable names directly bound by an assignment target.
+
+    Unlike ``_target_names``, attribute and subscript targets (``obj.attr = ...``
+    and ``items[idx] = ...``) do not bind a local variable in Python and therefore
+    do not shadow module-level symbols.
+
+    Args:
+        target: Assignment, loop, context-manager, or deletion target node.
+
+    Returns:
+        Set of variable names bound directly by ``target``.
+    """
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: set[str] = set()
+        for element in target.elts:
+            names.update(_binding_target_names(target=element))
+        return names
+    if isinstance(target, ast.Starred):
+        return _binding_target_names(target=target.value)
+    return set()
+
+
+def _function_local_bound_names(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Return variable names bound locally within ``func_node`` (shadowing globals).
+
+    Collects parameters and local bindings inside ``func_node.body`` while
+    excluding names declared ``global`` or ``nonlocal`` in ``func_node``'s own
+    scope and without descending into nested function/class/lambda bodies.
+
+    Args:
+        func_node: Function or async function AST node.
+
+    Returns:
+        Set of locally bound names that shadow enclosing/module-level bindings.
+    """
+    local_names: set[str] = {
+        arg.arg for arg in (*func_node.args.posonlyargs, *func_node.args.args, *func_node.args.kwonlyargs)
+    }
+    if func_node.args.vararg is not None:
+        local_names.add(func_node.args.vararg.arg)
+    if func_node.args.kwarg is not None:
+        local_names.add(func_node.args.kwarg.arg)
+
+    declared_non_local: set[str] = set()
+    for stmt in func_node.body:
+        for scope_node in _iter_scope_nodes(node=stmt):
+            if isinstance(scope_node, (ast.Global, ast.Nonlocal)):
+                declared_non_local.update(scope_node.names)
+            elif isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                local_names.add(scope_node.name)
+            elif isinstance(scope_node, (ast.For, ast.AsyncFor)):
+                local_names.update(_binding_target_names(target=scope_node.target))
+            elif isinstance(scope_node, (ast.With, ast.AsyncWith)):
+                for item in scope_node.items:
+                    if item.optional_vars is not None:
+                        local_names.update(_binding_target_names(target=item.optional_vars))
+            elif isinstance(scope_node, ast.Import):
+                for alias in scope_node.names:
+                    local_names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(scope_node, ast.ImportFrom):
+                for alias in scope_node.names:
+                    if alias.name != "*":
+                        local_names.add(alias.asname or alias.name)
+            elif isinstance(scope_node, ast.Assign):
+                for target in scope_node.targets:
+                    local_names.update(_binding_target_names(target=target))
+            elif isinstance(scope_node, (ast.AugAssign, ast.AnnAssign)):
+                local_names.update(_binding_target_names(target=scope_node.target))
+            elif isinstance(scope_node, ast.Delete):
+                for target in scope_node.targets:
+                    local_names.update(_binding_target_names(target=target))
+            elif isinstance(scope_node, ast.TypeAlias):
+                local_names.update(_binding_target_names(target=scope_node.name))
+            elif isinstance(scope_node, ast.ExceptHandler):
+                if isinstance(scope_node.name, str):
+                    local_names.add(scope_node.name)
+            elif isinstance(scope_node, (ast.MatchAs, ast.MatchStar)):
+                if scope_node.name is not None:
+                    local_names.add(scope_node.name)
+            elif isinstance(scope_node, ast.MatchMapping):
+                if scope_node.rest is not None:
+                    local_names.add(scope_node.rest)
+            elif isinstance(scope_node, ast.NamedExpr):
+                local_names.add(scope_node.target.id)
+
+    return local_names - declared_non_local
+
+
+def _collect_free_name_references(node: ast.AST, shadowed: frozenset[str] = frozenset()) -> set[str]:
+    """Collect module-level ``ast.Name`` references from ``node`` respecting local shadowing.
+
+    Evaluates function decorators, defaults, and annotations in the enclosing
+    scope, and function/lambda/comprehension bodies with their local bindings
+    added to ``shadowed`` (while unmasking any names declared ``global`` in a
+    function's own scope and visiting comprehension target load sub-expressions
+    before binding target names).
+
+    Args:
+        node: AST node to inspect.
+        shadowed: Names already shadowed by enclosing local scopes.
+
+    Returns:
+        Set of referenced unshadowed name identifiers.
+    """
+    references: set[str] = set()
+
+    def walk(current: ast.AST, current_shadowed: frozenset[str]) -> None:
+        if isinstance(current, ast.Name):
+            if isinstance(current.ctx, ast.Load) and current.id not in current_shadowed:
+                references.add(current.id)
+            return
+
+        if isinstance(current, ast.AugAssign):
+            if isinstance(current.target, ast.Name) and current.target.id not in current_shadowed:
+                references.add(current.target.id)
+            walk(current=current.target, current_shadowed=current_shadowed)
+            walk(current=current.value, current_shadowed=current_shadowed)
+            return
+
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in current.decorator_list:
+                walk(current=decorator, current_shadowed=current_shadowed)
+            for default_expr in current.args.defaults:
+                walk(current=default_expr, current_shadowed=current_shadowed)
+            for kw_default in current.args.kw_defaults:
+                if kw_default is not None:
+                    walk(current=kw_default, current_shadowed=current_shadowed)
+            for arg in (*current.args.posonlyargs, *current.args.args, *current.args.kwonlyargs):
+                if arg.annotation is not None:
+                    walk(current=arg.annotation, current_shadowed=current_shadowed)
+            if current.args.vararg is not None and current.args.vararg.annotation is not None:
+                walk(current=current.args.vararg.annotation, current_shadowed=current_shadowed)
+            if current.args.kwarg is not None and current.args.kwarg.annotation is not None:
+                walk(current=current.args.kwarg.annotation, current_shadowed=current_shadowed)
+            if current.returns is not None:
+                walk(current=current.returns, current_shadowed=current_shadowed)
+            global_names: set[str] = set()
+            for body_stmt in current.body:
+                for scope_node in _iter_scope_nodes(node=body_stmt):
+                    if isinstance(scope_node, ast.Global):
+                        global_names.update(scope_node.names)
+            local_names = _function_local_bound_names(func_node=current)
+            inner_shadowed = (current_shadowed - global_names) | local_names
+            for body_stmt in current.body:
+                walk(current=body_stmt, current_shadowed=inner_shadowed)
+            return
+
+        if isinstance(current, ast.Lambda):
+            for default_expr in current.args.defaults:
+                walk(current=default_expr, current_shadowed=current_shadowed)
+            for kw_default in current.args.kw_defaults:
+                if kw_default is not None:
+                    walk(current=kw_default, current_shadowed=current_shadowed)
+            lambda_params = {
+                arg.arg for arg in (*current.args.posonlyargs, *current.args.args, *current.args.kwonlyargs)
+            }
+            if current.args.vararg is not None:
+                lambda_params.add(current.args.vararg.arg)
+            if current.args.kwarg is not None:
+                lambda_params.add(current.args.kwarg.arg)
+            walk(current=current.body, current_shadowed=current_shadowed | lambda_params)
+            return
+
+        if isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_shadowed = set(current_shadowed)
+            for generator in current.generators:
+                walk(current=generator.iter, current_shadowed=frozenset(comp_shadowed))
+                walk(current=generator.target, current_shadowed=frozenset(comp_shadowed))
+                comp_shadowed.update(_binding_target_names(target=generator.target))
+                for if_clause in generator.ifs:
+                    walk(current=if_clause, current_shadowed=frozenset(comp_shadowed))
+            frozen_comp_shadowed = frozenset(comp_shadowed)
+            if isinstance(current, ast.DictComp):
+                walk(current=current.key, current_shadowed=frozen_comp_shadowed)
+                walk(current=current.value, current_shadowed=frozen_comp_shadowed)
+            else:
+                walk(current=current.elt, current_shadowed=frozen_comp_shadowed)
+            return
+
+        for child in ast.iter_child_nodes(node=current):
+            walk(current=child, current_shadowed=current_shadowed)
+
+    walk(current=node, current_shadowed=shadowed)
+    return references
+
+
+def _unchanged_import_binding_names(
+    old_module: ast.Module | None,
+    new_module: ast.Module | None,
+) -> set[str]:
+    """Return top-level import names whose binding and position are identical across revisions.
+
+    Used to avoid treating unchanged imports on reformatted multi-line import
+    statements (e.g. ``from pkg import (A, B)`` -> ``from pkg import A, C``) as
+    modified symbols or seeds for intra-module caller expansion, while refusing
+    to drop an import moved across any non-import top-level statement.
+
+    Args:
+        old_module: Parsed base module, or ``None`` when unavailable.
+        new_module: Parsed new module, or ``None`` when unavailable.
+
+    Returns:
+        Set of bound names whose only top-level bindings in both revisions are
+        identical non-star import statements with an identical surrounding
+        non-import top-level statement partition (empty if either module is
+        missing or contains a star import).
+    """
+    if old_module is None or new_module is None:
+        return set()
+
+    for module in (old_module, new_module):
+        if any("*" in _bound_names_in_scope(statement=stmt) for stmt in module.body):
+            return set()
+
+    old_bindings = _collect_top_level_bindings(tree=old_module, strip_docstrings=True)
+    new_bindings = _collect_top_level_bindings(tree=new_module, strip_docstrings=True)
+
+    non_import_bound: set[str] = set()
+    for module in (old_module, new_module):
+        for stmt in module.body:
+            if not isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                non_import_bound.update(_bound_names_in_scope(statement=stmt))
+
+    def collect_import_partitions(
+        module: ast.Module,
+    ) -> dict[str, list[tuple[tuple[str, ...], tuple[str, ...]]]]:
+        non_import_tokens: list[tuple[int, str]] = []
+        import_positions: list[tuple[int, list[str]]] = []
+        for stmt_index, stmt in enumerate(module.body):
+            if _is_bare_string_statement(statement=stmt):
+                continue
+            if isinstance(stmt, ast.Import):
+                import_positions.append((
+                    stmt_index,
+                    [alias.asname or alias.name.split(".")[0] for alias in stmt.names],
+                ))
+            elif isinstance(stmt, ast.ImportFrom):
+                import_positions.append((
+                    stmt_index,
+                    [alias.asname or alias.name for alias in stmt.names if alias.name != "*"],
+                ))
+            else:
+                definition_name = _top_level_definition_name(node=stmt)
+                token = (
+                    f"def:{definition_name}"
+                    if definition_name is not None
+                    else ast.dump(node=stmt, include_attributes=False)
+                )
+                non_import_tokens.append((stmt_index, token))
+
+        partitions: dict[str, list[tuple[tuple[str, ...], tuple[str, ...]]]] = {}
+        for import_index, bound_names in import_positions:
+            before = tuple(token for token_index, token in non_import_tokens if token_index < import_index)
+            after = tuple(token for token_index, token in non_import_tokens if token_index > import_index)
+            for bound_name in bound_names:
+                partitions.setdefault(bound_name, []).append((before, after))
+        return partitions
+
+    old_partitions = collect_import_partitions(module=old_module)
+    new_partitions = collect_import_partitions(module=new_module)
+
+    return {
+        name
+        for name, old_entries in old_bindings.items()
+        if old_entries
+        and name not in non_import_bound
+        and all(kind in ("from_import", "plain_import") for kind, _ in old_entries)
+        and new_bindings.get(name) == old_entries
+        and old_partitions.get(name) == new_partitions.get(name)
+    }
+
+
+def _collect_unsafe_function_header_references(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Collect free name references from function/method header expressions executed at definition time.
+
+    Decorators and PEP 695 type parameters are always included because they
+    execute or construct objects at function/class definition time.  Defaults
+    and annotations are included only when not proven pure via
+    ``_is_pure_definition_expr`` (so a pure bare-name default such as
+    ``def method_a(self, value=DEFAULT)`` stays scoped to ``method_a`` in
+    ``modified_members`` and does not invalidate import-time safety for
+    unrelated symbols).
+
+    Args:
+        func_node: Function, async function, method, or async method AST node.
+
+    Returns:
+        Set of free name identifiers referenced by definition-time non-pure
+        function/method header expressions.
+    """
+    header_refs: set[str] = set()
+    for decorator in func_node.decorator_list:
+        header_refs.update(_collect_free_name_references(node=decorator))
+    for default_expr in func_node.args.defaults:
+        if not _is_pure_definition_expr(expr=default_expr):
+            header_refs.update(_collect_free_name_references(node=default_expr))
+    for kw_default in func_node.args.kw_defaults:
+        if kw_default is not None and not _is_pure_definition_expr(expr=kw_default):
+            header_refs.update(_collect_free_name_references(node=kw_default))
+    for arg in (*func_node.args.posonlyargs, *func_node.args.args, *func_node.args.kwonlyargs):
+        if arg.annotation is not None and not _is_pure_definition_expr(expr=arg.annotation):
+            header_refs.update(_collect_free_name_references(node=arg.annotation))
+    if (
+        func_node.args.vararg is not None
+        and func_node.args.vararg.annotation is not None
+        and not _is_pure_definition_expr(expr=func_node.args.vararg.annotation)
+    ):
+        header_refs.update(_collect_free_name_references(node=func_node.args.vararg.annotation))
+    if (
+        func_node.args.kwarg is not None
+        and func_node.args.kwarg.annotation is not None
+        and not _is_pure_definition_expr(expr=func_node.args.kwarg.annotation)
+    ):
+        header_refs.update(_collect_free_name_references(node=func_node.args.kwarg.annotation))
+    if func_node.returns is not None and not _is_pure_definition_expr(expr=func_node.returns):
+        header_refs.update(_collect_free_name_references(node=func_node.returns))
+    for type_param in func_node.type_params:
+        header_refs.update(_collect_free_name_references(node=type_param))
+    return header_refs
+
+
+def _expand_intra_module_callers(
+    new_module: ast.Module,
+    modified_symbols: set[str],
+    excluded_symbols: set[str],
+    modified_members: dict[str, set[str]],
+    class_members_map: dict[str, ClassMemberInfo],
+    allow_member_narrowing: bool,
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Transitively expand modified symbols to same-module callers and references.
+
+    Builds a reverse reference graph across top-level functions, classes,
+    assignments (including unpacking targets), annotated assignments, augmented
+    assignments, PEP 695 ``type`` aliases, and definitions nested inside
+    top-level ``if``/``try``/``with``/``for`` compound blocks in ``new_module``
+    (respecting local shadowing) so modifying helper ``A`` also marks
+    same-module caller ``B`` as modified.  Symbols in ``excluded_symbols``
+    (such as newly added symbols) are never promoted into the modified set.
+    Class-level expressions, method decorators/non-pure defaults/non-pure
+    annotations, and dunder methods (``__...__``) route to whole-class impact
+    so instantiating or invoking a class is never narrowed away by
+    attribute-name filtering; when a class is reached only through non-dunder
+    method bodies or pure defaults/annotations and ``allow_member_narrowing``
+    is ``True``, ``modified_members`` is updated with those methods and their
+    internal class callers.
+
+    Args:
+        new_module: Parsed AST of the new file revision.
+        modified_symbols: Seed set of genuinely modified/removed symbol names.
+        excluded_symbols: Symbol names excluded from expansion (e.g. new symbols).
+        modified_members: Existing class-to-modified-members mapping.
+        class_members_map: Class member metadata from ``SymbolMap``.
+        allow_member_narrowing: Whether per-method member narrowing is safe
+            (``False`` when unattributed deletions invalidated narrowing).
+
+    Returns:
+        Tuple ``(expanded_modified_symbols, updated_modified_members)``.
+    """
+    if not modified_symbols:
+        return set(modified_symbols), {class_name: set(members) for class_name, members in modified_members.items()}
+
+    symbol_callers: dict[str, set[str]] = {}
+    class_whole_callers: dict[str, set[str]] = {}
+    class_method_callers: dict[str, list[tuple[str, str]]] = {}
+
+    def register_statement(stmt: ast.stmt, enclosing_refs: frozenset[str] = frozenset()) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name in excluded_symbols:
+                return
+            for ref_name in _collect_free_name_references(node=stmt) | enclosing_refs:
+                if ref_name != stmt.name:
+                    symbol_callers.setdefault(ref_name, set()).add(stmt.name)
+            return
+
+        if isinstance(stmt, ast.ClassDef):
+            if stmt.name in excluded_symbols:
+                return
+            class_level_refs: set[str] = set(enclosing_refs)
+            for decorator in stmt.decorator_list:
+                class_level_refs.update(_collect_free_name_references(node=decorator))
+            for base_expr in stmt.bases:
+                class_level_refs.update(_collect_free_name_references(node=base_expr))
+            for keyword in stmt.keywords:
+                class_level_refs.update(_collect_free_name_references(node=keyword.value))
+            for type_param in stmt.type_params:
+                class_level_refs.update(_collect_free_name_references(node=type_param))
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    method_header_refs = _collect_unsafe_function_header_references(func_node=member)
+                    class_level_refs.update(method_header_refs)
+                    is_dunder_method = member.name.startswith("__") and member.name.endswith("__")
+                    member_refs = _collect_free_name_references(node=member)
+                    if is_dunder_method:
+                        class_level_refs.update(member_refs)
+                    else:
+                        for ref_name in member_refs:
+                            if ref_name != stmt.name:
+                                symbol_callers.setdefault(ref_name, set()).add(stmt.name)
+                                if ref_name not in method_header_refs:
+                                    class_method_callers.setdefault(ref_name, []).append((stmt.name, member.name))
+                else:
+                    class_level_refs.update(_collect_free_name_references(node=member))
+            for ref_name in class_level_refs:
+                if ref_name != stmt.name:
+                    symbol_callers.setdefault(ref_name, set()).add(stmt.name)
+                    class_whole_callers.setdefault(ref_name, set()).add(stmt.name)
+            return
+
+        if isinstance(stmt, ast.Assign):
+            target_names: set[str] = set()
+            target_refs: set[str] = set()
+            for target in stmt.targets:
+                target_names.update(_target_names(target=target))
+                target_refs.update(_collect_free_name_references(node=target))
+            target_names -= excluded_symbols
+            if target_names:
+                value_refs = _collect_free_name_references(node=stmt.value) | target_refs | enclosing_refs
+                for target_name in target_names:
+                    for ref_name in value_refs:
+                        if ref_name != target_name:
+                            symbol_callers.setdefault(ref_name, set()).add(target_name)
+            return
+
+        if isinstance(stmt, ast.AnnAssign):
+            target_names = _target_names(target=stmt.target) - excluded_symbols
+            if target_names:
+                ann_refs = (
+                    _collect_free_name_references(node=stmt.annotation)
+                    | _collect_free_name_references(node=stmt.target)
+                    | enclosing_refs
+                )
+                if stmt.value is not None:
+                    ann_refs.update(_collect_free_name_references(node=stmt.value))
+                for target_name in target_names:
+                    for ref_name in ann_refs:
+                        if ref_name != target_name:
+                            symbol_callers.setdefault(ref_name, set()).add(target_name)
+            return
+
+        if isinstance(stmt, ast.AugAssign):
+            target_names = _target_names(target=stmt.target) - excluded_symbols
+            if target_names:
+                aug_refs = (
+                    _collect_free_name_references(node=stmt.value)
+                    | _collect_free_name_references(node=stmt.target)
+                    | enclosing_refs
+                )
+                for target_name in target_names:
+                    for ref_name in aug_refs:
+                        if ref_name != target_name:
+                            symbol_callers.setdefault(ref_name, set()).add(target_name)
+            return
+
+        if isinstance(stmt, ast.TypeAlias):
+            target_names = _binding_target_names(target=stmt.name) - excluded_symbols
+            if target_names:
+                alias_refs = _collect_free_name_references(node=stmt.value) | enclosing_refs
+                for type_param in stmt.type_params:
+                    alias_refs.update(_collect_free_name_references(node=type_param))
+                for target_name in target_names:
+                    for ref_name in alias_refs:
+                        if ref_name != target_name:
+                            symbol_callers.setdefault(ref_name, set()).add(target_name)
+            return
+
+        if isinstance(stmt, ast.If):
+            if ImportVisitor._is_type_checking_guard(node=stmt):
+                for else_stmt in stmt.orelse:
+                    register_statement(stmt=else_stmt, enclosing_refs=enclosing_refs)
+                return
+            branch_refs = enclosing_refs | _collect_free_name_references(node=stmt.test)
+            for child_stmt in stmt.body:
+                register_statement(stmt=child_stmt, enclosing_refs=branch_refs)
+            for else_stmt in stmt.orelse:
+                register_statement(stmt=else_stmt, enclosing_refs=branch_refs)
+            return
+
+        if isinstance(stmt, (ast.Try, ast.TryStar)):
+            for child_stmt in stmt.body:
+                register_statement(stmt=child_stmt, enclosing_refs=enclosing_refs)
+            for handler in stmt.handlers:
+                handler_refs = (
+                    enclosing_refs | _collect_free_name_references(node=handler.type)
+                    if handler.type is not None
+                    else enclosing_refs
+                )
+                for child_stmt in handler.body:
+                    register_statement(stmt=child_stmt, enclosing_refs=handler_refs)
+            for else_stmt in stmt.orelse:
+                register_statement(stmt=else_stmt, enclosing_refs=enclosing_refs)
+            for final_stmt in stmt.finalbody:
+                register_statement(stmt=final_stmt, enclosing_refs=enclosing_refs)
+            return
+
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            with_refs = set(enclosing_refs)
+            for with_item in stmt.items:
+                with_refs.update(_collect_free_name_references(node=with_item.context_expr))
+                if with_item.optional_vars is not None:
+                    with_refs.update(_collect_free_name_references(node=with_item.optional_vars))
+            frozen_with_refs = frozenset(with_refs)
+            for child_stmt in stmt.body:
+                register_statement(stmt=child_stmt, enclosing_refs=frozen_with_refs)
+            return
+
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            loop_refs = (
+                enclosing_refs
+                | _collect_free_name_references(node=stmt.iter)
+                | _collect_free_name_references(node=stmt.target)
+            )
+            for child_stmt in stmt.body:
+                register_statement(stmt=child_stmt, enclosing_refs=loop_refs)
+            for else_stmt in stmt.orelse:
+                register_statement(stmt=else_stmt, enclosing_refs=loop_refs)
+
+    for top_stmt in new_module.body:
+        register_statement(stmt=top_stmt)
+
+    preexisting_modified = set(modified_symbols)
+    expanded_symbols = set(modified_symbols)
+    pending = list(modified_symbols)
+    whole_affected_classes: set[str] = set()
+    method_affected_by_class: dict[str, set[str]] = {}
+
+    while pending:
+        current_symbol = pending.pop()
+        whole_affected_classes.update(class_whole_callers.get(current_symbol, set()))
+        for class_name, method_name in class_method_callers.get(current_symbol, []):
+            method_affected_by_class.setdefault(class_name, set()).add(method_name)
+        for caller_name in symbol_callers.get(current_symbol, set()):
+            if caller_name not in expanded_symbols:
+                expanded_symbols.add(caller_name)
+                pending.append(caller_name)
+
+    updated_members: dict[str, set[str]] = {
+        class_name: set(members) for class_name, members in modified_members.items()
+    }
+    for class_name in whole_affected_classes:
+        updated_members.pop(class_name, None)
+
+    for class_name, affected_methods in method_affected_by_class.items():
+        if class_name in whole_affected_classes or not allow_member_narrowing:
+            continue
+        class_info = class_members_map.get(class_name)
+        if class_info is None:
+            continue
+        transitively_affected = _expand_modified_members_transitively(
+            directly_modified=affected_methods,
+            internal_calls=class_info.internal_calls,
+        )
+        if any(member.startswith("__") and member.endswith("__") for member in transitively_affected):
+            updated_members.pop(class_name, None)
+            continue
+        if class_name in updated_members:
+            updated_members[class_name].update(transitively_affected)
+        elif class_name not in preexisting_modified:
+            updated_members[class_name] = transitively_affected
+
+    return expanded_symbols, updated_members
+
+
+def _is_safe_added_statement(statement: ast.stmt, allow_pass: bool = False) -> bool:
+    """Return whether a statement in a newly added module has no import-time side effects.
+
+    Args:
+        statement: Top-level (or ``if TYPE_CHECKING:`` child) AST statement from
+            a newly added Python module.
+        allow_pass: Whether ``ast.Pass`` is permitted (enabled inside
+            ``if TYPE_CHECKING:`` blocks).
+
+    Returns:
+        ``True`` if ``statement`` is a plain ``import``, a non-star
+        ``from ... import``, a bare string literal, ``pass`` (when
+        ``allow_pass`` is ``True``), or an ``if TYPE_CHECKING:`` block without
+        an ``else`` branch whose body contains only safe statements.
+    """
+    if isinstance(statement, ast.Import):
+        return True
+    if isinstance(statement, ast.ImportFrom):
+        return not any(alias.name == "*" for alias in statement.names)
+    if _is_bare_string_statement(statement=statement):
+        return True
+    if allow_pass and isinstance(statement, ast.Pass):
+        return True
+    if isinstance(statement, ast.If) and ImportVisitor._is_type_checking_guard(node=statement) and not statement.orelse:
+        return all(_is_safe_added_statement(statement=child, allow_pass=True) for child in statement.body)
+    return False
+
+
+def _added_file_safe_and_unsafe_lines(module: ast.Module) -> tuple[set[int], set[int]]:
+    """Return safe non-executable lines and unsafe lines for a newly added module.
+
+    Safe statements are non-star imports, bare string literals (leading module
+    docstrings and non-leading bare strings), and ``if TYPE_CHECKING:`` blocks
+    with no ``else`` branch whose body contains only safe statements or ``pass``.
+    Lines shared with any unsafe top-level statement are excluded from the safe
+    set so semicolon-separated executable code (e.g. ``import os; run()``) stays
+    conservative.
+
+    Args:
+        module: Parsed AST of the newly added module.
+
+    Returns:
+        Tuple of ``(safe_lines, unsafe_lines)`` as 1-based line number sets.
+    """
+    safe_lines: set[int] = set()
+    unsafe_lines: set[int] = set()
+    for stmt in module.body:
+        stmt_lines = range(stmt.lineno, (stmt.end_lineno or stmt.lineno) + 1)
+        if _is_safe_added_statement(statement=stmt):
+            safe_lines.update(stmt_lines)
+        elif not (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            or (isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets))
+            or (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name))
+        ):
+            unsafe_lines.update(stmt_lines)
+    return safe_lines - unsafe_lines, unsafe_lines
+
+
 def _extract_modified_symbols(
     file_path: Path,
     base_branch: str,
@@ -4851,20 +5585,28 @@ def _extract_modified_symbols(
         module-scope comments), the returned ``SymbolClassification`` will have
         ``has_unattributed_changes=True`` but still contain any symbols that
         *were* identified from other changed lines.  Import-line edits are
-        attributed to the imported names instead and do not set
-        ``has_unattributed_changes``; a deleted line that is neither an import
-        nor part of a deleted definition does, unless the symbol enclosing it in
-        the old file is itself modified or provably unchanged (an equal AST
-        holds only a docstring, comment, or blank line there), because it
-        otherwise maps to no changed new-file line and cannot be attributed.
-        A deleted line of the base version's leading module docstring is also
-        attributed when docstrings may be stripped.  A changed new-file line
-        that maps to no symbol is not unattributed when the base version is
-        known and the line is a standalone comment, or when docstring stripping
-        is enabled (``strip_docstrings`` is True) and the line is part of the
-        new leading module docstring: standalone comments never reach the AST,
-        while leading module docstrings are ignored only when neither module
-        nor any dependent module reads docstrings at runtime.
+        attributed to the imported names instead (with unchanged top-level
+        imports whose surrounding non-import statement partition is preserved
+        filtered out) and do not set ``has_unattributed_changes``; a deleted
+        line that is neither an import nor part of a deleted definition does,
+        unless the symbol enclosing it in the old file is itself modified or
+        provably unchanged (an equal AST holds only a docstring, comment, or
+        blank line there), because it otherwise maps to no changed new-file
+        line and cannot be attributed.  A deleted line of the base version's
+        leading module docstring is also attributed when docstrings may be
+        stripped.  A changed new-file line that maps to no symbol is not
+        unattributed when the base version is known and the line is a
+        standalone comment, when docstring stripping is enabled
+        (``strip_docstrings`` is True) on a modified file and the line is part
+        of the new leading module docstring, or on a newly added file when the
+        line belongs only to safe non-executable statements (non-star imports,
+        bare strings/docstrings, standalone comments, blank lines, or
+        ``if TYPE_CHECKING:`` blocks without ``else``).  Any newly added file
+        containing an unsafe executable top-level statement (including one
+        sharing a line with a docstring or import via ``;``) fails closed
+        (returns ``None``).  Finally, genuinely modified/removed symbols are
+        transitively expanded to same-module callers via
+        ``_expand_intra_module_callers``.
     """
     if github_pr_info is None and local_head_ref is None:
         local_head_ref = _resolve_local_head_sha(repo_root=repo_root)
@@ -4885,6 +5627,7 @@ def _extract_modified_symbols(
             return SymbolClassification(modified_symbols=set(), new_symbols=set())
         return None
 
+    effective_file_status = file_status or _infer_file_status_from_diff(diff_content=diff_content)
     has_deletions = _diff_has_deletions(diff_content=diff_content)
     old_symbol_map_state: dict[str, SymbolMap | None] = {}
     cached_sources: SourcesCache = sources_cache if sources_cache is not None else {}
@@ -4912,7 +5655,7 @@ def _extract_modified_symbols(
             # A file added by the PR has no base version to fetch.
             cached_sources["old"] = (
                 None
-                if file_status == "added"
+                if effective_file_status == "added"
                 else _fetch_old_file_source(
                     file_path=file_path,
                     base_branch=base_branch,
@@ -4930,7 +5673,7 @@ def _extract_modified_symbols(
             # A file removed by the PR has no new version to fetch.
             cached_sources["new"] = (
                 None
-                if file_status == "removed"
+                if effective_file_status == "removed"
                 else _read_new_file_source(
                     file_path=file_path,
                     repo_root=repo_root,
@@ -4945,11 +5688,11 @@ def _extract_modified_symbols(
     changed_lines = _parse_diff_for_changed_lines(diff_content=diff_content)
     if not changed_lines:
         if has_deletions:
-            if file_status == "renamed":
+            if effective_file_status == "renamed":
                 return SymbolClassification(modified_symbols=set(), new_symbols=set())
             new_source = get_new_source()
             new_parsed = _parse_module(source=new_source, file_path=file_path)
-            if new_source is not None and file_status != "removed" and new_parsed is None:
+            if new_source is not None and effective_file_status != "removed" and new_parsed is None:
                 return None
             old_parsed = _parse_module(source=get_old_source(), file_path=file_path)
             strip_docstrings = _resolve_strip_docstrings(
@@ -5027,12 +5770,16 @@ def _extract_modified_symbols(
                 old_import_lines=_top_level_import_lines(module=old_parsed),
                 new_import_lines=_top_level_import_lines(module=new_parsed),
             )
-            removal_symbols |= docstring_modified_symbols
+            unchanged_import_names = _unchanged_import_binding_names(
+                old_module=old_parsed,
+                new_module=new_parsed,
+            )
+            removal_symbols = (removal_symbols - unchanged_import_names) | docstring_modified_symbols
             has_runtime_docstring_change = _has_runtime_docstring_change(
                 old_module=old_parsed,
                 new_module=new_parsed,
                 strip_docstrings=strip_docstrings,
-                file_status=file_status,
+                file_status=effective_file_status,
                 has_deletions=has_deletions,
             )
             if not has_runtime_docstring_change and _has_unattributed_scope_docstring_change(
@@ -5042,9 +5789,21 @@ def _extract_modified_symbols(
                 strip_docstrings=strip_docstrings,
             ):
                 has_runtime_docstring_change = True
+            expanded_removal_members: dict[str, set[str]] = {}
+            if new_parsed is not None and new_source is not None and removal_symbols:
+                new_class_members_map = _build_line_to_symbol_map(source=new_source).class_members
+                removal_symbols, expanded_removal_members = _expand_intra_module_callers(
+                    new_module=new_parsed,
+                    modified_symbols=removal_symbols,
+                    excluded_symbols=set(),
+                    modified_members={},
+                    class_members_map=new_class_members_map,
+                    allow_member_narrowing=not has_unattributed,
+                )
             return SymbolClassification(
                 modified_symbols=removal_symbols,
                 new_symbols=set(),
+                modified_members=expanded_removal_members,
                 has_unattributed_changes=has_unattributed,
                 has_runtime_docstring_change=has_runtime_docstring_change,
             )
@@ -5097,14 +5856,27 @@ def _extract_modified_symbols(
         return None
 
     source_lines = source.splitlines()
-    new_module_docstring_range = _module_docstring_range(module=new_module) if strip_docstrings else None
+    is_added_file = effective_file_status == "added"
+    new_module_docstring_range = (
+        _module_docstring_range(module=new_module) if (strip_docstrings and not is_added_file) else None
+    )
     standalone_comment_lines = (
-        _standalone_comment_lines(source=source, file_path=file_path) if old_module is not None else set()
+        _standalone_comment_lines(source=source, file_path=file_path)
+        if (old_module is not None or is_added_file)
+        else set()
+    )
+    safe_added_lines, unsafe_added_lines = (
+        _added_file_safe_and_unsafe_lines(module=new_module) if is_added_file else (set(), set())
     )
 
     has_unattributed = False
     body_modified_symbols: set[str] = set()
     for line_number in changed_lines:
+        if is_added_file and line_number in unsafe_added_lines:
+            # Executable or unsafe module-level statement on a newly added file
+            # (including semicolon-joined statements such as `"""doc"""; run()`)
+            # — conservative fallback.
+            return None
         found = False
         for start_line, end_line, symbol_name in symbol_map.top_level:
             if start_line <= line_number <= end_line:
@@ -5117,7 +5889,7 @@ def _extract_modified_symbols(
             # or potentially impactful executable code.
             if line_number <= len(source_lines):
                 line_content = source_lines[line_number - 1].strip()
-                if old_module is not None and (
+                if (old_module is not None or is_added_file) and (
                     line_number in standalone_comment_lines
                     or (
                         new_module_docstring_range is not None
@@ -5125,7 +5897,9 @@ def _extract_modified_symbols(
                     )
                 ):
                     # A comment or leading module docstring line reaches no AST,
-                    # but only a known base version proves that.
+                    # once a base version or added-file status rules out hidden edits.
+                    continue
+                if is_added_file and (line_number in safe_added_lines or not line_content):
                     continue
                 if not line_content:
                     has_unattributed = True
@@ -5229,7 +6003,7 @@ def _extract_modified_symbols(
         new_module=new_module,
         strip_docstrings=strip_docstrings,
         changed_lines=changed_lines,
-        file_status=file_status,
+        file_status=effective_file_status,
         has_deletions=has_deletions,
     )
 
@@ -5240,12 +6014,19 @@ def _extract_modified_symbols(
     for class_name in class_scope_deletions:
         modified_members.pop(class_name, None)
 
+    unchanged_import_names = _unchanged_import_binding_names(
+        old_module=old_module,
+        new_module=new_module,
+    )
+    removal_symbols = removal_symbols - unchanged_import_names
+
     # Non-behavioural edits (docstrings, comments, formatting) never reach the
     # AST, so a symbol that only saw such edits is not modified.  Class members
     # were filtered before transitive expansion; a dropped class takes its member
-    # narrowing with it.  Removal-derived names always stay reported: a name
-    # removed here and re-bound by an import from a different module can still
-    # change behaviour.
+    # narrowing with it.  Removal-derived names always stay reported (unless the
+    # exact same top-level import binding survived unchanged across revisions):
+    # a name removed here and re-bound by an import from a different module can
+    # still change behaviour.
     modified_symbols = (body_modified_symbols - non_behavioral_symbols) | removal_symbols | docstring_modified_symbols
     if not has_runtime_docstring_change and _has_unattributed_scope_docstring_change(
         old_module=old_module,
@@ -5261,7 +6042,7 @@ def _extract_modified_symbols(
     # --- Additive-change classification ---
 
     # If the entire file is new, all symbols are new additions.
-    if file_status == "added":
+    if effective_file_status == "added":
         return SymbolClassification(
             modified_symbols=set(),
             new_symbols=modified_symbols,
@@ -5305,76 +6086,61 @@ def _extract_modified_symbols(
         )
     }
 
-    if not candidate_new:
-        # No candidates — all modified symbols are truly modified
-        return SymbolClassification(
-            modified_symbols=modified_symbols,
-            new_symbols=set(),
-            modified_members=modified_members,
-            has_unattributed_changes=has_unattributed,
-            has_runtime_docstring_change=has_runtime_docstring_change,
-        )
-
-    # Optimization: if the diff has no deletions, existing code was not
-    # removed, so fully-added symbols are confirmed as new.
-    if not has_deletions:
-        truly_new = candidate_new
-        truly_modified = modified_symbols - truly_new
-        return SymbolClassification(
-            modified_symbols=truly_modified,
-            new_symbols=truly_new,
-            modified_members=modified_members,
-            has_unattributed_changes=has_unattributed,
-            has_runtime_docstring_change=has_runtime_docstring_change,
-        )
-
-    # Deletions exist — need to check old file to distinguish rewrites
-    # from genuine additions.
-    old_symbol_map = get_old_symbol_map()
-    if old_symbol_map is None:
-        # Old file unavailable — conservative: treat all candidates as modified
-        return SymbolClassification(
-            modified_symbols=modified_symbols,
-            new_symbols=set(),
-            modified_members=modified_members,
-            has_unattributed_changes=has_unattributed,
-            has_runtime_docstring_change=has_runtime_docstring_change,
-        )
-
-    old_symbols = {symbol_name for _, _, symbol_name in old_symbol_map.top_level}
-    if old_module is not None:
-        old_bound_names = {name for stmt in old_module.body for name in _bound_names_in_scope(statement=stmt)}
-        if "*" in old_bound_names:
-            return SymbolClassification(
-                modified_symbols=modified_symbols,
-                new_symbols=set(),
-                modified_members=modified_members,
-                has_unattributed_changes=has_unattributed,
-                has_runtime_docstring_change=has_runtime_docstring_change,
-            )
-        old_symbols |= old_bound_names
-    old_class_members = {
-        class_name: set(class_info.members) for class_name, class_info in old_symbol_map.class_members.items()
-    }
-
     truly_new: set[str] = set()
-    for symbol_name in candidate_new:
-        if symbol_name not in old_symbols:
-            truly_new.add(symbol_name)
+    truly_modified: set[str] = modified_symbols
 
-    truly_modified = modified_symbols - truly_new
+    if candidate_new:
+        if not has_deletions:
+            # Optimization: if the diff has no deletions, existing code was not
+            # removed, so fully-added symbols are confirmed as new.
+            truly_new = candidate_new
+            truly_modified = modified_symbols - truly_new
+        else:
+            # Deletions exist — need to check old file to distinguish rewrites
+            # from genuine additions.
+            old_symbol_map = get_old_symbol_map()
+            if old_symbol_map is not None:
+                old_symbols = {symbol_name for _, _, symbol_name in old_symbol_map.top_level}
+                old_has_star_import = False
+                if old_module is not None:
+                    old_bound_names = {
+                        name for stmt in old_module.body for name in _bound_names_in_scope(statement=stmt)
+                    }
+                    if "*" in old_bound_names:
+                        old_has_star_import = True
+                    else:
+                        old_symbols |= old_bound_names
 
-    # Enhance modified_members: exclude newly-added class members
-    for class_name, members in list(modified_members.items()):
-        old_members_for_class = old_class_members.get(class_name)
-        if old_members_for_class is not None:
-            # Remove members that didn't exist in old version (they're new)
-            filtered_members = members & old_members_for_class
-            if filtered_members:
-                modified_members[class_name] = filtered_members
-            else:
-                # All members are new — remove class from modified_members
-                del modified_members[class_name]
+                if not old_has_star_import:
+                    old_class_members = {
+                        class_name: set(class_info.members)
+                        for class_name, class_info in old_symbol_map.class_members.items()
+                    }
+                    truly_new = {symbol_name for symbol_name in candidate_new if symbol_name not in old_symbols}
+                    truly_modified = modified_symbols - truly_new
+
+                    # Enhance modified_members: exclude newly-added class members
+                    for class_name, members in list(modified_members.items()):
+                        old_members_for_class = old_class_members.get(class_name)
+                        if old_members_for_class is not None:
+                            # Remove members that didn't exist in old version (they're new)
+                            filtered_members = members & old_members_for_class
+                            if filtered_members:
+                                modified_members[class_name] = filtered_members
+                            else:
+                                # All members are new — remove class from modified_members
+                                del modified_members[class_name]
+
+    truly_modified, modified_members = _expand_intra_module_callers(
+        new_module=new_module,
+        modified_symbols=truly_modified,
+        excluded_symbols=truly_new,
+        modified_members=modified_members,
+        class_members_map=symbol_map.class_members,
+        allow_member_narrowing=not has_unattributed_deletions,
+    )
+    for class_name in class_scope_deletions:
+        modified_members.pop(class_name, None)
 
     return SymbolClassification(
         modified_symbols=truly_modified,
@@ -5386,16 +6152,19 @@ def _extract_modified_symbols(
 
 
 def _find_relevant_conftests_helper(test_file: Path, repo_root: Path) -> set[Path]:
-    """Find conftest.py files in the test's directory hierarchy.
+    """Find in-repo ``conftest.py`` files in the test's directory hierarchy.
+
+    Resolves discovered ``conftest.py`` paths and skips any symlink resolving
+    outside ``repo_root`` so paths align with ``conftest_plugin_map`` keys.
 
     Args:
-        test_file: Test file path
-        repo_root: Repository root path
+        test_file: Test file path.
+        repo_root: Repository root path.
 
     Returns:
-        Set of conftest.py file paths
+        Set of resolved in-repo ``conftest.py`` file paths.
     """
-    relevant = set()
+    relevant: set[Path] = set()
     current = test_file.parent.resolve()
     repo_root_resolved = repo_root.resolve()
 
@@ -5407,7 +6176,9 @@ def _find_relevant_conftests_helper(test_file: Path, repo_root: Path) -> set[Pat
         iteration += 1
         conftest = current / "conftest.py"
         if conftest.exists():
-            relevant.add(conftest)
+            resolved_conftest = conftest.resolve()
+            if resolved_conftest.is_relative_to(repo_root_resolved):
+                relevant.add(resolved_conftest)
 
         if current == repo_root_resolved:
             break
@@ -5421,24 +6192,121 @@ def _find_relevant_conftests_helper(test_file: Path, repo_root: Path) -> set[Pat
     return relevant
 
 
+def _discover_static_pytest_plugin_paths(conftest_path: Path, repo_root: Path) -> set[Path]:
+    """Transitively discover static in-repo ``pytest_plugins`` file paths from a conftest.
+
+    Parses ``conftest_path`` and any statically referenced in-repo
+    ``pytest_plugins`` modules recursively, matching Python's package-over-module
+    precedence (``<pkg>/__init__.py`` before ``<pkg>.py``) and enforcing both
+    lexical and resolved containment inside ``repo_root``.  Declared in-repo
+    targets whose top-level package directory exists in ``repo_root`` are still
+    recorded when the target ``.py`` file is missing on disk so deleted plugins
+    remain associated with their declaring ``conftest.py``.
+
+    Args:
+        conftest_path: Path to a ``conftest.py`` file.
+        repo_root: Repository root path.
+
+    Returns:
+        Set of resolved in-repo ``pytest_plugins`` module file paths.
+    """
+    resolved_root = repo_root.resolve()
+    try:
+        source = conftest_path.read_text(encoding="utf-8")
+        root_tree = ast.parse(source=source, filename=str(conftest_path))
+    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+        logger.info(
+            msg="Failed to parse conftest for static pytest_plugins",
+            extra={"file": str(conftest_path), "error": str(exc)},
+        )
+        return set()
+
+    plugin_modules, is_dynamic = _extract_static_pytest_plugins(tree=root_tree)
+    if is_dynamic or not plugin_modules:
+        return set()
+
+    discovered_paths: set[Path] = set()
+    visited_modules: set[str] = set()
+    pending_modules = list(plugin_modules)
+
+    while pending_modules:
+        module_name = pending_modules.pop()
+        if module_name in visited_modules:
+            continue
+        visited_modules.add(module_name)
+        module_parts = module_name.split(".")
+        if not module_parts or not all(part.isidentifier() for part in module_parts):
+            continue
+        module_base = resolved_root.joinpath(*module_parts)
+        package_candidate = module_base / "__init__.py"
+        module_candidate = module_base.with_suffix(".py")
+        exists_on_disk = False
+        if package_candidate.is_file():
+            candidate_path = package_candidate
+            exists_on_disk = True
+        elif module_candidate.is_file():
+            candidate_path = module_candidate
+            exists_on_disk = True
+        elif len(module_parts) >= 2 and (resolved_root / module_parts[0]).is_dir():
+            candidate_path = package_candidate if module_base.is_dir() else module_candidate
+        else:
+            continue
+
+        if not candidate_path.is_relative_to(resolved_root):
+            continue
+        resolved_candidate = candidate_path.resolve()
+        if not resolved_candidate.is_relative_to(resolved_root):
+            continue
+        discovered_paths.add(resolved_candidate)
+        if not exists_on_disk:
+            continue
+        try:
+            plugin_source = resolved_candidate.read_text(encoding="utf-8")
+            plugin_tree = ast.parse(source=plugin_source, filename=str(resolved_candidate))
+        except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+            logger.info(
+                msg="Failed to parse static pytest_plugins module",
+                extra={"file": str(resolved_candidate), "error": str(exc)},
+            )
+            continue
+        nested_modules, nested_is_dynamic = _extract_static_pytest_plugins(tree=plugin_tree)
+        if not nested_is_dynamic:
+            pending_modules.extend(nested_modules)
+
+    return discovered_paths
+
+
 def _analyze_single_test_dependencies(
-    marked_test: MarkedTest, repo_root: Path, marker_names: set[str]
-) -> tuple[set[Path], set[str], dict[Path, set[str]]]:
+    marked_test: MarkedTest,
+    repo_root: Path,
+    marker_names: set[str],
+    conftest_plugin_map: dict[Path, set[Path]] | None = None,
+) -> tuple[set[Path], set[Path], set[str], dict[Path, set[str]]]:
     """Analyze dependencies for a single marked test (static method for parallel execution).
+
+    Keeps static ``pytest_plugins`` module paths in ``plugin_dependencies``
+    separate from Python-import ``dependencies``, while still walking imports
+    from loaded plugin modules so transitive helper modules imported by a plugin
+    are recorded in ``dependencies``.
 
     Args:
         marked_test: Test to analyze.
         repo_root: Repository root path.
         marker_names: Set of marker names.
+        conftest_plugin_map: Optional mapping from each resolved ``conftest.py``
+            path to its statically resolved in-repo ``pytest_plugins`` module
+            paths.
 
     Returns:
-        Tuple of (dependencies, fixtures, symbol_imports) where
-        ``symbol_imports`` maps resolved dependency paths to the set of
-        specific symbol names imported from that file.  Dependencies
-        absent from ``symbol_imports`` are opaque and require file-level
-        fallback.
+        Tuple of ``(dependencies, plugin_dependencies, fixtures, symbol_imports)``
+        where ``dependencies`` holds Python-import and ``conftest.py`` paths,
+        ``plugin_dependencies`` holds static ``pytest_plugins`` module paths
+        loaded by in-scope conftests, ``fixtures`` holds fixture names used by
+        the test, and ``symbol_imports`` maps resolved dependency paths to the
+        set of specific symbol names imported from that file.
     """
     dependencies: set[Path] = set()
+    plugin_dependencies: set[Path] = set()
     fixtures: set[str] = set()
     symbol_imports: dict[Path, set[str]] = {}
 
@@ -5459,13 +6327,18 @@ def _analyze_single_test_dependencies(
         # Extract fixtures used by the test
         fixtures = _extract_fixtures_from_file(file_path=marked_test.file_path, marker_names=marker_names)
 
-        # Add conftest files in the test's directory hierarchy
+        # Add conftest files in the test's directory hierarchy and track their
+        # static pytest_plugins separately from Python-import dependencies
         conftest_deps = _find_relevant_conftests_helper(test_file=marked_test.file_path, repo_root=repo_root)
         dependencies.update(conftest_deps)
+        if conftest_plugin_map:
+            for conftest_dep in conftest_deps:
+                plugin_dependencies.update(conftest_plugin_map.get(conftest_dep, set()))
 
-        # Analyze transitive imports (1-2 levels deep)
+        # Analyze transitive imports (1-2 levels deep), seeding from both
+        # Python-import dependencies and loaded static pytest_plugins modules
         visited: set[Path] = set()
-        to_visit = list(dependencies)
+        to_visit = list(dependencies | plugin_dependencies)
         current_depth = 0
         max_depth = MAX_TRANSITIVE_IMPORT_DEPTH
 
@@ -5474,7 +6347,7 @@ def _analyze_single_test_dependencies(
             to_visit = []
 
             for dep_file in current_level:
-                if dep_file in visited or dep_file.suffix != ".py":
+                if dep_file in visited or dep_file.suffix != ".py" or not dep_file.is_file():
                     continue
 
                 visited.add(dep_file)
@@ -5488,12 +6361,12 @@ def _analyze_single_test_dependencies(
 
             current_depth += 1
 
-    except (SyntaxError, UnicodeDecodeError, OSError) as e:  # fmt: skip
+    except (SyntaxError, UnicodeDecodeError, OSError) as exc:  # fmt: skip
         logger.info(
-            msg="Error analyzing test dependencies", extra={"file": str(marked_test.file_path), "error": str(e)}
+            msg="Error analyzing test dependencies", extra={"file": str(marked_test.file_path), "error": str(exc)}
         )
 
-    return dependencies, fixtures, symbol_imports
+    return dependencies, plugin_dependencies, fixtures, symbol_imports
 
 
 def _expand_used_fixtures(
@@ -5530,6 +6403,350 @@ def _expand_used_fixtures(
     return used_fixtures
 
 
+def _iter_runtime_ast_nodes(node: ast.AST) -> Iterator[ast.AST]:
+    """Yield AST nodes reachable at runtime, skipping ``if TYPE_CHECKING:`` bodies.
+
+    Args:
+        node: Root AST node to traverse.
+
+    Yields:
+        AST nodes in runtime-executed branches.
+    """
+    pending: list[ast.AST] = [node]
+    while pending:
+        current = pending.pop()
+        yield current
+        if isinstance(current, ast.If) and ImportVisitor._is_type_checking_guard(node=current):
+            pending.extend(reversed(current.orelse))
+            continue
+        pending.extend(reversed(list(ast.iter_child_nodes(node=current))))
+
+
+def _compute_intermediate_proven_safe_names(
+    intermediate_path: Path,
+    changed_file: Path,
+    overlapping: set[str],
+    repo_root: Path,
+) -> frozenset[str]:
+    """Compute top-level names in an intermediate module proven unaffected by ``overlapping``.
+
+    Analyzes ``intermediate_path`` to identify top-level definitions and
+    explicit non-overlapping imports (from other modules or unchanged symbols
+    from ``changed_file``) that neither transitively reference any local
+    binding of ``overlapping`` nor are affected by import-time side effects or
+    control-flow mutations.  Local overlapping ``from <changed_file>`` imports
+    inside function or method bodies taint the enclosing definition (propagating
+    through intra-module callers), and a non-``changed_file`` top-level star
+    import clears previously collected safe names so potentially shadowed
+    bindings are not treated as safe.  Fails closed (returns an empty
+    frozenset) on any read/parse error, opaque import of ``changed_file``
+    (including ``import pkg.submod`` and ``from pkg.submod import ...`` when
+    ``changed_file`` is an ancestor package ``__init__.py``), relative ``from``
+    import, runtime ``from`` import targeting ``changed_file`` inside a
+    structural/conditional/``TYPE_CHECKING``-``else`` statement or non-method
+    class body, unmapped overlapping symbol, or any non-pure import-time
+    evaluated expression referencing an expanded affected symbol (including
+    structural statements, non-pure assignment/annotation expressions,
+    function/class decorators, non-pure defaults/annotations, class
+    bases/keywords, and non-pure class-body statements).
+
+    Args:
+        intermediate_path: Path to the intermediate module imported by a conftest.
+        changed_file: Path to the changed module imported by ``intermediate_path``.
+        overlapping: Modified symbol names from ``changed_file`` imported by
+            ``intermediate_path``.
+        repo_root: Repository root path for resolving imports.
+
+    Returns:
+        Frozenset of top-level names in ``intermediate_path`` proven unaffected
+        by ``overlapping``.  Empty when analysis must fail closed.
+    """
+    try:
+        source = intermediate_path.read_text(encoding="utf-8")
+        intermediate_tree = ast.parse(source=source, filename=str(intermediate_path))
+    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+        logger.info(
+            msg="Failed to parse intermediate module for transitive symbol narrowing",
+            extra={"file": str(intermediate_path), "error": str(exc)},
+        )
+        return frozenset()
+
+    local_overlapping: set[str] = set()
+    matched_overlapping: set[str] = set()
+    defined_names: set[str] = set()
+    safe_import_names: set[str] = set()
+    structural_bound_names: set[str] = set()
+    structural_statements: list[ast.stmt] = []
+
+    def has_opaque_changed_import(statement: ast.stmt) -> bool:
+        for runtime_node in _iter_runtime_ast_nodes(node=statement):
+            if isinstance(runtime_node, ast.Import):
+                for alias in runtime_node.names:
+                    module_parts = alias.name.split(".")
+                    for prefix_len in range(1, len(module_parts) + 1):
+                        prefix = ".".join(module_parts[:prefix_len])
+                        if _resolve_module_to_path(module=prefix, repo_root=repo_root) == changed_file:
+                            return True
+            elif isinstance(runtime_node, ast.ImportFrom):
+                if runtime_node.level > 0:
+                    return True
+                if runtime_node.module:
+                    if changed_file.name == "__init__.py":
+                        module_parts = runtime_node.module.split(".")
+                        for prefix_len in range(1, len(module_parts)):
+                            prefix = ".".join(module_parts[:prefix_len])
+                            if _resolve_module_to_path(module=prefix, repo_root=repo_root) == changed_file:
+                                return True
+                    resolved_target = _resolve_module_to_path(module=runtime_node.module, repo_root=repo_root)
+                    if resolved_target == changed_file:
+                        if any(alias.name == "*" for alias in runtime_node.names):
+                            return True
+                    else:
+                        for alias in runtime_node.names:
+                            if (
+                                alias.name != "*"
+                                and _resolve_module_to_path(
+                                    module=f"{runtime_node.module}.{alias.name}",
+                                    repo_root=repo_root,
+                                )
+                                == changed_file
+                            ):
+                                return True
+        return False
+
+    def has_changed_from_import(statement: ast.stmt) -> bool:
+        for runtime_node in _iter_runtime_ast_nodes(node=statement):
+            if (
+                isinstance(runtime_node, ast.ImportFrom)
+                and runtime_node.level == 0
+                and runtime_node.module
+                and _resolve_module_to_path(module=runtime_node.module, repo_root=repo_root) == changed_file
+            ):
+                return True
+        return False
+
+    for stmt in intermediate_tree.body:
+        if _is_bare_string_statement(statement=stmt):
+            continue
+
+        if isinstance(stmt, ast.If) and ImportVisitor._is_type_checking_guard(node=stmt):
+            if not stmt.orelse:
+                continue
+            for else_stmt in stmt.orelse:
+                if has_opaque_changed_import(statement=else_stmt) or has_changed_from_import(statement=else_stmt):
+                    return frozenset()
+                structural_statements.append(else_stmt)
+                bound_in_else = _bound_names_in_scope(statement=else_stmt)
+                if "*" in bound_in_else:
+                    return frozenset()
+                structural_bound_names.update(bound_in_else)
+            continue
+
+        if has_opaque_changed_import(statement=stmt):
+            return frozenset()
+
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                safe_import_names.add(alias.asname or alias.name.split(".")[0])
+            continue
+
+        if isinstance(stmt, ast.ImportFrom):
+            if any(alias.name == "*" for alias in stmt.names):
+                # Non-changed_file star import can shadow earlier top-level bindings.
+                defined_names.clear()
+                safe_import_names.clear()
+                continue
+            if stmt.level == 0 and stmt.module:
+                resolved_target = _resolve_module_to_path(module=stmt.module, repo_root=repo_root)
+                if resolved_target == changed_file:
+                    for alias in stmt.names:
+                        local_name = alias.asname or alias.name
+                        if alias.name in overlapping:
+                            local_overlapping.add(local_name)
+                            matched_overlapping.add(alias.name)
+                        else:
+                            safe_import_names.add(local_name)
+                else:
+                    for alias in stmt.names:
+                        safe_import_names.add(alias.asname or alias.name)
+            else:
+                return frozenset()
+            continue
+
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined_names.add(stmt.name)
+            if isinstance(stmt, ast.ClassDef):
+                for member in stmt.body:
+                    if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and has_changed_from_import(
+                        statement=member
+                    ):
+                        return frozenset()
+            for runtime_node in _iter_runtime_ast_nodes(node=stmt):
+                if (
+                    isinstance(runtime_node, ast.ImportFrom)
+                    and runtime_node.level == 0
+                    and runtime_node.module
+                    and _resolve_module_to_path(module=runtime_node.module, repo_root=repo_root) == changed_file
+                ):
+                    for alias in runtime_node.names:
+                        if alias.name in overlapping:
+                            local_overlapping.add(stmt.name)
+                            matched_overlapping.add(alias.name)
+            continue
+
+        if isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+            target_names = {target.id for target in stmt.targets if isinstance(target, ast.Name)}
+            defined_names.update(target_names)
+            structural_bound_names.update(_bound_names_in_scope(statement=stmt) - target_names)
+            continue
+
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            defined_names.add(stmt.target.id)
+            structural_bound_names.update(_bound_names_in_scope(statement=stmt) - {stmt.target.id})
+            continue
+
+        if has_changed_from_import(statement=stmt):
+            return frozenset()
+        structural_statements.append(stmt)
+        bound_in_stmt = _bound_names_in_scope(statement=stmt)
+        if "*" in bound_in_stmt:
+            return frozenset()
+        structural_bound_names.update(bound_in_stmt)
+
+    if not local_overlapping or matched_overlapping != overlapping:
+        return frozenset()
+
+    expanded_symbols, _ = _expand_intra_module_callers(
+        new_module=intermediate_tree,
+        modified_symbols=local_overlapping,
+        excluded_symbols=set(),
+        modified_members={},
+        class_members_map={},
+        allow_member_narrowing=False,
+    )
+
+    for structural_stmt in structural_statements:
+        if _collect_free_name_references(node=structural_stmt) & expanded_symbols:
+            return frozenset()
+
+    def expr_has_non_pure_affected_ref(expr: ast.expr) -> bool:
+        return not _is_pure_definition_expr(expr=expr) and bool(
+            _collect_free_name_references(node=expr) & expanded_symbols
+        )
+
+    def class_has_unsafe_import_time_ref(class_node: ast.ClassDef) -> bool:
+        for decorator in class_node.decorator_list:
+            if _collect_free_name_references(node=decorator) & expanded_symbols:
+                return True
+        for base_expr in class_node.bases:
+            if _collect_free_name_references(node=base_expr) & expanded_symbols:
+                return True
+        for keyword in class_node.keywords:
+            if _collect_free_name_references(node=keyword.value) & expanded_symbols:
+                return True
+        for type_param in class_node.type_params:
+            if _collect_free_name_references(node=type_param) & expanded_symbols:
+                return True
+        for member in class_node.body:
+            if _is_bare_string_statement(statement=member):
+                continue
+            if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if bool(_collect_unsafe_function_header_references(func_node=member) & expanded_symbols):
+                    return True
+            elif isinstance(member, ast.ClassDef):
+                if class_has_unsafe_import_time_ref(class_node=member):
+                    return True
+            elif isinstance(member, ast.Assign) and all(isinstance(target, ast.Name) for target in member.targets):
+                if expr_has_non_pure_affected_ref(expr=member.value):
+                    return True
+            elif isinstance(member, ast.AnnAssign) and isinstance(member.target, ast.Name):
+                if expr_has_non_pure_affected_ref(expr=member.annotation):
+                    return True
+                if member.value is not None and expr_has_non_pure_affected_ref(expr=member.value):
+                    return True
+            elif _collect_free_name_references(node=member) & expanded_symbols:
+                return True
+        return False
+
+    for stmt in intermediate_tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if bool(_collect_unsafe_function_header_references(func_node=stmt) & expanded_symbols):
+                return frozenset()
+        elif isinstance(stmt, ast.ClassDef):
+            if class_has_unsafe_import_time_ref(class_node=stmt):
+                return frozenset()
+        elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
+            if expr_has_non_pure_affected_ref(expr=stmt.value):
+                return frozenset()
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if expr_has_non_pure_affected_ref(expr=stmt.annotation):
+                return frozenset()
+            if stmt.value is not None and expr_has_non_pure_affected_ref(expr=stmt.value):
+                return frozenset()
+
+    return frozenset((defined_names | safe_import_names) - expanded_symbols - structural_bound_names)
+
+
+def _narrow_intermediate_affected_symbols(
+    intermediate_path: Path,
+    changed_file: Path,
+    overlapping: set[str],
+    conftest_imported: set[str],
+    repo_root: Path,
+    narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] | None = None,
+    narrowing_cache_lock: threading.Lock | None = None,
+) -> set[str]:
+    """Narrow ``conftest_imported`` to symbols in ``intermediate_path`` affected by ``overlapping``.
+
+    Uses per-run caching keyed by ``(intermediate_path, changed_file, frozenset(overlapping))``
+    (protected by ``narrowing_cache_lock`` when provided) so each intermediate
+    module is parsed and analyzed once across worker threads.
+
+    Args:
+        intermediate_path: Intermediate module imported by a ``conftest.py``.
+        changed_file: Changed module imported by ``intermediate_path``.
+        overlapping: Modified symbols from ``changed_file`` imported by
+            ``intermediate_path``.
+        conftest_imported: Symbols imported by ``conftest.py`` from
+            ``intermediate_path``.
+        repo_root: Repository root path for resolving module imports.
+        narrowing_cache: Optional per-run cache mapping
+            ``(intermediate_path, changed_file, frozenset(overlapping))`` to
+            proven-safe top-level names in ``intermediate_path``.
+        narrowing_cache_lock: Optional lock synchronizing reads and writes to
+            ``narrowing_cache`` across threads.
+
+    Returns:
+        Subset of ``conftest_imported`` that may be affected by ``overlapping``
+        in ``changed_file`` (or all of ``conftest_imported`` on fail-closed
+        conditions).
+    """
+    cache_key = (intermediate_path, changed_file, frozenset(overlapping))
+    if narrowing_cache is not None:
+        if narrowing_cache_lock is not None:
+            with narrowing_cache_lock:
+                cached_safe_names = narrowing_cache.get(cache_key)
+        else:
+            cached_safe_names = narrowing_cache.get(cache_key)
+        if cached_safe_names is not None:
+            return conftest_imported - cached_safe_names
+
+    proven_safe_names = _compute_intermediate_proven_safe_names(
+        intermediate_path=intermediate_path,
+        changed_file=changed_file,
+        overlapping=overlapping,
+        repo_root=repo_root,
+    )
+    if narrowing_cache is not None:
+        if narrowing_cache_lock is not None:
+            with narrowing_cache_lock:
+                narrowing_cache[cache_key] = proven_safe_names
+        else:
+            narrowing_cache[cache_key] = proven_safe_names
+
+    return conftest_imported - proven_safe_names
+
+
 def _check_conftest_pathway(
     changed_file: Path,
     marked_test: MarkedTest,
@@ -5538,44 +6755,65 @@ def _check_conftest_pathway(
     modified_symbols_cache: dict[Path, SymbolClassification | None],
     fixtures_dict: dict[str, Fixture],
     repo_root: Path,
+    intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] | None = None,
+    intermediate_narrowing_lock: threading.Lock | None = None,
+    fallback_if_unresolved: bool = True,
 ) -> tuple[bool, list[str]]:
-    """Check if a changed file affects a test via conftest transitive imports.
+    """Check if a changed file affects a test via conftest or plugin imports.
 
-    When a changed file is in a test's dependency set but not directly in
-    the test's ``symbol_imports``, checks whether any conftest file in the
-    test's hierarchy provides a pathway to the changed file via its own
-    imports.
+    Inspects every ``conftest.py`` and static ``pytest_plugins`` module in
+    ``marked_test.dependencies | marked_test.plugin_dependencies`` to check
+    whether any fixture used (directly or transitively) by ``marked_test`` is
+    affected by ``changed_file`` via opaque imports (honoring
+    ``has_unattributed_changes`` and ``has_runtime_docstring_change``), direct
+    symbol imports, or 1-hop transitive intermediate module imports (narrowed
+    via ``_narrow_intermediate_affected_symbols``).
 
     Args:
         changed_file: The changed file to check.
         marked_test: The test being checked for impact.
-        conftest_symbol_imports: Mapping of conftest paths to their resolved
-            symbol imports.
-        conftest_opaque_deps: Mapping of conftest paths to file paths they
-            import opaquely.
+        conftest_symbol_imports: Mapping of conftest/plugin paths to their
+            resolved symbol imports.
+        conftest_opaque_deps: Mapping of conftest/plugin paths to file paths
+            they import opaquely.
         modified_symbols_cache: Pre-computed mapping of changed file paths
             to their symbol classifications.
         fixtures_dict: Dictionary of all fixtures.
         repo_root: Repository root path.
+        intermediate_narrowing_cache: Optional per-run cache for transitive
+            intermediate symbol narrowing.
+        intermediate_narrowing_lock: Optional lock synchronizing access to
+            ``intermediate_narrowing_cache`` across worker threads.
+        fallback_if_unresolved: When ``True``, fall back conservatively to
+            file-level flagging if no conftest/plugin pathway mentions
+            ``changed_file``.  When ``False`` (used when ``marked_test``
+            already has an explicit non-overlapping ``symbol_imports`` entry
+            for ``changed_file``), return ``(False, [])`` instead.
 
     Returns:
-        Tuple of (is_affected, matching_deps) where is_affected is True if
-        the test is affected via a conftest pathway, and matching_deps is
-        the list of dependency description strings.
+        Tuple of ``(is_affected, matching_deps)`` where ``is_affected`` is
+        ``True`` if the test is affected via a conftest/plugin pathway (or
+        file-level fallback when ``fallback_if_unresolved`` is ``True``), and
+        ``matching_deps`` is the list of dependency description strings.
     """
     matching_deps: list[str] = []
     conftest_resolved = False
     used_fixtures = _expand_used_fixtures(direct_fixtures=marked_test.fixtures, fixtures_dict=fixtures_dict)
 
-    for conftest_path in marked_test.dependencies:
-        if conftest_path.name != "conftest.py":
+    for conftest_path in marked_test.dependencies | marked_test.plugin_dependencies:
+        if (
+            conftest_path.name != "conftest.py"
+            and conftest_path not in marked_test.plugin_dependencies
+            and conftest_path not in conftest_symbol_imports
+            and conftest_path not in conftest_opaque_deps
+        ):
             continue
 
         # Check if conftest opaquely imports the changed file
         opaque_set = conftest_opaque_deps.get(conftest_path, set())
+        classification = modified_symbols_cache.get(changed_file)
         if changed_file in opaque_set:
             # Try symbol-level narrowing before falling back to file-level
-            classification = modified_symbols_cache.get(changed_file)
             if classification is None or classification.has_runtime_docstring_change:
                 matching_deps.append(
                     f"{changed_file.relative_to(repo_root)} (opaque import via {conftest_path.relative_to(repo_root)})"
@@ -5599,7 +6837,6 @@ def _check_conftest_pathway(
                     f"{changed_file.relative_to(repo_root)} (opaque import via {conftest_path.relative_to(repo_root)})"
                 )
                 return True, matching_deps
-            fixture_match = False
             for fixture_name, fixture in fixtures_dict.items():
                 if (
                     fixture.file_path == conftest_path
@@ -5610,97 +6847,146 @@ def _check_conftest_pathway(
                     matching_deps.append(
                         f"{changed_file.relative_to(repo_root)} (via fixture {fixture_name}: {symbols_str})"
                     )
-                    fixture_match = True
-                    break
-            if fixture_match:
-                return True, matching_deps
-            # No fixture calls modified symbols — pathway resolved as safe
-            conftest_resolved = True
-            continue
-
-        # Check if conftest imports specific symbols from the changed file
-        conftest_syms = conftest_symbol_imports.get(conftest_path, {})
-        if changed_file not in conftest_syms:
-            # Check transitive path: conftest -> intermediate -> changed_file
-            for intermediate_path, conftest_imported_from_intermediate in conftest_syms.items():
-                intermediate_syms = _extract_symbol_imports_from_file(file_path=intermediate_path, repo_root=repo_root)
-                if changed_file not in intermediate_syms:
-                    continue
-
-                # Transitive path found — apply symbol narrowing if diff available
-                classification = modified_symbols_cache.get(changed_file)
-                if classification is not None and classification.has_runtime_docstring_change:
-                    matching_deps.append(str(changed_file.relative_to(repo_root)))
                     return True, matching_deps
-                if classification is not None:
-                    intermediate_imported = intermediate_syms[changed_file]
-                    overlapping = intermediate_imported & classification.modified_symbols
-                    if not overlapping:
-                        conftest_resolved = True
-                        continue
+            # No fixture directly calls modified symbols — direct pathway resolved,
+            # still evaluate transitive intermediates on this conftest.
+            conftest_resolved = True
 
-                # Diff unavailable or modified symbols overlap — apply fixture narrowing
-                fixture_match = False
+        # Check if conftest directly imports specific symbols from the changed file
+        conftest_syms = conftest_symbol_imports.get(conftest_path, {})
+        if changed_file in conftest_syms:
+            conftest_imported = conftest_syms[changed_file]
+            if classification is not None and classification.has_runtime_docstring_change:
+                matching_deps.append(str(changed_file.relative_to(repo_root)))
+                return True, matching_deps
+
+            symbols_to_check = (
+                conftest_imported if classification is None else conftest_imported & classification.modified_symbols
+            )
+            if symbols_to_check:
                 for fixture_name, fixture in fixtures_dict.items():
                     if (
                         fixture.file_path == conftest_path
                         and fixture_name in used_fixtures
-                        and fixture.function_calls & conftest_imported_from_intermediate
+                        and fixture.function_calls & symbols_to_check
                     ):
-                        symbols_str = ", ".join(sorted(fixture.function_calls & conftest_imported_from_intermediate))
+                        symbols_str = ", ".join(sorted(fixture.function_calls & symbols_to_check))
                         matching_deps.append(
-                            f"{changed_file.relative_to(repo_root)} (via "
-                            f"{intermediate_path.relative_to(repo_root)} -> fixture {fixture_name}: {symbols_str})"
+                            f"{changed_file.relative_to(repo_root)} (via fixture {fixture_name}: {symbols_str})"
                         )
-                        fixture_match = True
-                        break
+                        return True, matching_deps
+            conftest_resolved = True
 
-                conftest_resolved = True
-                if fixture_match:
-                    return True, matching_deps
-
-            continue
-
-        # Conftest imports specific symbols from the changed file
-        conftest_imported = conftest_syms[changed_file]
-        classification = modified_symbols_cache.get(changed_file)
-        if classification is not None and classification.has_runtime_docstring_change:
-            matching_deps.append(str(changed_file.relative_to(repo_root)))
-            return True, matching_deps
-
-        if classification is not None:
-            overlapping = conftest_imported & classification.modified_symbols
-            if not overlapping:
-                # Conftest imports from this file but none of the modified symbols
-                # — this conftest pathway is resolved as safe
-                conftest_resolved = True
+        # Check transitive path: conftest -> intermediate (symbol import) -> changed_file
+        for intermediate_path, conftest_imported_from_intermediate in conftest_syms.items():
+            if intermediate_path == changed_file:
+                continue
+            intermediate_syms, intermediate_opaque_deps = _extract_file_imports(
+                file_path=intermediate_path,
+                repo_root=repo_root,
+            )
+            is_opaque_hop = changed_file in intermediate_opaque_deps
+            if not is_opaque_hop and changed_file not in intermediate_syms:
                 continue
 
-        # Diff unavailable or modified symbols overlap — apply fixture narrowing
-        # Check if any fixture from this conftest calls the imported symbols
-        # AND the test uses that fixture
-        symbols_to_check = (
-            conftest_imported if classification is None else conftest_imported & classification.modified_symbols
-        )
-        fixture_match = False
-        for fixture_name, fixture in fixtures_dict.items():
-            if (
-                fixture.file_path == conftest_path
-                and fixture_name in used_fixtures
-                and fixture.function_calls & symbols_to_check
-            ):
-                symbols_str = ", ".join(sorted(fixture.function_calls & symbols_to_check))
-                matching_deps.append(
-                    f"{changed_file.relative_to(repo_root)} (via fixture {fixture_name}: {symbols_str})"
-                )
-                fixture_match = True
-                break
+            # Transitive path found — apply symbol narrowing if diff available
+            if classification is not None and classification.has_runtime_docstring_change:
+                matching_deps.append(str(changed_file.relative_to(repo_root)))
+                return True, matching_deps
 
-        conftest_resolved = True
-        if fixture_match:
-            return True, matching_deps
+            symbols_to_check = conftest_imported_from_intermediate
+            if is_opaque_hop:
+                if classification is None or classification.has_unattributed_changes:
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (opaque transitive via "
+                        f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
+                if not classification.modified_symbols:
+                    conftest_resolved = True
+                    continue
+            elif classification is not None:
+                intermediate_imported = intermediate_syms[changed_file]
+                overlapping = intermediate_imported & classification.modified_symbols
+                if not overlapping:
+                    conftest_resolved = True
+                    continue
+                symbols_to_check = _narrow_intermediate_affected_symbols(
+                    intermediate_path=intermediate_path,
+                    changed_file=changed_file,
+                    overlapping=overlapping,
+                    conftest_imported=conftest_imported_from_intermediate,
+                    repo_root=repo_root,
+                    narrowing_cache=intermediate_narrowing_cache,
+                    narrowing_cache_lock=intermediate_narrowing_lock,
+                )
+                if not symbols_to_check:
+                    conftest_resolved = True
+                    continue
+
+            # Diff unavailable, opaque hop, or modified symbols overlap — apply fixture narrowing
+            for fixture_name, fixture in fixtures_dict.items():
+                if (
+                    fixture.file_path == conftest_path
+                    and fixture_name in used_fixtures
+                    and fixture.function_calls & symbols_to_check
+                ):
+                    symbols_str = ", ".join(sorted(fixture.function_calls & symbols_to_check))
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (via "
+                        f"{intermediate_path.relative_to(repo_root)} -> fixture {fixture_name}: {symbols_str})"
+                    )
+                    return True, matching_deps
+
+            conftest_resolved = True
+
+        # Check transitive path: conftest -> opaque_intermediate -> changed_file
+        for opaque_intermediate in opaque_set:
+            if opaque_intermediate == changed_file:
+                continue
+            opaque_intermediate_syms, opaque_intermediate_opaque_deps = _extract_file_imports(
+                file_path=opaque_intermediate,
+                repo_root=repo_root,
+            )
+            if changed_file not in opaque_intermediate_syms and changed_file not in opaque_intermediate_opaque_deps:
+                continue
+            if (
+                classification is not None
+                and not classification.has_runtime_docstring_change
+                and not classification.has_unattributed_changes
+                and not classification.modified_symbols
+            ):
+                conftest_resolved = True
+                continue
+            if (
+                changed_file in opaque_intermediate_syms
+                and changed_file not in opaque_intermediate_opaque_deps
+                and classification is not None
+                and not classification.has_runtime_docstring_change
+                and not (opaque_intermediate_syms[changed_file] & classification.modified_symbols)
+            ):
+                conftest_resolved = True
+                continue
+            uses_conftest_fixture = any(
+                fixture.file_path == conftest_path and fixture_name in used_fixtures
+                for fixture_name, fixture in fixtures_dict.items()
+            )
+            if (
+                uses_conftest_fixture
+                or classification is None
+                or classification.has_runtime_docstring_change
+                or classification.has_unattributed_changes
+            ):
+                matching_deps.append(
+                    f"{changed_file.relative_to(repo_root)} (opaque transitive via "
+                    f"{conftest_path.relative_to(repo_root)} -> {opaque_intermediate.relative_to(repo_root)})"
+                )
+                return True, matching_deps
+            conftest_resolved = True
 
     if not conftest_resolved:
+        if not fallback_if_unresolved:
+            return False, []
         # No conftest pathway found — file-level fallback (conservative)
         matching_deps.append(str(changed_file.relative_to(repo_root)))
         return True, matching_deps
@@ -5743,19 +7029,28 @@ def _check_test_impact(
     pr_head_ref: str | None = None,
     local_head_ref: str | None = None,
     force_file_level: bool = False,
+    intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] | None = None,
+    intermediate_narrowing_lock: threading.Lock | None = None,
+    plugin_declaring_conftests: dict[Path, list[Path]] | None = None,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
 
+    Uses fixture-level analysis for ``conftest.py`` files and in-scope static
+    ``pytest_plugins`` modules (including flagging tests in a declaring
+    conftest's scope when a declared plugin module is missing/removed).  For
+    non-``conftest.py`` static ``pytest_plugins`` modules that are ALSO
+    imported via Python imports (``changed_file in marked_test.dependencies``),
+    falls through after the fixture check to normal symbol-level, opaque, and
+    conftest-pathway analysis so non-fixture consumers are never missed.
+
     Uses symbol-level analysis for non-conftest dependencies when
     ``modified_symbols_cache`` is provided and the test has symbol-level
-    import information.  Falls back to file-level dependency tracking
-    when symbol-level data is unavailable (opaque imports, diff failures,
-    or module-level changes).
-
-    For dependencies that are in the test's dependency set but not in
-    the test's direct ``symbol_imports``, checks whether any conftest
-    file in the test's hierarchy provides a pathway to the changed file,
-    enabling symbol-level analysis through conftest transitive imports.
+    import information (delegating to
+    ``_check_conftest_pathway(..., fallback_if_unresolved=False)`` when direct
+    imported symbols do not overlap so transitive conftest pathways and opaque
+    unattributed changes are evaluated identically).  Falls back to file-level
+    dependency tracking when symbol-level data is unavailable (opaque imports,
+    diff failures, or module-level changes).
 
     Args:
         node_id: Test node ID.
@@ -5769,11 +7064,12 @@ def _check_test_impact(
             to their symbol classifications, or ``None`` for file-level
             fallback.
         conftest_modified_items_cache: Pre-computed mapping of changed
-            conftest.py paths to their (modified fixtures, modified functions),
-            so the same conftest is analysed once instead of once per test.
-        conftest_symbol_imports: Mapping of conftest path to its resolved
-            symbol imports (file path -> symbol names).
-        conftest_opaque_deps: Mapping of conftest path to file paths it
+            conftest.py and static ``pytest_plugins`` paths to their
+            ``(modified_fixtures, modified_functions)``, so each file is
+            analysed once instead of once per test.
+        conftest_symbol_imports: Mapping of conftest/plugin path to its
+            resolved symbol imports (file path -> symbol names).
+        conftest_opaque_deps: Mapping of conftest/plugin path to file paths it
             imports opaquely (bare import / star import).
         pr_diffs_cache: Optional pre-fetched mapping of relative file paths
             to their unified diff content.
@@ -5787,8 +7083,16 @@ def _check_test_impact(
         local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
         force_file_level: When ``True`` (e.g. after a PR head SHA mismatch),
             skip all symbol and conftest narrowing and flag the test whenever
-            any changed file matches the test file, its dependencies, or an
-            in-scope ``conftest.py``.
+            any changed file matches the test file, its dependencies, its
+            ``plugin_dependencies``, an in-scope ``conftest.py``, or a plugin
+            whose declaring ``conftest.py`` encloses the test.
+        intermediate_narrowing_cache: Optional per-run cache for transitive
+            intermediate symbol narrowing.
+        intermediate_narrowing_lock: Optional lock synchronizing access to
+            ``intermediate_narrowing_cache`` across worker threads.
+        plugin_declaring_conftests: Optional mapping from each static
+            ``pytest_plugins`` module path to the ``conftest.py`` path(s)
+            declaring it.
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -5801,18 +7105,26 @@ def _check_test_impact(
         conftest_symbol_imports = {}
     if conftest_opaque_deps is None:
         conftest_opaque_deps = {}
+    if plugin_declaring_conftests is None:
+        plugin_declaring_conftests = {}
 
     test_affected = False
     matching_deps: list[str] = []
 
     for changed_file in changed_set:
+        declaring_conftests = plugin_declaring_conftests.get(changed_file, [])
         if force_file_level:
             if (
                 changed_file == marked_test.file_path
                 or changed_file in marked_test.dependencies
+                or changed_file in marked_test.plugin_dependencies
                 or (
                     changed_file.name == "conftest.py"
                     and _is_conftest_in_test_scope(conftest_path=changed_file, test_file=marked_test.file_path)
+                )
+                or any(
+                    _is_conftest_in_test_scope(conftest_path=declaring_conftest, test_file=marked_test.file_path)
+                    for declaring_conftest in declaring_conftests
                 )
             ):
                 test_affected = True
@@ -5875,68 +7187,118 @@ def _check_test_impact(
             # functions changed in the same file) — don't flag this test
             continue
 
-        # Special handling for conftest.py: use fixture-level analysis
-        if changed_file.name == "conftest.py":
-            # Resolve file status for the conftest file
+        # Special handling for conftest.py and static pytest_plugins fixture modules:
+        # use fixture-level analysis for tests in fixture scope, while allowing
+        # non-conftest.py plugin modules to fall through to Python-import analysis
+        # for direct, opaque, or transitive Python-import consumers.
+        is_conftest_file = changed_file.name == "conftest.py"
+        is_fixture_provider = (
+            is_conftest_file
+            or changed_file in marked_test.plugin_dependencies
+            or bool(declaring_conftests)
+            or changed_file in conftest_modified_items_cache
+            or changed_file in conftest_symbol_imports
+            or changed_file in conftest_opaque_deps
+        )
+        if is_fixture_provider:
+            # Resolve file status for the conftest/plugin file
             file_status_conftest: str | None = None
             if pr_file_statuses:
                 rel = _format_repo_relative_path(file_path=changed_file, repo_root=repo_root)
                 file_status_conftest = pr_file_statuses.get(rel)
 
-            if not (
-                changed_file in marked_test.dependencies
-                or (
-                    (not changed_file.exists() or file_status_conftest in ("removed", "added", "renamed"))
+            is_missing_or_lifecycle_change = not changed_file.exists() or file_status_conftest in (
+                "removed",
+                "added",
+                "renamed",
+            )
+            if is_conftest_file:
+                in_fixture_scope = changed_file in marked_test.dependencies or (
+                    is_missing_or_lifecycle_change
                     and _is_conftest_in_test_scope(conftest_path=changed_file, test_file=marked_test.file_path)
                 )
-            ):
-                continue
-
-            if changed_file in conftest_modified_items_cache:
-                modified_fixtures, modified_functions = conftest_modified_items_cache[changed_file]
             else:
-                modified_fixtures, modified_functions = _extract_modified_items_from_conftest(
-                    changed_file=changed_file,
-                    base_branch=base_branch,
-                    repo_root=repo_root,
-                    github_pr_info=github_pr_info,
-                    pr_diffs_cache=pr_diffs_cache,
-                    file_status=file_status_conftest,
-                    is_checkout=is_checkout,
-                    pr_head_ref=pr_head_ref,
-                    local_head_ref=local_head_ref,
+                in_fixture_scope = changed_file in marked_test.plugin_dependencies or any(
+                    _is_conftest_in_test_scope(conftest_path=declaring_conftest, test_file=marked_test.file_path)
+                    for declaring_conftest in declaring_conftests
                 )
 
-            # None signals a structural or unclassifiable conftest change
-            # (pytest_plugins modified, or no parsable revision) — flag the test
-            # unconditionally since fixture loading may change
-            if modified_fixtures is None or modified_functions is None:
-                test_affected = True
-                matching_deps.append(
-                    f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
-                    "(structural or unclassifiable conftest change — conservative)"
+            if in_fixture_scope:
+                if not is_conftest_file and (not changed_file.exists() or file_status_conftest == "removed"):
+                    # A deleted plugin still listed in an in-scope conftest's
+                    # pytest_plugins fails collection for every test in scope.
+                    test_affected = True
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                        "(missing pytest_plugins module — conservative)"
+                    )
+                    continue
+
+                if changed_file in conftest_modified_items_cache:
+                    modified_fixtures, modified_functions = conftest_modified_items_cache[changed_file]
+                else:
+                    modified_fixtures, modified_functions = _extract_modified_items_from_conftest(
+                        changed_file=changed_file,
+                        base_branch=base_branch,
+                        repo_root=repo_root,
+                        github_pr_info=github_pr_info,
+                        pr_diffs_cache=pr_diffs_cache,
+                        file_status=file_status_conftest,
+                        is_checkout=is_checkout,
+                        pr_head_ref=pr_head_ref,
+                        local_head_ref=local_head_ref,
+                        declaring_conftests=declaring_conftests,
+                    )
+
+                # None signals a structural or unclassifiable conftest/plugin change
+                # (pytest_plugins modified, or no parsable revision) — flag the test
+                # unconditionally since fixture loading may change
+                if modified_fixtures is None or modified_functions is None:
+                    test_affected = True
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                        "(structural or unclassifiable conftest change — conservative)"
+                    )
+                    continue
+
+                # Get all transitively affected fixtures
+                affected_fixtures = _get_affected_fixtures_helper(
+                    modified_fixtures=modified_fixtures,
+                    modified_functions=modified_functions,
+                    fixtures_dict=fixtures_dict,
                 )
+
+                # Check if test uses any affected fixture
+                test_fixtures = marked_test.fixtures
+                common_fixtures = test_fixtures & affected_fixtures
+
+                if common_fixtures:
+                    test_affected = True
+                    fixtures_str = ", ".join(sorted(common_fixtures))
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                        f"(fixtures: {fixtures_str})"
+                    )
+                    continue
+                if is_conftest_file and changed_file in marked_test.symbol_imports:
+                    direct_modified = marked_test.symbol_imports[changed_file] & (
+                        modified_fixtures | modified_functions
+                    )
+                    if direct_modified:
+                        test_affected = True
+                        symbols_str = ", ".join(sorted(direct_modified))
+                        matching_deps.append(
+                            f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                            f"(symbols: {symbols_str})"
+                        )
+                        continue
+
+            if is_conftest_file:
                 continue
 
-            # Get all transitively affected fixtures
-            affected_fixtures = _get_affected_fixtures_helper(
-                modified_fixtures=modified_fixtures, modified_functions=modified_functions, fixtures_dict=fixtures_dict
-            )
-
-            # Check if test uses any affected fixture
-            test_fixtures = marked_test.fixtures
-            common_fixtures = test_fixtures & affected_fixtures
-
-            if common_fixtures:
-                test_affected = True
-                fixtures_str = ", ".join(sorted(common_fixtures))
-                matching_deps.append(
-                    f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
-                    f"(fixtures: {fixtures_str})"
-                )
-
-        # Symbol-level dependency check for non-conftest files
-        elif changed_file in marked_test.dependencies:
+        # Symbol-level dependency check for non-conftest files (including
+        # non-conftest.py static pytest_plugins modules imported via Python imports)
+        if changed_file in marked_test.dependencies:
             if changed_file in marked_test.symbol_imports:
                 # We have symbol-level import information for this dependency
                 classification = modified_symbols_cache.get(changed_file)
@@ -5994,17 +7356,25 @@ def _check_test_impact(
                         symbols_str = ", ".join(sorted(common_symbols))
                         matching_deps.append(f"{changed_file.relative_to(repo_root)} (symbols: {symbols_str})")
                     else:
-                        # Check transitive impact via fixtures that call modified symbols
-                        for fixture_name, fixture in fixtures_dict.items():
-                            if (
-                                fixture_name in marked_test.fixtures
-                                and fixture.function_calls & classification.modified_symbols
-                            ):
-                                test_affected = True
-                                matching_deps.append(
-                                    f"{changed_file.relative_to(repo_root)} (via fixture: {fixture_name})"
-                                )
-                                break
+                        # Delegate conftest/plugin fixture checking (including 1-hop
+                        # transitive intermediate narrowing and opaque unattributed
+                        # changes) without falling back to file-level flagging when
+                        # no conftest/plugin pathway mentions changed_file.
+                        is_affected, deps = _check_conftest_pathway(
+                            changed_file=changed_file,
+                            marked_test=marked_test,
+                            conftest_symbol_imports=conftest_symbol_imports,
+                            conftest_opaque_deps=conftest_opaque_deps,
+                            modified_symbols_cache=modified_symbols_cache,
+                            fixtures_dict=fixtures_dict,
+                            repo_root=repo_root,
+                            intermediate_narrowing_cache=intermediate_narrowing_cache,
+                            intermediate_narrowing_lock=intermediate_narrowing_lock,
+                            fallback_if_unresolved=False,
+                        )
+                        if is_affected:
+                            test_affected = True
+                            matching_deps.extend(deps)
             else:
                 is_affected, deps = _check_conftest_pathway(
                     changed_file=changed_file,
@@ -6014,6 +7384,8 @@ def _check_test_impact(
                     modified_symbols_cache=modified_symbols_cache,
                     fixtures_dict=fixtures_dict,
                     repo_root=repo_root,
+                    intermediate_narrowing_cache=intermediate_narrowing_cache,
+                    intermediate_narrowing_lock=intermediate_narrowing_lock,
                 )
                 if is_affected:
                     test_affected = True
@@ -6107,15 +7479,21 @@ def _has_structural_module_level_change(
 ) -> bool:
     """Return whether structural module-level statements differ between revisions.
 
-    Structural statements are top-level statements other than function/class
-    definitions, plain-name assignments or annotated assignments, and plain
-    non-star imports (e.g., star imports, module-level calls, control-flow
-    blocks, attribute/subscript mutations, unpacking assignments, ``del``, or
-    augmented assignments).
+    Non-leading bare string literals are always ignored (and the leading module
+    docstring is ignored when ``strip_docstrings`` is ``True``).  All other
+    top-level statements outside function/class definitions, plain-name
+    assignments or annotated assignments, and plain non-star imports are
+    treated as structural (e.g., star imports, module-level calls, control-flow
+    blocks including ``if TYPE_CHECKING:``, attribute/subscript mutations,
+    unpacking assignments, ``del``, augmented assignments, PEP 695 ``type``
+    aliases, or a leading module docstring when ``strip_docstrings`` is
+    ``False``).
 
     Args:
-        old_tree: Parsed base conftest module, or ``None`` when unavailable.
-        new_tree: Parsed new conftest module, or ``None`` when unavailable.
+        old_tree: Parsed base conftest or static ``pytest_plugins`` module, or
+            ``None`` when unavailable.
+        new_tree: Parsed new conftest or static ``pytest_plugins`` module, or
+            ``None`` when unavailable.
         strip_docstrings: Whether a leading module docstring may be ignored.
 
     Returns:
@@ -6127,18 +7505,10 @@ def _has_structural_module_level_change(
         return False
 
     def collect_structural(body: list[ast.stmt]) -> list[str]:
-        statements = body
-        if (
-            strip_docstrings
-            and body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            statements = body[1:]
-
         structural: list[str] = []
-        for stmt in statements:
+        for index, stmt in enumerate(body):
+            if _is_bare_string_statement(statement=stmt) and (index > 0 or strip_docstrings):
+                continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             if isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
@@ -6168,17 +7538,20 @@ def _cross_symbol_order_changed(
 ) -> bool:
     """Return whether shared top-level statements changed relative source order.
 
-    Statements tracked by ``_collect_top_level_bindings`` (functions, classes,
-    plain-name assignments/annotated assignments, non-star ``from ... import``,
-    and ``import``) emit ``("name", name)`` tokens in sorted bound-name order
-    so body edits keep their position identity, in-place alias reordering is
+    Non-leading bare string literals are always ignored (and the leading module
+    docstring is ignored when ``strip_docstrings`` is ``True``).  Statements
+    tracked by ``_collect_top_level_bindings`` (functions, classes, plain-name
+    assignments/annotated assignments, non-star ``from ... import``, and
+    ``import``) emit ``("name", name)`` tokens in sorted bound-name order so
+    body edits keep their position identity, in-place alias reordering is
     ignored, and same-name cross-kind rebindings remain scoped to the per-name
     binding timeline.  All other statements are represented by their
-    attribute-free AST dump.
+    attribute-free AST dump, and the shared token multisets are compared in
+    source order.
 
     Args:
-        old_tree: Parsed base conftest module.
-        new_tree: Parsed new conftest module.
+        old_tree: Parsed base conftest or static ``pytest_plugins`` module.
+        new_tree: Parsed new conftest or static ``pytest_plugins`` module.
         strip_docstrings: Whether a leading module docstring may be ignored.
 
     Returns:
@@ -6187,18 +7560,10 @@ def _cross_symbol_order_changed(
     """
 
     def build_tokens(body: list[ast.stmt]) -> list[tuple[str, str]]:
-        statements = body
-        if (
-            strip_docstrings
-            and body
-            and isinstance(body[0], ast.Expr)
-            and isinstance(body[0].value, ast.Constant)
-            and isinstance(body[0].value.value, str)
-        ):
-            statements = body[1:]
-
         tokens: list[tuple[str, str]] = []
-        for stmt in statements:
+        for index, stmt in enumerate(body):
+            if _is_bare_string_statement(statement=stmt) and (index > 0 or strip_docstrings):
+                continue
             tracked_names: set[str] = set()
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 tracked_names.add(stmt.name)
@@ -6411,12 +7776,13 @@ def _extract_modified_items_from_conftest(
     pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
     commit_exists_cache: dict[str, bool] | None = None,
     parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
+    declaring_conftests: Sequence[Path] | None = None,
 ) -> tuple[set[str] | None, set[str] | None]:
-    """Extract modified fixtures and functions from conftest.py.
+    """Extract modified fixtures and functions from a ``conftest.py`` or static plugin module.
 
     Filters out purely new functions and fixtures that did not exist in
     the base version of the file (while keeping functions that shadow an
-    existing base top-level binding and child-conftest definitions that
+    existing base top-level binding and child-conftest/plugin definitions that
     override an ancestor conftest or static plugin fixture), since
     non-overriding new additions cannot break existing tests.  It then drops
     the ones whose base and new ASTs are behaviourally equal, so a docstring,
@@ -6426,24 +7792,32 @@ def _extract_modified_items_from_conftest(
     statements (such as an added, edited, or deleted import, call, or
     control-flow block).
 
-    Ancestor ``conftest.py`` files up to ``repo_root`` and any statically
-    declared in-repo ``pytest_plugins`` modules (recursively resolved for both
-    ancestor conftests and, when ``pytest_plugins`` itself is unchanged, the
-    modified conftest) are inspected at the pinned revision: via local
-    ``git show <pr_head_ref>:<rel>`` in verified ``--checkout`` PR mode, via
-    the GitHub API at ``pr_head_ref`` in remote PR mode, via ``git show`` at
-    ``local_head_ref`` in local git mode, or from disk when ``local_head_ref``
-    is ``None``.  Collected names include registered fixtures (including
-    ``@pytest.fixture(name=...)`` aliases), non-star ``from ... import``
-    bindings, and plain-name ``Assign``/``AnnAssign`` bindings.
-    Unreadable/unparsable or unreachable ancestors, dynamic/external/unreadable
-    ``pytest_plugins``, star imports, and dynamic ``name=`` fixtures mark parent
-    scope as opaque so potentially overriding child fixtures/imports are
-    retained.  Whenever overridden or modified items are non-empty,
-    ``_scope_entry_depends_on_items`` traverses a separated local-symbol vs
-    cross-module fixture graph across ancestor/plugin trees and local
-    base/new trees from every ``autouse`` fixture, ``pytest_*`` hook, and
-    dynamic-named fixture (including literal and dynamic
+    Ancestor ``conftest.py`` files up to ``repo_root`` (including any
+    non-ancestor declaring ``conftest.py`` files passed via
+    ``declaring_conftests`` and their ancestors) and any statically declared
+    in-repo ``pytest_plugins`` modules (recursively resolved for both ancestor
+    conftests and, when ``pytest_plugins`` itself is unchanged, the modified
+    file, while excluding ``changed_file`` itself so a modified plugin never
+    indexes itself at HEAD as its own ancestor) are inspected at the pinned
+    revision: via local ``git show <pr_head_ref>:<rel>`` in verified
+    ``--checkout`` PR mode, via the GitHub API at ``pr_head_ref`` in remote PR
+    mode, via ``git show`` at ``local_head_ref`` in local git mode, or from
+    disk when ``local_head_ref`` is ``None``.  Collected names include
+    registered fixtures (including ``@pytest.fixture(name=...)`` aliases),
+    non-star ``from ... import`` bindings, and plain-name
+    ``Assign``/``AnnAssign`` bindings.  Unreadable/unparsable or unreachable
+    ancestors, dynamic/external/unreadable ``pytest_plugins``, star imports,
+    and dynamic ``name=`` fixtures mark parent scope as opaque so potentially
+    overriding child fixtures/imports are retained.  Modified non-fixture
+    functions are also transitively expanded to same-module non-fixture callers
+    via ``_expand_intra_module_callers`` (so modifying internal helper ``_a``
+    called by helper ``b`` propagates ``b`` into ``modified_functions`` and
+    therefore to any fixture calling ``b``) before checking scope-entry
+    dependencies.  Whenever overridden or modified
+    items are non-empty, ``_scope_entry_depends_on_items`` traverses a
+    separated local-symbol vs cross-module fixture graph across ancestor/plugin
+    trees and local base/new trees from every ``autouse`` fixture, ``pytest_*``
+    hook, and dynamic-named fixture (including literal and dynamic
     ``request.getfixturevalue(...)`` calls), returning ``(None, None)`` on any
     match or unresolved opaque/imported fixture dependency.
 
@@ -6456,15 +7830,15 @@ def _extract_modified_items_from_conftest(
     assignments overriding an ancestor fixture are returned (or ``(None, None)``
     if an ancestor autouse fixture, hook, or dynamic-named fixture depends on
     them).  When ``file_status == "renamed"``, returns ``(None, None)`` because
-    moving a ``conftest.py`` changes directory scope for fixtures, hooks, and
-    plugins.
+    moving a ``conftest.py`` or plugin changes fixture/hook/plugin scope.
 
     When diff retrieval fails (``_get_modified_function_names`` returns
     ``None``), the fallback still checks ``pytest_plugins``, ``autouse``
     fixtures, ``pytest_*`` hooks, dynamic ``name=`` fixtures, structural
-    module-level changes, cross-symbol reordering, and local/ancestor/plugin
-    scope entry dependencies before returning ``all_fixtures | from_import_names``
-    alongside any changed non-fixture bindings (when both revisions parse).
+    module-level changes, cross-symbol reordering, intra-module caller
+    expansion, and local/ancestor/plugin scope entry dependencies before
+    returning ``all_fixtures | from_import_names`` alongside any changed
+    non-fixture bindings (when both revisions parse).
 
     On the main path, ``@pytest.fixture(name=...)`` aliases are tracked under
     their registered fixture names (while keeping the Python function name in
@@ -6478,36 +7852,40 @@ def _extract_modified_items_from_conftest(
     overriding, and cross-kind reordered bindings: fixture names,
     ``from ... import`` bindings, and ancestor-overriding plain assignments are
     routed to ``modified_fixtures``, and non-fixture function/class/assignment
-    bindings or referenced imports are routed to ``modified_functions``.  If
-    any top-level ``autouse`` fixture, ``pytest_*`` hook, or dynamic-named
-    fixture in either local revision, an ancestor conftest, or a resolved
-    ``pytest_plugins`` module directly or transitively requests or references a
-    modified item (including literal or dynamic ``getfixturevalue`` calls),
-    ``(None, None)`` is returned.  When only
-    the base revision is parsed, full file removals (``file_status == "removed"``
-    or ``+++ /dev/null`` in the diff header) propagate every base binding,
-    while partial pure-deletion diffs map non-blank deleted old-file lines onto
-    ``old_tree.body`` statement ranges, propagate overlapping non-function
-    bindings, and return ``(None, None)`` when unattributed changes remain with
-    missing diff content, uncovered deleted lines, or no attributed items.
-    When only the new revision is parsed, deleted ``from ... import`` names
-    from the diff are combined with new-revision bindings when routing
-    ``classification.modified_symbols``, ancestor-overriding fixtures/imports/
-    plain assignments are added to ``modified_fixtures``, and unattributed
-    changes return ``(None, None)``.  Structural module-level changes
-    (``pytest_plugins``, ``autouse`` fixtures, ``pytest_*`` hooks, star
-    imports, module-level calls, control-flow blocks, attribute/subscript or
-    unpacking assignments, cross-symbol top-level statement reordering, etc.)
-    and a new revision that exists (not removed) but fails to parse always
-    return ``(None, None)``.
+    bindings or referenced imports are routed to ``modified_functions``.  When
+    the new revision is parsed, ``_expand_intra_module_callers`` transitively
+    expands ``modified_functions`` to same-module non-fixture callers
+    (excluding ``@pytest.fixture`` definitions so fixture impact flows through
+    ``_get_affected_fixtures_helper`` and ``_scope_entry_depends_on_items``).
+    If any top-level ``autouse`` fixture,
+    ``pytest_*`` hook, or dynamic-named fixture in either local revision, an
+    ancestor conftest, or a resolved ``pytest_plugins`` module directly or
+    transitively requests or references a modified item (including literal or
+    dynamic ``getfixturevalue`` calls), ``(None, None)`` is returned.  When
+    only the base revision is parsed, full file removals
+    (``file_status == "removed"`` or ``+++ /dev/null`` in the diff header)
+    propagate every base binding, while partial pure-deletion diffs map
+    non-blank deleted old-file lines onto ``old_tree.body`` statement ranges,
+    propagate overlapping non-function bindings, and return ``(None, None)``
+    when unattributed changes remain with missing diff content, uncovered
+    deleted lines, or no attributed items.  When only the new revision is
+    parsed, deleted ``from ... import`` names from the diff are combined with
+    new-revision bindings when routing ``classification.modified_symbols``,
+    ancestor-overriding fixtures/imports/plain assignments are added to
+    ``modified_fixtures``, and unattributed changes return ``(None, None)``.
+    Structural module-level changes (``pytest_plugins``, ``autouse`` fixtures,
+    ``pytest_*`` hooks, star imports, module-level calls, control-flow blocks,
+    attribute/subscript or unpacking assignments, cross-symbol top-level
+    statement reordering, etc.) and a new revision that exists (not removed)
+    but fails to parse always return ``(None, None)``.
 
     Both file versions are fetched once here (or reused from ``sources_cache``)
     at the pinned merge-base and head revisions and shared across fixture
     discovery, structural checks, the new-symbol filter, and the behavioural
-    filter, so a conftest is analysed with at most one read per version.
+    filter, so a conftest/plugin is analysed with at most one read per version.
 
     Args:
-        changed_file: Path to conftest.py.
+        changed_file: Path to ``conftest.py`` or static ``pytest_plugins`` module.
         base_branch: Base branch name.
         repo_root: Repository root.
         github_pr_info: GitHub PR info for API calls.
@@ -6525,11 +7903,11 @@ def _extract_modified_items_from_conftest(
             both merge-base resolution (``_fetch_old_file_source``) and
             new-side source reads from GitHub.
         allow_docstring_stripping: Whether docstring stripping is permitted for
-            this conftest (``False`` when a dependent module may inspect
+            this conftest/plugin (``False`` when a dependent module may inspect
             docstrings at runtime).
         sources_cache: Optional ``{"old": text, "new": text}`` cache of
             already-fetched file versions, reused and populated so callers do
-            not fetch the same conftest twice.
+            not fetch the same file twice.
         check_external_docstring_readers: Optional lazy callback returning
             ``True`` when any dependent module reads docstrings at runtime.
             Invoked only when local docstring stripping is allowed and a
@@ -6543,40 +7921,77 @@ def _extract_modified_items_from_conftest(
         commit_exists_cache: Optional per-run cache for ``_git_commit_exists``.
         parsed_tree_cache: Optional per-run cache of parsed AST modules for
             ancestor conftests and ``pytest_plugins`` modules.
+        declaring_conftests: Optional sequence of ``conftest.py`` paths that
+            declare ``changed_file`` via ``pytest_plugins`` so plugins living
+            outside their declaring conftest's directory subtree still inspect
+            those conftests and their ancestors.
 
     Returns:
         Tuple of (modified_fixtures, modified_functions) containing only
         symbols that existed in the base version and were modified (plus child
-        conftest bindings overriding ancestor fixtures), or ``(None, None)``,
-        which flags every depending test.  The three outcomes are:
+        conftest/plugin bindings overriding ancestor fixtures and transitively
+        reached same-module callers), or ``(None, None)``, which flags every
+        depending test.  The three outcomes are:
 
-        * the named fixtures/functions (and referenced non-function symbols or
-          ancestor-overriding fixture bindings) the diff modified;
+        * the named fixtures/functions (and referenced non-function symbols,
+          transitively expanded intra-module callers, or ancestor-overriding
+          fixture bindings) the diff modified;
         * every fixture and ``from ... import`` name of either revision plus
-          any changed non-fixture bindings, when the diff failed but the new
-          revision is readable and parsable and no structural/autouse/hook/
-          dynamic-name change or dependency occurred;
+          any changed non-fixture bindings (and their intra-module callers),
+          when the diff failed but the new revision is readable and parsable
+          and no structural/autouse/hook/dynamic-name change or dependency
+          occurred;
         * ``(None, None)``, when the change is structural (``pytest_plugins``,
           ``autouse`` fixtures, ``pytest_*`` hooks, dynamic ``name=`` fixtures,
           local or ancestor scope-entry transitive or dynamic
           ``getfixturevalue`` dependencies on modified/overridden items,
           module-level calls/star imports/control-flow changes, cross-symbol
           top-level statement reordering, or other unclassifiable module-level
-          changes), when a conftest is renamed (directory scope change), when
-          an added conftest is unreadable/unparsable or introduces structural/
-          autouse/``pytest_plugins``/``pytest_*`` hook/dynamic ``name=``
-          definitions or overrides a fixture used by an ancestor autouse/hook,
-          when a new revision exists (not removed) but fails to parse, when
-          unattributed changes occur with an unavailable/unparsable base
-          revision or with an unavailable new revision on a partial diff with
-          missing diff content, uncovered deleted lines, or no attributed items
-          remaining, when the new revision is unreadable/unparsable on diff
+          changes), when a conftest/plugin is renamed (directory scope change),
+          when an added conftest/plugin is unreadable/unparsable or introduces
+          structural/autouse/``pytest_plugins``/``pytest_*`` hook/dynamic
+          ``name=`` definitions or overrides a fixture used by an ancestor
+          autouse/hook, when a new revision exists (not removed) but fails to
+          parse, when unattributed changes occur with an unavailable/unparsable
+          base revision or with an unavailable new revision on a partial diff
+          with missing diff content, uncovered deleted lines, or no attributed
+          items remaining, when the new revision is unreadable/unparsable on diff
           failure, or when neither revision can be parsed.
     """
     if github_pr_info is None and local_head_ref is None:
         local_head_ref = _resolve_local_head_sha(repo_root=repo_root)
 
-    if file_status == "renamed":
+    normalized_changed_file = _normalize_repo_path(file_path=changed_file, repo_root=repo_root)
+    effective_file_status = file_status
+    effective_diffs_cache = pr_diffs_cache
+    if effective_file_status is None:
+        inferred_diff: str | None = None
+        if pr_diffs_cache is not None:
+            try:
+                cached_rel_path = str(changed_file.relative_to(other=repo_root))
+            except ValueError:
+                cached_rel_path = str(changed_file)
+            inferred_diff = pr_diffs_cache.get(cached_rel_path)
+        elif github_pr_info is None:
+            inferred_diff = _get_diff_content(
+                file_path=changed_file,
+                base_branch=base_branch,
+                repo_root=repo_root,
+                github_pr_info=None,
+                pr_diffs_cache=None,
+                pr_head_ref=pr_head_ref,
+                local_head_ref=local_head_ref,
+            )
+            if inferred_diff is not None:
+                try:
+                    cached_rel_path = str(changed_file.relative_to(other=repo_root))
+                except ValueError:
+                    cached_rel_path = str(changed_file)
+                effective_diffs_cache = {cached_rel_path: inferred_diff}
+        if inferred_diff is not None:
+            effective_file_status = _infer_file_status_from_diff(diff_content=inferred_diff)
+
+    if effective_file_status == "renamed":
         logger.info(
             msg="conftest.py renamed — scope changed, flagging all dependent tests",
             extra={"file": str(changed_file)},
@@ -6595,9 +8010,10 @@ def _extract_modified_items_from_conftest(
         commit_exists_cache=commit_exists_cache,
         parsed_tree_cache=parsed_tree_cache,
         resolved_plugin_fixtures=ancestor_resolved_plugins,
+        declaring_conftests=declaring_conftests,
     )
 
-    if file_status == "added":
+    if effective_file_status == "added":
         added_sources: SourcesCache = sources_cache if sources_cache is not None else {}
         if "new" not in added_sources:
             added_sources["new"] = _read_new_file_source(
@@ -6682,7 +8098,7 @@ def _extract_modified_items_from_conftest(
         if "old" not in sources:
             sources["old"] = (
                 None
-                if file_status == "added"
+                if effective_file_status == "added"
                 else _fetch_old_file_source(
                     file_path=changed_file,
                     base_branch=base_branch,
@@ -6695,7 +8111,7 @@ def _extract_modified_items_from_conftest(
         if "new" not in sources:
             sources["new"] = (
                 None
-                if file_status == "removed"
+                if effective_file_status == "removed"
                 else _read_new_file_source(
                     file_path=changed_file,
                     repo_root=repo_root,
@@ -6735,7 +8151,7 @@ def _extract_modified_items_from_conftest(
             base_branch=base_branch,
             repo_root=repo_root,
             github_pr_info=github_pr_info,
-            pr_diffs_cache=pr_diffs_cache,
+            pr_diffs_cache=effective_diffs_cache,
             is_checkout=is_checkout,
             new_tree=new_tree,
             old_tree=old_tree,
@@ -6764,12 +8180,23 @@ def _extract_modified_items_from_conftest(
             fallback_old_bindings = _collect_top_level_bindings(tree=old_tree, strip_docstrings=strip_docstrings)
             fallback_new_bindings = _collect_top_level_bindings(tree=new_tree, strip_docstrings=strip_docstrings)
             changed_bindings: set[str] = set()
+            fallback_changed_plain_imports: set[str] = set()
             if old_tree is not None and new_tree is not None:
                 for binding_name in set(fallback_old_bindings) | set(fallback_new_bindings):
                     old_entries = fallback_old_bindings.get(binding_name, [])
                     new_entries = fallback_new_bindings.get(binding_name, [])
                     if old_entries != new_entries:
                         changed_bindings.add(binding_name)
+                        old_plain_entries = [entry for entry in old_entries if entry[0] == "plain_import"]
+                        new_plain_entries = [entry for entry in new_entries if entry[0] == "plain_import"]
+                        if old_plain_entries != new_plain_entries:
+                            fallback_changed_plain_imports.add(binding_name)
+            else:
+                fallback_changed_plain_imports = {
+                    binding_name
+                    for binding_name, entries in fallback_new_bindings.items()
+                    if any(kind == "plain_import" for kind, _ in entries)
+                }
             fallback_from_imports = {
                 binding_name
                 for bindings in (fallback_old_bindings, fallback_new_bindings)
@@ -6808,6 +8235,26 @@ def _extract_modified_items_from_conftest(
                 or (not fallback_fixtures and not fallback_functions)
             )
             if not has_fallback_structural_change:
+                fixture_func_names = set(fixture_name_by_func) | all_fixtures
+                fallback_plain_import_seeds = fallback_changed_plain_imports - fixture_func_names
+                expansion_seeds = (
+                    fallback_functions | (fallback_fixtures - fixture_func_names) | fallback_plain_import_seeds
+                )
+                if new_tree is not None and expansion_seeds:
+                    expanded_fallback, _ = _expand_intra_module_callers(
+                        new_module=new_tree,
+                        modified_symbols=expansion_seeds,
+                        excluded_symbols=fixture_func_names - expansion_seeds,
+                        modified_members={},
+                        class_members_map={},
+                        allow_member_narrowing=False,
+                    )
+                    fallback_functions.update(
+                        expanded_fallback
+                        - fixture_func_names
+                        - (fallback_fixtures - fallback_functions)
+                        - (fallback_plain_import_seeds - fallback_functions)
+                    )
                 self_plugin_trees, _, has_opaque_self_plugins, self_resolved_plugins = (
                     _resolve_static_pytest_plugins_from_trees(
                         trees=[old_tree, new_tree],
@@ -6819,6 +8266,7 @@ def _extract_modified_items_from_conftest(
                         file_cache=pinned_file_cache,
                         commit_exists_cache=commit_exists_cache,
                         parsed_tree_cache=parsed_tree_cache,
+                        exclude_paths={normalized_changed_file},
                     )
                 )
                 fallback_resolved_plugins: dict[str, dict[str, str]] = {
@@ -6855,7 +8303,7 @@ def _extract_modified_items_from_conftest(
                 extra={"file": str(changed_file)},
             )
             return None, None
-        if sources["new"] is not None and new_tree is None and file_status != "removed":
+        if sources["new"] is not None and new_tree is None and effective_file_status != "removed":
             logger.info(
                 msg="New conftest revision failed to parse — flagging all dependent tests",
                 extra={"file": str(changed_file)},
@@ -6870,8 +8318,8 @@ def _extract_modified_items_from_conftest(
             base_branch=base_branch,
             repo_root=repo_root,
             github_pr_info=github_pr_info,
-            pr_diffs_cache=pr_diffs_cache,
-            file_status=file_status,
+            pr_diffs_cache=effective_diffs_cache,
+            file_status=effective_file_status,
             is_checkout=is_checkout,
             pr_head_ref=pr_head_ref,
             sources_cache=sources,
@@ -6957,6 +8405,7 @@ def _extract_modified_items_from_conftest(
                 file_cache=pinned_file_cache,
                 commit_exists_cache=commit_exists_cache,
                 parsed_tree_cache=parsed_tree_cache,
+                exclude_paths={normalized_changed_file},
             )
         )
         scope_ancestor_trees = [*ancestor_trees, *self_plugin_trees]
@@ -7090,6 +8539,7 @@ def _extract_modified_items_from_conftest(
                     all_function_names.add(node.name)
                     referenced_in_functions.update(_collect_function_symbol_references(func_node=node))
 
+        changed_plain_imports: set[str] = set()
         if old_tree is not None and new_tree is not None:
             for name in set(old_bindings) | set(new_bindings):
                 is_parent_fixture_override = (
@@ -7103,6 +8553,14 @@ def _extract_modified_items_from_conftest(
                 new_entries = new_bindings.get(name, [])
                 if old_entries != new_entries:
                     kinds = {kind for kind, _ in old_entries} | {kind for kind, _ in new_entries}
+                    old_plain_entries = [entry for entry in old_entries if entry[0] == "plain_import"]
+                    new_plain_entries = [entry for entry in new_entries if entry[0] == "plain_import"]
+                    if (
+                        old_plain_entries != new_plain_entries
+                        and name not in fixture_name_by_func
+                        and name not in all_fixtures
+                    ):
+                        changed_plain_imports.add(name)
                     if name in fixture_name_by_func:
                         registered_names = fixture_name_by_func[name]
                         modified_fixtures.update(registered_names)
@@ -7132,7 +8590,7 @@ def _extract_modified_items_from_conftest(
                 base_branch=base_branch,
                 repo_root=repo_root,
                 github_pr_info=github_pr_info,
-                pr_diffs_cache=pr_diffs_cache,
+                pr_diffs_cache=effective_diffs_cache,
                 pr_head_ref=pr_head_ref,
                 local_head_ref=local_head_ref,
             )
@@ -7141,7 +8599,7 @@ def _extract_modified_items_from_conftest(
                 if diff_content is not None
                 else (False, set(), set())
             )
-            is_removed_conftest = file_status == "removed" or is_file_removed
+            is_removed_conftest = effective_file_status == "removed" or is_file_removed
 
             if is_removed_conftest:
                 if dynamic_fixture_funcs:
@@ -7167,7 +8625,7 @@ def _extract_modified_items_from_conftest(
                         modified_functions.add(name)
             else:
                 covered_lines: set[int] = set()
-                for stmt in old_tree.body:
+                for stmt_index, stmt in enumerate(old_tree.body):
                     if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and stmt.decorator_list:
                         start_line = min(decorator.lineno for decorator in stmt.decorator_list)
                     else:
@@ -7176,7 +8634,9 @@ def _extract_modified_items_from_conftest(
                     if not any(start_line <= line_number <= end_line for line_number in deleted_old_lines):
                         continue
 
-                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if _is_bare_string_statement(statement=stmt) and (stmt_index > 0 or strip_docstrings):
+                        covered_lines.update(range(start_line, end_line + 1))
+                    elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         covered_lines.update(range(start_line, end_line + 1))
                     elif isinstance(stmt, ast.ClassDef):
                         covered_lines.update(range(start_line, end_line + 1))
@@ -7230,7 +8690,7 @@ def _extract_modified_items_from_conftest(
                 base_branch=base_branch,
                 repo_root=repo_root,
                 github_pr_info=github_pr_info,
-                pr_diffs_cache=pr_diffs_cache,
+                pr_diffs_cache=effective_diffs_cache,
                 pr_head_ref=pr_head_ref,
                 local_head_ref=local_head_ref,
             )
@@ -7258,6 +8718,8 @@ def _extract_modified_items_from_conftest(
                     symbol in local_non_function_defs or symbol in referenced_in_functions
                 ):
                     modified_functions.add(symbol)
+                if symbol in new_plain_imports and symbol not in fixture_name_by_func and symbol not in all_fixtures:
+                    changed_plain_imports.add(symbol)
 
             for func_name in overriding_fixture_funcs:
                 modified_fixtures.update(fixture_name_by_func.get(func_name, set()))
@@ -7270,6 +8732,26 @@ def _extract_modified_items_from_conftest(
                     extra={"file": str(changed_file)},
                 )
                 return None, None
+
+        fixture_func_names = set(fixture_name_by_func) | all_fixtures
+        plain_import_seeds = changed_plain_imports - fixture_func_names
+        expansion_seeds = modified_functions | (modified_fixtures - fixture_func_names) | plain_import_seeds
+        if new_tree is not None and expansion_seeds:
+            excluded_expansion_symbols = (classification.new_symbols | fixture_func_names) - expansion_seeds
+            expanded_function_callers, _ = _expand_intra_module_callers(
+                new_module=new_tree,
+                modified_symbols=expansion_seeds,
+                excluded_symbols=excluded_expansion_symbols,
+                modified_members={},
+                class_members_map={},
+                allow_member_narrowing=False,
+            )
+            modified_functions.update(
+                expanded_function_callers
+                - fixture_func_names
+                - (modified_fixtures - modified_functions)
+                - (plain_import_seeds - modified_functions)
+            )
 
         if _scope_entry_depends_on_items(
             ancestor_trees=scope_ancestor_trees,
@@ -7849,15 +9331,19 @@ def _resolve_static_pytest_plugins_from_trees(
     file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
     commit_exists_cache: dict[str, bool] | None = None,
     parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
+    exclude_paths: set[Path] | None = None,
 ) -> tuple[list[ast.Module], set[str], bool, dict[str, dict[str, str]]]:
     """Transitively resolve static in-repo ``pytest_plugins`` modules from ``trees``.
 
     Extracts static ``pytest_plugins`` declarations from every non-``None``
     tree in ``trees`` and recursively reads/parses each in-repo module
-    (``<module>.py`` or ``<module>/__init__.py``) at the pinned revision.
-    Dynamic ``pytest_plugins``, invalid module names, external/unreadable/
-    unparsable plugin modules, star imports, and dynamic ``name=`` fixtures
-    inside resolved plugin modules set ``has_opaque_plugin`` to ``True``.
+    (checking package ``<module>/__init__.py`` before module ``<module>.py`` to
+    match Python import precedence) at the pinned revision, skipping any path
+    listed in ``exclude_paths`` so a modified plugin never indexes itself as
+    its own ancestor.  Dynamic ``pytest_plugins``, invalid module names,
+    external/unreadable/unparsable plugin modules, star imports, and dynamic
+    ``name=`` fixtures inside resolved plugin modules set ``has_opaque_plugin``
+    to ``True``.
 
     Args:
         trees: Parsed module ASTs whose ``pytest_plugins`` declarations should
@@ -7872,6 +9358,8 @@ def _resolve_static_pytest_plugins_from_trees(
             ``_read_pinned_repo_file_with_status``.
         commit_exists_cache: Optional per-run cache for ``_git_commit_exists``.
         parsed_tree_cache: Optional per-run cache of parsed AST modules.
+        exclude_paths: Optional set of repository paths to skip (without
+            marking ``has_opaque_plugin``) when resolving plugin targets.
 
     Returns:
         Tuple ``(plugin_trees, plugin_fixtures, has_opaque_plugin,
@@ -7888,6 +9376,11 @@ def _resolve_static_pytest_plugins_from_trees(
     pending_plugins: list[str] = []
     visited_plugins: set[str] = set()
     resolved_root = repo_root.resolve()
+    normalized_exclude = (
+        {_normalize_repo_path(file_path=path, repo_root=repo_root) for path in exclude_paths}
+        if exclude_paths
+        else set()
+    )
 
     for tree in trees:
         if tree is None:
@@ -7908,7 +9401,13 @@ def _resolve_static_pytest_plugins_from_trees(
             has_opaque_plugin = True
             continue
         module_base = resolved_root.joinpath(*module_parts)
-        plugin_path = module_base.with_suffix(".py")
+        package_path = module_base / "__init__.py"
+        module_path = module_base.with_suffix(".py")
+        normalized_package = _normalize_repo_path(file_path=package_path, repo_root=repo_root)
+        normalized_module = _normalize_repo_path(file_path=module_path, repo_root=repo_root)
+        if normalized_package in normalized_exclude:
+            continue
+        plugin_path = package_path
         plugin_source, is_not_found = _read_pinned_repo_file_with_status(
             file_path=plugin_path,
             repo_root=repo_root,
@@ -7920,7 +9419,9 @@ def _resolve_static_pytest_plugins_from_trees(
             file_cache=file_cache,
         )
         if plugin_source is None and is_not_found:
-            plugin_path = module_base / "__init__.py"
+            if normalized_module in normalized_exclude:
+                continue
+            plugin_path = module_path
             plugin_source, _ = _read_pinned_repo_file_with_status(
                 file_path=plugin_path,
                 repo_root=repo_root,
@@ -8010,16 +9511,23 @@ def _collect_ancestor_conftest_fixtures(
     commit_exists_cache: dict[str, bool] | None = None,
     parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
     resolved_plugin_fixtures: dict[str, dict[str, str]] | None = None,
+    declaring_conftests: Sequence[Path] | None = None,
 ) -> tuple[set[str], bool, list[ast.Module]]:
-    """Collect fixture names and parsed ASTs from ancestor ``conftest.py`` files.
+    """Collect fixture names and parsed ASTs from ancestor and declaring ``conftest.py`` files.
 
-    Walks parent directories lexically from ``conftest_path``'s grandparent up
-    to ``repo_root`` (inclusive), staying within ``repo_root.resolve()`` without
+    Walks parent directories lexically from ``conftest_path``'s grandparent (for
+    a ``conftest.py``) or parent (for a static ``pytest_plugins`` module) up to
+    ``repo_root`` (inclusive), plus each declaring ``conftest.py`` in
+    ``declaring_conftests`` and its ancestors (so plugins living outside their
+    declaring conftest's directory subtree still inspect the declaring conftest
+    and its ancestors), staying within ``repo_root.resolve()`` without
     dereferencing symlink escapes.  Reads each ancestor ``conftest.py`` and any
     statically declared in-repo ``pytest_plugins`` modules at the pinned
-    revision: via local ``git show <pr_head_ref>:<rel>`` in verified
-    ``--checkout`` PR mode, via GitHub API at ``pr_head_ref`` in remote PR mode,
-    via ``git show <local_head_ref>:<rel>`` in local git mode, or from disk when
+    revision (excluding ``conftest_path`` itself so a modified plugin never
+    indexes itself at HEAD as its own ancestor): via local
+    ``git show <pr_head_ref>:<rel>`` in verified ``--checkout`` PR mode, via
+    GitHub API at ``pr_head_ref`` in remote PR mode, via
+    ``git show <local_head_ref>:<rel>`` in local git mode, or from disk when
     ``local_head_ref`` is ``None``.  Collects registered fixture names,
     non-star ``from ... import`` names, and plain-name ``Assign``/``AnnAssign``
     target names.  Marks ``has_opaque_parent`` as ``True`` if ``pr_head_ref``
@@ -8030,7 +9538,8 @@ def _collect_ancestor_conftest_fixtures(
     dynamic ``name=`` argument.
 
     Args:
-        conftest_path: Path to the child ``conftest.py`` file.
+        conftest_path: Path to the child ``conftest.py`` or static
+            ``pytest_plugins`` module.
         repo_root: Repository root path.
         github_pr_info: Optional GitHub PR info for API-based reads.
         pr_head_ref: Optional pinned PR head commit SHA used in PR mode.
@@ -8045,6 +9554,8 @@ def _collect_ancestor_conftest_fixtures(
             statically resolved in-repo ``pytest_plugins`` dotted module name
             to a ``{python_attr_name: registered_fixture_name}`` mapping for
             ``@pytest.fixture`` definitions in that module.
+        declaring_conftests: Optional sequence of ``conftest.py`` paths that
+            declare ``conftest_path`` via ``pytest_plugins``.
 
     Returns:
         Tuple ``(ancestor_fixtures, has_opaque_parent, ancestor_trees)``.
@@ -8053,59 +9564,73 @@ def _collect_ancestor_conftest_fixtures(
     ancestor_trees: list[ast.Module] = []
     has_opaque_parent = False
     resolved_root = repo_root.resolve()
-    current_dir = _normalize_repo_path(file_path=conftest_path, repo_root=repo_root).parent.parent
+    normalized_conftest = _normalize_repo_path(file_path=conftest_path, repo_root=repo_root)
+    start_dirs: list[Path] = [
+        normalized_conftest.parent.parent if conftest_path.name == "conftest.py" else normalized_conftest.parent
+    ]
+    if declaring_conftests:
+        for declaring_conftest in declaring_conftests:
+            normalized_declaring = _normalize_repo_path(file_path=declaring_conftest, repo_root=repo_root)
+            if normalized_declaring.parent not in start_dirs:
+                start_dirs.append(normalized_declaring.parent)
 
-    reached_root = not current_dir.is_relative_to(resolved_root)
-    iterations = 0
-    while current_dir.is_relative_to(resolved_root) and iterations < MAX_CONFTEST_SEARCH_ITERATIONS:
-        iterations += 1
-        ancestor_conftest = current_dir / "conftest.py"
-        if github_pr_info is not None and pr_head_ref is None:
-            logger.warning(
-                msg="PR head ref unavailable for ancestor conftest — treating parent fixture scope as opaque",
-                extra={"file": str(ancestor_conftest), "is_checkout": is_checkout},
-            )
-            has_opaque_parent = True
-            break
-        ancestor_source, is_not_found = _read_pinned_repo_file_with_status(
-            file_path=ancestor_conftest,
-            repo_root=repo_root,
-            github_pr_info=github_pr_info,
-            pr_head_ref=pr_head_ref,
-            is_checkout=is_checkout,
-            local_head_ref=local_head_ref,
-            commit_exists_cache=commit_exists_cache,
-            file_cache=file_cache,
-        )
-        if ancestor_source is None and not is_not_found:
-            has_opaque_parent = True
-        elif ancestor_source is not None:
-            ancestor_tree = _parse_pinned_module(
-                source=ancestor_source,
-                file_path=ancestor_conftest,
-                parsed_tree_cache=parsed_tree_cache,
-                log_msg="Failed to parse ancestor conftest.py — treating parent fixture scope as opaque",
-            )
-            if ancestor_tree is None:
-                has_opaque_parent = True
-            else:
-                ancestor_trees.append(ancestor_tree)
-                tree_fixtures, tree_is_opaque = _collect_scope_fixtures_from_tree(tree=ancestor_tree)
-                ancestor_fixtures.update(tree_fixtures)
-                if tree_is_opaque:
+    visited_conftests: set[Path] = set()
+    for start_dir in start_dirs:
+        current_dir = start_dir
+        reached_root = not current_dir.is_relative_to(resolved_root)
+        iterations = 0
+        while current_dir.is_relative_to(resolved_root) and iterations < MAX_CONFTEST_SEARCH_ITERATIONS:
+            iterations += 1
+            ancestor_conftest = current_dir / "conftest.py"
+            normalized_ancestor = _normalize_repo_path(file_path=ancestor_conftest, repo_root=repo_root)
+            if normalized_ancestor != normalized_conftest and normalized_ancestor not in visited_conftests:
+                visited_conftests.add(normalized_ancestor)
+                if github_pr_info is not None and pr_head_ref is None:
+                    logger.warning(
+                        msg="PR head ref unavailable for ancestor conftest — treating parent fixture scope as opaque",
+                        extra={"file": str(ancestor_conftest), "is_checkout": is_checkout},
+                    )
                     has_opaque_parent = True
+                    break
+                ancestor_source, is_not_found = _read_pinned_repo_file_with_status(
+                    file_path=ancestor_conftest,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    commit_exists_cache=commit_exists_cache,
+                    file_cache=file_cache,
+                )
+                if ancestor_source is None and not is_not_found:
+                    has_opaque_parent = True
+                elif ancestor_source is not None:
+                    ancestor_tree = _parse_pinned_module(
+                        source=ancestor_source,
+                        file_path=ancestor_conftest,
+                        parsed_tree_cache=parsed_tree_cache,
+                        log_msg="Failed to parse ancestor conftest.py — treating parent fixture scope as opaque",
+                    )
+                    if ancestor_tree is None:
+                        has_opaque_parent = True
+                    else:
+                        ancestor_trees.append(ancestor_tree)
+                        tree_fixtures, tree_is_opaque = _collect_scope_fixtures_from_tree(tree=ancestor_tree)
+                        ancestor_fixtures.update(tree_fixtures)
+                        if tree_is_opaque:
+                            has_opaque_parent = True
 
-        if current_dir == resolved_root or current_dir == current_dir.parent:
-            reached_root = True
-            break
-        current_dir = current_dir.parent
+            if current_dir == resolved_root or current_dir == current_dir.parent:
+                reached_root = True
+                break
+            current_dir = current_dir.parent
 
-    if not reached_root and iterations >= MAX_CONFTEST_SEARCH_ITERATIONS:
-        logger.warning(
-            msg="Reached max ancestor conftest search depth before repo root — treating parent fixture scope as opaque",
-            extra={"file": str(conftest_path), "max_iterations": MAX_CONFTEST_SEARCH_ITERATIONS},
-        )
-        has_opaque_parent = True
+        if not reached_root and iterations >= MAX_CONFTEST_SEARCH_ITERATIONS:
+            logger.warning(
+                msg="Reached max ancestor conftest search depth before repo root — treating parent fixture scope as opaque",
+                extra={"file": str(conftest_path), "max_iterations": MAX_CONFTEST_SEARCH_ITERATIONS},
+            )
+            has_opaque_parent = True
 
     if ancestor_trees:
         plugin_trees, plugin_fixtures, has_opaque_plugin, plugin_module_fixtures = (
@@ -8119,6 +9644,7 @@ def _collect_ancestor_conftest_fixtures(
                 file_cache=file_cache,
                 commit_exists_cache=commit_exists_cache,
                 parsed_tree_cache=parsed_tree_cache,
+                exclude_paths={normalized_conftest},
             )
         )
         ancestor_trees.extend(plugin_trees)
@@ -9079,7 +10605,10 @@ class MarkerTestAnalyzer:
         self.is_checkout = is_checkout
         self.marked_tests: dict[str, MarkedTest] = {}
         self.conftest_files: list[Path] = []
+        self.conftest_plugin_map: dict[Path, set[Path]] = {}
+        self.plugin_files: set[Path] = set()
         self.fixtures: dict[str, Fixture] = {}  # name -> Fixture
+        self.autouse_fixtures_by_file: dict[Path, set[str]] = {}
         self.conftest_symbol_imports: dict[Path, dict[Path, set[str]]] = {}
         # conftest_path -> {imported_file_path -> {symbol_names}}
         self.conftest_opaque_deps: dict[Path, set[Path]] = {}
@@ -9248,9 +10777,9 @@ class MarkerTestAnalyzer:
         for line in result.stdout.splitlines():
             line = line.strip()
 
-            # Fixture setup line (SETUP F fixture_name) - collect before test
+            # Fixture setup line (SETUP F/S/M/C/P fixture_name) - collect before test
             if line.startswith("SETUP"):
-                match = re.search(pattern=r"SETUP\s+[FSM]\s+(\w+)", string=line)
+                match = re.search(pattern=r"SETUP\s+[FSMCP]\s+(\w+)", string=line)
                 if match:
                     fixture_name = match.group(1)
                     current_fixtures.add(fixture_name)
@@ -9429,36 +10958,55 @@ class MarkerTestAnalyzer:
         return tests
 
     def build_fixture_dependency_graph(self) -> None:
-        """Build a graph of fixture dependencies from all conftest files (parallelized)."""
+        """Build a graph of fixture dependencies from all conftest and plugin files (parallelized)."""
         logger.info(msg="Building fixture dependency graph...")
 
-        # Process conftest files in parallel using ThreadPoolExecutor
+        # Index existing static pytest_plugins modules before conftest.py files so
+        # conftest overrides take precedence in self.fixtures.
+        plugin_list = sorted(path for path in self.plugin_files if path.is_file())
+        fixture_source_files = list(dict.fromkeys([*plugin_list, *self.conftest_files]))
+
+        # Process conftest and plugin files in parallel using ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
             # Submit all tasks
-            future_to_conftest = {
-                executor.submit(_process_conftest_with_imports, conftest=conftest, repo_root=self.repo_root): conftest
-                for conftest in self.conftest_files
+            future_to_source = {
+                executor.submit(
+                    _process_conftest_with_imports,
+                    conftest=source_path,
+                    repo_root=self.repo_root,
+                ): source_path
+                for source_path in fixture_source_files
             }
 
-            # Collect results first, then merge after parallel execution completes
-            all_results: list[tuple[Path, dict[str, Fixture], dict[Path, set[str]], set[Path]]] = []
-            for future in as_completed(future_to_conftest):
-                conftest = future_to_conftest[future]
+            # Collect results first, then merge in deterministic order after parallel execution completes
+            results_by_path: dict[Path, tuple[dict[str, Fixture], dict[Path, set[str]], set[Path]]] = {}
+            for future in as_completed(future_to_source):
+                source_path = future_to_source[future]
                 try:
-                    fixtures, sym_imports, opaque_deps = future.result()
-                    all_results.append((conftest, fixtures, sym_imports, opaque_deps))
-                except (SyntaxError, UnicodeDecodeError, OSError) as e:  # fmt: skip
-                    logger.info(msg="Error processing conftest", extra={"file": str(conftest), "error": str(e)})
+                    results_by_path[source_path] = future.result()
+                except (SyntaxError, UnicodeDecodeError, OSError) as exc:  # fmt: skip
+                    logger.info(msg="Error processing conftest", extra={"file": str(source_path), "error": str(exc)})
 
-            # Merge after parallel execution completes (thread-safe)
-            for conftest, fixtures, sym_imports, opaque_deps in all_results:
+            # Merge after parallel execution completes (thread-safe, plugins before conftests)
+            for source_path in fixture_source_files:
+                source_result = results_by_path.get(source_path)
+                if source_result is None:
+                    continue
+                fixtures, sym_imports, opaque_deps = source_result
                 self.fixtures.update(fixtures)
-                self.conftest_symbol_imports[conftest] = sym_imports
-                self.conftest_opaque_deps[conftest] = opaque_deps
+                self.conftest_symbol_imports[source_path] = sym_imports
+                self.conftest_opaque_deps[source_path] = opaque_deps
+                autouse_names = {fixture_name for fixture_name, fixture in fixtures.items() if fixture.is_autouse}
+                if autouse_names:
+                    self.autouse_fixtures_by_file[source_path] = autouse_names
 
         logger.info(
-            msg="Found fixtures across conftest files",
-            extra={"fixture_count": len(self.fixtures), "conftest_count": len(self.conftest_files)},
+            msg="Found fixtures across conftest and plugin files",
+            extra={
+                "fixture_count": len(self.fixtures),
+                "conftest_count": len(self.conftest_files),
+                "plugin_count": len(self.plugin_files),
+            },
         )
 
     def get_affected_fixtures(self, modified_fixtures: set[str], modified_functions: set[str]) -> set[str]:
@@ -9520,25 +11068,31 @@ class MarkerTestAnalyzer:
                     marked_test=marked_test,
                     repo_root=self.repo_root,
                     marker_names=self.marker_names,
+                    conftest_plugin_map=self.conftest_plugin_map,
                 ): marked_test.node_id
                 for marked_test in tests_to_process
             }
 
             # Collect results first, then update sequentially after parallel execution completes
-            results: dict[str, tuple[set[Path], set[str], dict[Path, set[str]]]] = {}
+            results: dict[str, tuple[set[Path], set[Path], set[str], dict[Path, set[str]]]] = {}
             for future in as_completed(future_to_node_id):
                 node_id = future_to_node_id[future]
                 try:
-                    deps, fixtures, sym_imports = future.result()
-                    results[node_id] = (deps, fixtures, sym_imports)
-                except (SyntaxError, UnicodeDecodeError, OSError) as e:  # fmt: skip
-                    logger.info(msg="Error analyzing dependencies", extra={"node_id": node_id, "error": str(e)})
+                    deps, plugin_deps, fixtures, sym_imports = future.result()
+                    results[node_id] = (deps, plugin_deps, fixtures, sym_imports)
+                except (SyntaxError, UnicodeDecodeError, OSError) as exc:  # fmt: skip
+                    logger.info(msg="Error analyzing dependencies", extra={"node_id": node_id, "error": str(exc)})
 
             # Update sequentially after all parallel work completes (thread-safe)
-            for node_id, (deps, fixtures, sym_imports) in results.items():
+            for node_id, (deps, plugin_deps, fixtures, sym_imports) in results.items():
                 marked_test = self.marked_tests[node_id]
                 marked_test.dependencies.update(deps)
+                marked_test.plugin_dependencies.update(plugin_deps)
                 marked_test.fixtures.update(fixtures)
+                for dep_path in marked_test.dependencies | marked_test.plugin_dependencies:
+                    autouse_names = self.autouse_fixtures_by_file.get(dep_path)
+                    if autouse_names:
+                        marked_test.fixtures.update(autouse_names)
                 for resolved_path, symbols in sym_imports.items():
                     if resolved_path in marked_test.symbol_imports:
                         marked_test.symbol_imports[resolved_path].update(symbols)
@@ -9552,14 +11106,45 @@ class MarkerTestAnalyzer:
         logger.info(msg="Dependency analysis complete")
 
     def _find_conftest_files(self) -> None:
-        """Find all conftest.py files in the repository."""
+        """Find all in-repo conftest.py files and their static in-repo pytest_plugins modules."""
+        resolved_root = self.repo_root.resolve()
+        candidate_conftests: list[Path] = []
         tests_dir = self.repo_root / "tests"
         if tests_dir.exists():
-            self.conftest_files = list(tests_dir.rglob("conftest.py"))
+            candidate_conftests.extend(tests_dir.rglob("conftest.py"))
         root_conftest = self.repo_root / "conftest.py"
         if root_conftest.exists():
-            self.conftest_files.append(root_conftest)
-        logger.info(msg="Found conftest.py files", extra={"file_count": len(self.conftest_files)})
+            candidate_conftests.append(root_conftest)
+
+        self.conftest_files = []
+        seen_conftests: set[Path] = set()
+        for conftest_path in candidate_conftests:
+            resolved_conftest = conftest_path.resolve()
+            if not resolved_conftest.is_relative_to(resolved_root):
+                logger.warning(
+                    msg="Skipping conftest.py outside repository root",
+                    extra={"file": str(conftest_path), "resolved": str(resolved_conftest)},
+                )
+                continue
+            if resolved_conftest not in seen_conftests:
+                seen_conftests.add(resolved_conftest)
+                self.conftest_files.append(resolved_conftest)
+
+        self.conftest_plugin_map = {}
+        self.plugin_files = set()
+        for resolved_conftest in self.conftest_files:
+            plugin_paths = _discover_static_pytest_plugin_paths(
+                conftest_path=resolved_conftest,
+                repo_root=resolved_root,
+            )
+            if plugin_paths:
+                self.conftest_plugin_map[resolved_conftest] = plugin_paths
+                self.plugin_files.update(plugin_paths)
+
+        logger.info(
+            msg="Found conftest.py and static pytest_plugins files",
+            extra={"file_count": len(self.conftest_files), "plugin_count": len(self.plugin_files)},
+        )
 
     def get_changed_files(
         self,
@@ -9666,12 +11251,21 @@ class MarkerTestAnalyzer:
         """Analyze if changed files impact marked tests (parallelized).
 
         Only triggers tests when changed files are actually in the dependency
-        tree of at least one marked test.  For conftest.py changes, uses
-        fixture-level dependency tracking.  For all other Python files, uses
-        symbol-level dependency tracking to minimize false positives.
+        tree or fixture/plugin scope of at least one marked test.  For
+        ``conftest.py`` changes, uses fixture-level dependency tracking.  For
+        static in-repo ``pytest_plugins`` modules, pre-computes BOTH
+        fixture-level changes (passing declaring conftest paths so non-ancestor
+        declaring conftests and their ancestors are inspected) and symbol-level
+        changes (sharing per-file source caches) so fixture consumers and
+        direct/opaque/transitive Python-import consumers are both tracked.  For
+        all other Python files, uses symbol-level dependency tracking (with
+        thread-safe cached 1-hop intermediate narrowing for conftest pathways)
+        to minimize false positives.
 
         New symbols (functions, constants, fixtures) added by the PR are
-        excluded from impact analysis since they cannot break existing tests.
+        excluded from impact analysis since they cannot break existing tests
+        (unless a new conftest/plugin fixture overrides an ancestor fixture or
+        introduces structural/autouse/hook/plugin-loading changes).
 
         Args:
             changed_files: List of repository file paths modified in the
@@ -9832,21 +11426,28 @@ class MarkerTestAnalyzer:
 
         if self.github_pr_info and observed_rename_pairs:
             for new_filename, previous_filename in observed_rename_pairs:
-                new_is_conftest = Path(new_filename).name == "conftest.py"
-                prev_is_conftest = Path(previous_filename).name == "conftest.py"
+                dest_path = _normalize_repo_path(file_path=self.repo_root / new_filename, repo_root=self.repo_root)
+                prev_path = _normalize_repo_path(file_path=self.repo_root / previous_filename, repo_root=self.repo_root)
+                new_is_conftest = Path(new_filename).name == "conftest.py" or dest_path in self.plugin_files
+                prev_is_conftest = Path(previous_filename).name == "conftest.py" or prev_path in self.plugin_files
                 if pr_head_mismatch_persistent or new_is_conftest or prev_is_conftest:
-                    dest_path = _normalize_repo_path(file_path=self.repo_root / new_filename, repo_root=self.repo_root)
-                    prev_path = _normalize_repo_path(
-                        file_path=self.repo_root / previous_filename, repo_root=self.repo_root
-                    )
                     changed_set.add(dest_path)
                     changed_set.add(prev_path)
                     if new_is_conftest:
                         conftest_modified_items_cache[dest_path] = (None, None)
+                        if dest_path.name != "conftest.py":
+                            modified_symbols_cache[dest_path] = None
                     if prev_is_conftest:
                         if pr_file_statuses is not None:
                             pr_file_statuses.setdefault(previous_filename, "renamed")
                         conftest_modified_items_cache[prev_path] = (None, None)
+                        if prev_path.name != "conftest.py":
+                            modified_symbols_cache[prev_path] = None
+
+        plugin_declaring_conftests: dict[Path, list[Path]] = {}
+        for conftest_path, plugin_paths in self.conftest_plugin_map.items():
+            for plugin_path in plugin_paths:
+                plugin_declaring_conftests.setdefault(plugin_path, []).append(conftest_path)
 
         runtime_docstring_cache: dict[Path, bool] = {}
         sources_by_file: dict[Path, SourcesCache] = {}
@@ -9856,13 +11457,17 @@ class MarkerTestAnalyzer:
         for changed_file in changed_set:
             if changed_file.suffix != ".py":
                 continue
+            is_conftest_file = changed_file.name == "conftest.py"
+            is_fixture_provider = is_conftest_file or changed_file in self.plugin_files
             if pr_head_mismatch:
-                if changed_file.name == "conftest.py":
+                if is_fixture_provider:
                     conftest_modified_items_cache[changed_file] = (None, None)
-                else:
+                if not is_conftest_file:
                     modified_symbols_cache[changed_file] = None
                 continue
-            if changed_file in conftest_modified_items_cache:
+            need_fixture_analysis = is_fixture_provider and changed_file not in conftest_modified_items_cache
+            need_symbol_analysis = not is_conftest_file and changed_file not in modified_symbols_cache
+            if not need_fixture_analysis and not need_symbol_analysis:
                 continue
             file_status: str | None = None
             if pr_file_statuses:
@@ -9888,7 +11493,7 @@ class MarkerTestAnalyzer:
 
             check_external_docstring_readers = make_docstring_reader_checker(target_file=changed_file)
             file_sources = sources_by_file.setdefault(changed_file, {})
-            if changed_file.name == "conftest.py":
+            if need_fixture_analysis:
                 conftest_modified_items_cache[changed_file] = _extract_modified_items_from_conftest(
                     changed_file=changed_file,
                     base_branch=effective_base_branch,
@@ -9904,8 +11509,9 @@ class MarkerTestAnalyzer:
                     pinned_file_cache=pinned_file_cache,
                     commit_exists_cache=commit_exists_cache,
                     parsed_tree_cache=parsed_tree_cache,
+                    declaring_conftests=plugin_declaring_conftests.get(changed_file),
                 )
-            else:
+            if need_symbol_analysis:
                 modified_symbols_cache[changed_file] = _extract_modified_symbols(
                     file_path=changed_file,
                     base_branch=effective_base_branch,
@@ -9939,6 +11545,8 @@ class MarkerTestAnalyzer:
         else:
             # Check each marked test for dependency matches in parallel using ThreadPoolExecutor
             # (I/O-bound: git operations and file reading)
+            intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] = {}
+            intermediate_narrowing_lock = threading.Lock()
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 # Submit all test impact check tasks
                 future_to_test = {
@@ -9961,6 +11569,9 @@ class MarkerTestAnalyzer:
                         pr_head_ref=pr_head_ref,
                         local_head_ref=local_head_ref,
                         force_file_level=pr_head_mismatch,
+                        intermediate_narrowing_cache=intermediate_narrowing_cache,
+                        intermediate_narrowing_lock=intermediate_narrowing_lock,
+                        plugin_declaring_conftests=plugin_declaring_conftests,
                     ): node_id
                     for node_id, marked_test in self.marked_tests.items()
                 }
