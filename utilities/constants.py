@@ -46,6 +46,7 @@ class Images:
         RAW_IMG_XZ = f"alpine-{ALPINE_VERSION}-x86_64-disk.raw.xz"
         DIR = f"{BASE_IMAGES_DIR}/alpine-images"
         DEFAULT_DV_SIZE = "1Gi"
+        DEFAULT_MEMORY_SIZE = "128M"
 
     class Rhel:
         RHEL7_8_IMG = "rhel-78.qcow2"
