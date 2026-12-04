@@ -731,23 +731,59 @@ def assert_disk_serial(vm, command=shlex.split("sudo ls /dev/disk/by-id")):
     ), f"hotplug disk serial id {HOTPLUG_DISK_SERIAL} is not in VM"
 
 
-def assert_hotplugvolume_nonexist_optional_restart(vm, restart=False):
+def get_vmi_volume_status(vm, volume_name):
+    """Return the VMI volumeStatus entry for volume_name, or None if missing."""
+    for volume_status in vm.vmi.instance.status.volumeStatus:
+        if volume_status.get("name") == volume_name:
+            return volume_status
+    return None
+
+
+def assert_persisted_hotplug_volume(vm, volume_name, restart=False):
+    """Assert a --persist hotplugged volume remains present after an optional restart.
+
+    With --persist, virtctl writes the volume into the VM spec as well as the VMI.
+    After a restart the volume must still be attached. It may still carry a
+    hotplugVolume marker and remain unpluggable until that flag is removed from
+    the VM spec (CNV-63002 / product persist semantics).
+    """
     if restart:
         virt_util.restart_vm_wait_for_running_vm(vm=vm)
-    volume_status = vm.vmi.instance.status.volumeStatus[0]
-    assert HOTPLUG_VOLUME not in volume_status, (
-        f"{HOTPLUG_VOLUME} in {volume_status}, hotplug disk should become a regular disk for VM after restart"
+    wait_for_vm_volume_ready(vm=vm, volume_name=volume_name)
+    volume_status = get_vmi_volume_status(vm=vm, volume_name=volume_name)
+    assert volume_status, (
+        f"Persisted hotplug volume {volume_name} is missing from VMI status{' after restart' if restart else ''}"
+    )
+    # Use .get(): volumeStatus entries are ResourceField-like objects where
+    # `key in status` does not reliably check field names (false negatives).
+    assert volume_status.get(HOTPLUG_VOLUME) is not None, (
+        f"Persisted volume {volume_name} should remain hotplugged (still unpluggable); status={volume_status}"
     )
 
 
-def wait_for_vm_volume_ready(vm):
+def wait_for_vm_volume_ready(vm, volume_name=None):
+    """Wait until a VMI volume reports VolumeReady.
+
+    Args:
+        vm: Virtual machine under test.
+        volume_name: Optional volume name to wait for. When omitted, the first
+            volumeStatus entry is used (legacy callers).
+    """
     sampler = TimeoutSampler(
         wait_timeout=TIMEOUT_2MIN,
         sleep=TIMEOUT_1SEC,
         func=lambda: vm.vmi.instance,
     )
     for sample in sampler:
-        if sample.status.volumeStatus[0]["reason"] == "VolumeReady":
+        statuses = sample.status.volumeStatus
+        if volume_name:
+            volume_status = next(
+                (status for status in statuses if status.get("name") == volume_name),
+                None,
+            )
+        else:
+            volume_status = statuses[0] if statuses else None
+        if volume_status and volume_status.get("reason") == "VolumeReady":
             return
 
 
