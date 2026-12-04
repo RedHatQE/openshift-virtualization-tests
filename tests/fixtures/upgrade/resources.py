@@ -174,9 +174,7 @@ def dvs_for_upgrade(
     artifactory_config_map = None
     try:
         artifactory_secret = get_artifactory_secret(namespace=golden_images_namespace_name, client=admin_client)
-        artifactory_config_map = get_artifactory_config_map(
-            namespace=golden_images_namespace_name, client=admin_client
-        )
+        artifactory_config_map = get_artifactory_config_map(namespace=golden_images_namespace_name, client=admin_client)
 
         for sc in py_config["storage_class_matrix"]:
             storage_class = [*sc][0]
