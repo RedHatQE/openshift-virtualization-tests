@@ -4,6 +4,7 @@ import pytest
 from ocp_resources.data_source import DataSource
 
 from tests.infrastructure.golden_images.utils import assert_os_version_mismatch_in_vm
+from utilities.constants.images import OS_FLAVOR_FEDORA
 from utilities.constants.timeouts import TIMEOUT_5SEC
 from utilities.infra import validate_os_info_vmi_vs_linux_os
 from utilities.storage import data_volume_template_with_source_ref_dict
@@ -17,8 +18,8 @@ def boot_source_preference_from_data_source_dict(
     request, data_source_from_data_import_cron, data_import_cron_matrix__function__
 ):
     preference_name = data_import_cron_matrix__function__[[*data_import_cron_matrix__function__][0]]["preference"]
-    if "fedora" in data_source_from_data_import_cron.name:
-        preference_name = f"fedora{request.getfixturevalue('latest_fedora_release_version')}"
+    if OS_FLAVOR_FEDORA in data_source_from_data_import_cron.name:
+        preference_name = f"{OS_FLAVOR_FEDORA}{request.getfixturevalue('latest_fedora_release_version')}"
     return preference_name
 
 
