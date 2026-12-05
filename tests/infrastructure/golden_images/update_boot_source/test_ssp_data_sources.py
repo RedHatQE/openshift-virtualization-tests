@@ -17,7 +17,14 @@ from tests.infrastructure.golden_images.constants import (
     PVC_NOT_FOUND_ERROR,
 )
 from tests.utils import get_parameters_from_template
-from utilities.constants import DATA_SOURCE_NAME, DEFAULT_FEDORA_REGISTRY_URL, TIMEOUT_5MIN, TIMEOUT_10MIN, Images
+from utilities.constants import (
+    DATA_SOURCE_NAME,
+    DEFAULT_FEDORA_REGISTRY_URL,
+    QUARANTINED,
+    TIMEOUT_5MIN,
+    TIMEOUT_10MIN,
+    Images,
+)
 from utilities.exceptions import ResourceValueError
 from utilities.infra import (
     cleanup_artifactory_secret_and_config_map,
@@ -617,6 +624,13 @@ class TestDataSourcesOptOutLabel:
 
     @pytest.mark.polarion("CNV-8254")
     @pytest.mark.dependency(depends=["TestDataSourcesOptOutLabel::test_remove_data_source_dic_label_when_pvc_exists"])
+    @pytest.mark.xfail(
+        reason=(
+            f"{QUARANTINED}: ResourceEditor restore races with CDI flipping PVC→snapshot "
+            f"(422 missing pvc.namespace); tracked in CNV-98159"
+        ),
+        run=False,
+    )
     def test_opt_out_label_data_source_reconciles_after_update_with_existing_pvc(
         self, updated_data_source_with_existing_pvc_scope_function
     ):
