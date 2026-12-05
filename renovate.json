@@ -44,7 +44,8 @@
     },
     {
       "matchDatasources": ["custom.fedoraProjectReleases"],
-      "groupName": "fedora-release"
+      "groupName": "fedora-release",
+      "schedule": ["after 18:00 every weekday"]
     },
     {
       "matchDatasources": ["docker"],
