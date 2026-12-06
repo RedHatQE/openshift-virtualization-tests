@@ -22,18 +22,24 @@ STABILITY_PERIOD_IN_SECONDS: Final[int] = 300
 @pytest.mark.incremental
 @pytest.mark.tier3
 class TestInterfacesStability:
-    @pytest.mark.polarion("CNV-14339")
     def test_interfaces_stability(self, running_linux_bridge_vm, stable_ips):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-79267 # <skip-jira-utils-check>
+        Polarion: CNV-14339
+        """
         for vmi_obj in monitor_vmi_events(vm=running_linux_bridge_vm, timeout=STABILITY_PERIOD_IN_SECONDS):
             assert_interfaces_stable(stable_ips=stable_ips, vmi=vmi_obj, expected_num_ifaces=len(stable_ips))
 
-    @pytest.mark.polarion("CNV-14340")
     def test_interfaces_stability_after_migration(
         self,
         admin_client: DynamicClient,
         running_linux_bridge_vm: BaseVirtualMachine,
         stable_ips: dict[str, str],
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-79267 # <skip-jira-utils-check>
+        Polarion: CNV-14340
+        """
         migrate_vm_and_verify(vm=running_linux_bridge_vm, client=admin_client)
         primary_network = lookup_primary_network(vm=running_linux_bridge_vm)
         primary_iface = lookup_iface_status(
@@ -45,12 +51,12 @@ class TestInterfacesStability:
         for vmi_obj in monitor_vmi_events(vm=running_linux_bridge_vm, timeout=STABILITY_PERIOD_IN_SECONDS):
             assert_interfaces_stable(stable_ips=stable_ips, vmi=vmi_obj, expected_num_ifaces=len(stable_ips))
 
-    @pytest.mark.polarion("CNV-16025")
     def test_interfaces_stability_after_guest_agent_restart(self, running_linux_bridge_vm, stable_ips):
         """
         Test that interface IPs remain stable after restarting the guest agent inside the VM.
 
         Jira: https://redhat.atlassian.net/browse/CNV-85415 # <skip-jira-utils-check>
+        Polarion: CNV-16025
 
         Preconditions:
             - Running Fedora VM with two secondary Linux bridge network interfaces

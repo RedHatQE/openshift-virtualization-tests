@@ -28,12 +28,15 @@ if TYPE_CHECKING:
 @pytest.mark.single_nic
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet")
-@pytest.mark.polarion("CNV-11775")
 def test_connectivity_over_migration_between_localnet_vms(
     admin_client: DynamicClient,
     subtests: pytest.Subtests,
     localnet_active_connections: list[tuple[VMTcpClient, TcpServer]],
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-11775
+    """
     client, _ = localnet_active_connections[0]
     migrate_vm_and_verify(vm=client.vm, client=admin_client)
     for client, server in localnet_active_connections:
@@ -44,12 +47,15 @@ def test_connectivity_over_migration_between_localnet_vms(
 @pytest.mark.single_nic
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet")
-@pytest.mark.polarion("CNV-11925")
 def test_connectivity_post_migration_between_localnet_vms(
     subtests,
     migrated_localnet_vm,
     localnet_running_vms,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-11925
+    """
     vms = list(localnet_running_vms)
     vms.remove(migrated_localnet_vm)
     (base_localnet_vm,) = vms
@@ -70,11 +76,13 @@ def test_connectivity_post_migration_between_localnet_vms(
 @pytest.mark.single_nic
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet")
-@pytest.mark.polarion("CNV-12363")
 def test_vmi_reports_ip_on_secondary_interface_without_vlan(
     localnet_running_vms,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-12363
+
     Test that vm_localnet_1's secondary interface on a no-VLAN localnet
     correctly reports the IP addresses for that interface based on cluster network stack.
     """
