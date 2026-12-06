@@ -139,6 +139,7 @@ class TestCommonVmPreference:
         )
 
     @pytest.mark.special_infra
+    @pytest.mark.high_resource_vm
     def test_common_vm_preference_dpdk(self, unprivileged_client, namespace):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-30013 # <skip-jira-utils-check>

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     from utilities.virt import VirtualMachineForTests
 
-pytestmark = [pytest.mark.longevity, pytest.mark.special_infra]
+pytestmark = pytest.mark.longevity
 
 
 @pytest.mark.s390x
@@ -61,7 +61,9 @@ def test_migration_storm_linux_vms(
     ],
     indirect=True,
 )
+@pytest.mark.special_infra
 @pytest.mark.windows
+@pytest.mark.high_resource_vm
 def test_migration_storm_windows_vms(
     admin_client: DynamicClient, windows_vms_with_pids: dict[str, dict[str, VirtualMachineForTests]]
 ):
@@ -77,6 +79,9 @@ def test_migration_storm_windows_vms(
     )
 
 
+@pytest.mark.special_infra
+@pytest.mark.windows
+@pytest.mark.high_resource_vm
 @pytest.mark.parametrize(
     "multi_dv, multi_vms",
     [

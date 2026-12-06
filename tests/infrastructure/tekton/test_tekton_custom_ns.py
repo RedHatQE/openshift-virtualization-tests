@@ -17,7 +17,7 @@ from utilities.constants.virt import (
     WIN_11,
 )
 
-pytestmark = [pytest.mark.tier3, pytest.mark.special_infra, pytest.mark.tekton]
+pytestmark = [pytest.mark.tier3, pytest.mark.special_infra, pytest.mark.high_resource_vm, pytest.mark.tekton]
 
 
 @pytest.mark.usefixtures("extracted_kubevirt_tekton_resources", "processed_yaml_files")
