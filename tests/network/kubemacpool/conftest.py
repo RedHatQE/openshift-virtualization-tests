@@ -1,16 +1,15 @@
 import pytest
 from ocp_resources.network_addons_config import NetworkAddonsConfig
 from ocp_resources.resource import ResourceEditor
+from utilities.constants.networking import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
+from utilities.data_utils import name_prefix
 
 from libs.vm.oper import run_vm
-from utilities.constants.networking import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
+from tests.network.kubemacpool import utils as kmp_utils
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.infra import create_ns, get_node_selector_dict
-from utilities.data_utils import name_prefix
 from utilities.network import network_device, network_nad
 from utilities.virt import VirtualMachineForTests, fedora_vm_body
-
-from tests.network.kubemacpool import utils as kmp_utils
 
 
 @pytest.fixture(scope="module")

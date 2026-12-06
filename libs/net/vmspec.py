@@ -1,5 +1,5 @@
-from collections.abc import Callable
 import ipaddress
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final
 
 from ocp_resources.utils.resource_constants import ResourceConstants
@@ -116,6 +116,7 @@ def add_volume_disk(vmi_spec: VMISpec, volume: Volume, disk: SpecDisk) -> VMISpe
     vmi_spec.domain.devices.disks = vmi_spec.domain.devices.disks or []
     vmi_spec.domain.devices.disks.append(disk)
     return vmi_spec
+
 
 def _lookup_first_ip_address(
     ip_addresses: list[str],
