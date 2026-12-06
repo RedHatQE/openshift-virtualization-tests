@@ -551,6 +551,7 @@ class TestHotPlugInterfaceToVmWithOnlyPrimaryInterface:
         )
 
     @pytest.mark.post_upgrade
+    @pytest.mark.single_nic
     def test_hot_plug_flat_overlay_network(
         self,
         running_vm_for_nic_hot_plug,

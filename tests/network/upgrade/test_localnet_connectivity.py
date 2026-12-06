@@ -38,6 +38,7 @@ pytestmark = [
     pytest.mark.ocp_upgrade,
     pytest.mark.cnv_upgrade,
     pytest.mark.eus_upgrade,
+    pytest.mark.vlan,
 ]
 
 

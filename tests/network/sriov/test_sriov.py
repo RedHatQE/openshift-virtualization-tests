@@ -55,6 +55,7 @@ class TestPingConnectivity:
                 assert_ping_successful(src_vm=sriov_vm1, dst_ip=dst_ip, packet_size=MTU_9000)
 
     @pytest.mark.polarion("CNV-3958")
+    @pytest.mark.vlan
     @pytest.mark.xfail(
         reason=f"{QUARANTINED}: fails in CI due to issue in specific cluster; tracked in CNV-75730",
         run=False,
@@ -74,6 +75,7 @@ class TestPingConnectivity:
                 assert_ping_successful(src_vm=sriov_vm3, dst_ip=dst_ip)
 
     @pytest.mark.polarion("CNV-4713")
+    @pytest.mark.vlan
     @pytest.mark.xfail(
         reason=f"{QUARANTINED}: fails in CI due to issue in specific cluster; tracked in CNV-75730",
         run=False,
@@ -93,6 +95,7 @@ class TestPingConnectivity:
                 assert_no_ping(src_vm=sriov_vm1, dst_ip=dst_ip)
 
 
+@pytest.mark.vlan
 class TestSriovInterfacePersistence:
     @pytest.mark.post_upgrade
     @pytest.mark.polarion("CNV-4768")

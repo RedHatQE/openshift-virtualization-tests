@@ -17,6 +17,8 @@ BRIDGEMARKER1 = "bridgemarker1"
 BRIDGEMARKER2 = "bridgemarker2"
 BRIDGEMARKER3 = "bridgemarker3"
 
+pytestmark = pytest.mark.single_nic
+
 
 @contextmanager
 def create_bridge_attached_vm_for_bridge_marker(unprivileged_client, namespace, bridge_marker_bridge_network):

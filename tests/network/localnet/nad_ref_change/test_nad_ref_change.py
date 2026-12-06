@@ -23,6 +23,8 @@ from tests.network.libs.localnet import (
 )
 
 
+@pytest.mark.single_nic
+@pytest.mark.vlan
 @pytest.mark.usefixtures("nncp_localnet", "baseline_connectivity_localnet")
 @pytest.mark.polarion("CNV-15948")
 def test_running_vm_vlan_change(

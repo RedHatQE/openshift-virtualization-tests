@@ -10,6 +10,7 @@ LOGGER = logging.getLogger(__name__)
 
 pytestmark = [
     pytest.mark.ipv4,
+    pytest.mark.single_nic,
 ]
 
 MAC_ADDRESS = "macAddress"

@@ -15,6 +15,7 @@ CUSTOM_ETH_PROTOCOL = "0x88B6"  # rfc5342 Local Experimental Ethertype. Used to 
 
 
 @pytest.mark.ipv4
+@pytest.mark.vlan
 @pytest.mark.s390x
 class TestL2Bridge:
     """
