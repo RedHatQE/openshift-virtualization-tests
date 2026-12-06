@@ -203,7 +203,9 @@ def get_pr_info(repo: str, pr_number: int, token: str | None = None) -> dict[str
             data = json.loads(response.read().decode())
             return {
                 "base_ref": data["base"]["ref"],
+                "base_sha": data["base"].get("sha"),
                 "head_ref": data["head"]["ref"],
+                "head_sha": data["head"].get("sha"),
                 "number": data["number"],
             }
 
@@ -1362,10 +1364,12 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
 
     Checks each ``from module import name`` entry to see whether ``module.name``
     resolves to an in-repo submodule path (``from pkg import submod``) and adds
-    any such submodule path to ``opaque_deps`` while keeping non-submodule names
-    under ``module``'s resolved path in ``symbol_imports``. Enforces
-    ``Path``-level disjointness between ``symbol_imports`` and ``opaque_deps``
-    by removing any path present in ``opaque_deps`` from ``symbol_imports``.
+    any such submodule path to ``opaque_deps`` while also keeping ``name`` under
+    ``module``'s resolved path in ``symbol_imports`` (because Python checks the
+    package's attribute in ``pkg/__init__.py`` before loading a submodule of the
+    same name). Enforces ``Path``-level disjointness between ``symbol_imports``
+    and ``opaque_deps`` by removing any path present in ``opaque_deps`` from
+    ``symbol_imports``.
 
     Args:
         visitor: ImportVisitor that has already visited an AST tree.
@@ -1384,21 +1388,18 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
     opaque_deps: set[Path] = set()
 
     for module, symbols in visitor.symbol_imports.items():
-        non_submodule_symbols: set[str] = set()
         for symbol_name in symbols:
             submodule_path = _resolve_module_to_path(module=f"{module}.{symbol_name}", repo_root=repo_root)
             if submodule_path is not None:
                 opaque_deps.add(submodule_path)
-            else:
-                non_submodule_symbols.add(symbol_name)
-        if module in visitor.opaque_imports or not non_submodule_symbols:
+        if module in visitor.opaque_imports or not symbols:
             continue
         resolved_path = _resolve_module_to_path(module=module, repo_root=repo_root)
         if resolved_path is not None:
             if resolved_path in symbol_imports:
-                symbol_imports[resolved_path].update(non_submodule_symbols)
+                symbol_imports[resolved_path].update(symbols)
             else:
-                symbol_imports[resolved_path] = set(non_submodule_symbols)
+                symbol_imports[resolved_path] = set(symbols)
 
     for module in visitor.opaque_imports:
         resolved_path = _resolve_module_to_path(module=module, repo_root=repo_root)
@@ -1411,35 +1412,214 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
     return symbol_imports, opaque_deps
 
 
-def _extract_file_imports(file_path: Path, repo_root: Path) -> tuple[dict[Path, set[str]], set[Path]]:
+def _pinned_read_cache_key(
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+) -> str | None:
+    """Return the pinned-file cache namespace key, or ``None`` if PR head is missing.
+
+    Args:
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+
+    Returns:
+        Cache namespace string matching ``_read_pinned_repo_file_with_status``
+        (``"git:<sha>"``, ``"github:<repo>:<sha>"``, or ``"disk"``), or
+        ``None`` when ``github_pr_info`` is provided without ``pr_head_ref``.
+    """
+    if github_pr_info is not None:
+        if pr_head_ref is None:
+            return None
+        if is_checkout:
+            return f"git:{pr_head_ref}"
+        return f"github:{github_pr_info['repo']}:{pr_head_ref}"
+    if local_head_ref is not None:
+        return f"git:{local_head_ref}"
+    return "disk"
+
+
+def _read_intermediate_source(
+    file_path: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+) -> str | None:
+    """Read an intermediate module's source at the pinned revision, failing closed on error.
+
+    When ``github_pr_info`` is set and ``pr_head_ref`` is ``None``, returns
+    ``None`` immediately without falling back to the working tree.  Delegates
+    unconditionally to ``_read_pinned_repo_file_with_status`` (using local
+    ``git show`` in verified ``--checkout`` mode with zero GitHub API calls, or
+    direct disk reads when no pinned revision is active) so
+    ``pinned_file_cache`` always obeys the ``(source, is_not_found)`` contract.
+    Reuses ``pinned_file_cache`` protected by ``pinned_file_lock`` when
+    provided.
+
+    Args:
+        file_path: Path to the intermediate Python module to read.
+        repo_root: Repository root path.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
+
+    Returns:
+        File contents as a string, or ``None`` if the file cannot be read or is
+        absent at the pinned revision.
+    """
+    cache_key = _pinned_read_cache_key(
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+    )
+    if cache_key is None:
+        logger.warning(
+            msg="PR head ref unavailable for intermediate module read — failing closed",
+            extra={"file": str(file_path), "is_checkout": is_checkout},
+        )
+        return None
+
+    cache_entry = (cache_key, file_path)
+    if pinned_file_cache is not None:
+        if pinned_file_lock is not None:
+            with pinned_file_lock:
+                cached_result = pinned_file_cache.get(cache_entry)
+        else:
+            cached_result = pinned_file_cache.get(cache_entry)
+        if cached_result is not None:
+            return cached_result[0]
+
+    read_result = _read_pinned_repo_file_with_status(
+        file_path=file_path,
+        repo_root=repo_root,
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+        file_cache=None,
+    )
+
+    if pinned_file_cache is not None:
+        if pinned_file_lock is not None:
+            with pinned_file_lock:
+                pinned_file_cache[cache_entry] = read_result
+        else:
+            pinned_file_cache[cache_entry] = read_result
+
+    return read_result[0]
+
+
+def _extract_file_imports(
+    file_path: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
+    file_imports_lock: threading.Lock | None = None,
+) -> tuple[dict[Path, set[str]], set[Path]] | None:
     """Extract both symbol-level and opaque imports from a Python file.
 
     Parses the file with ``ImportVisitor`` and resolves explicit symbol imports
     separately from opaque imports (bare ``import`` or ``from x import *``).
+    Reads the file via ``_read_intermediate_source`` so pinned PR and local
+    revisions never fall back to dirty working-tree edits, and caches parsed
+    results per ``(file_path, ref_key)`` when ``file_imports_cache`` is
+    provided.
 
     Args:
         file_path: Path to the Python file to analyze.
         repo_root: Repository root path for module resolution.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
+        file_imports_cache: Optional per-run cache mapping
+            ``(file_path, ref_key)`` to parsed ``(symbol_imports, opaque_deps)``
+            or ``None`` on read/parse failure.
+        file_imports_lock: Optional lock synchronizing access to
+            ``file_imports_cache`` across worker threads.
 
     Returns:
-        Tuple ``(symbol_imports, opaque_deps)`` resolved to repository paths.
-        Returns ``({}, set())`` if the file cannot be read or parsed.
+        Tuple ``(symbol_imports, opaque_deps)`` resolved to repository paths,
+        or ``None`` if the file cannot be read or parsed.
     """
-    symbol_imports: dict[Path, set[str]] = {}
-    opaque_deps: set[Path] = set()
-    try:
-        source = file_path.read_text(encoding="utf-8")
-        tree = ast.parse(source=source, filename=str(file_path))
-        visitor = ImportVisitor()
-        visitor.visit(node=tree)
-
-        symbol_imports, opaque_deps = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=repo_root)
-    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
-        logger.info(
-            msg="Error extracting imports from file",
-            extra={"file": str(file_path), "error": str(exc)},
+    ref_key = _pinned_read_cache_key(
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+    )
+    if ref_key is None:
+        logger.warning(
+            msg="PR head ref unavailable for import extraction — failing closed",
+            extra={"file": str(file_path), "is_checkout": is_checkout},
         )
-    return symbol_imports, opaque_deps
+        return None
+
+    cache_key = (file_path, ref_key)
+    if file_imports_cache is not None:
+        if file_imports_lock is not None:
+            with file_imports_lock:
+                if cache_key in file_imports_cache:
+                    return file_imports_cache[cache_key]
+        elif cache_key in file_imports_cache:
+            return file_imports_cache[cache_key]
+
+    source = _read_intermediate_source(
+        file_path=file_path,
+        repo_root=repo_root,
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+        pinned_file_cache=pinned_file_cache,
+        pinned_file_lock=pinned_file_lock,
+    )
+    result: tuple[dict[Path, set[str]], set[Path]] | None
+    if source is None:
+        result = None
+    else:
+        try:
+            tree = ast.parse(source=source, filename=str(file_path))
+            visitor = ImportVisitor()
+            visitor.visit(node=tree)
+            result = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=repo_root)
+        except SyntaxError as exc:
+            logger.info(
+                msg="Error extracting imports from file",
+                extra={"file": str(file_path), "error": str(exc)},
+            )
+            result = None
+
+    if file_imports_cache is not None:
+        if file_imports_lock is not None:
+            with file_imports_lock:
+                file_imports_cache[cache_key] = result
+        else:
+            file_imports_cache[cache_key] = result
+
+    return result
 
 
 def _extract_symbol_imports_from_file(file_path: Path, repo_root: Path) -> dict[Path, set[str]]:
@@ -1459,8 +1639,8 @@ def _extract_symbol_imports_from_file(file_path: Path, repo_root: Path) -> dict[
         Mapping of resolved file path to set of imported symbol names.
         Only includes modules with explicit symbol imports (not opaque).
     """
-    symbol_imports, _ = _extract_file_imports(file_path=file_path, repo_root=repo_root)
-    return symbol_imports
+    extracted_imports = _extract_file_imports(file_path=file_path, repo_root=repo_root)
+    return {} if extracted_imports is None else extracted_imports[0]
 
 
 def _symbol_start_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
@@ -1538,7 +1718,7 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
     )
 
 
-_OLD_REVISION_CACHE: dict[tuple[str, str, int, str, str], str | None] = {}
+_OLD_REVISION_CACHE: dict[tuple[str, str, int, str, str, str], str | None] = {}
 
 
 def _repo_relative_path(file_path: Path, repo_root: Path) -> Path | None:
@@ -1704,14 +1884,19 @@ def _fetch_merge_base_sha(
     github_pr_info: dict[str, Any],
     base_branch: str,
     pr_head_ref: str | None = None,
+    pr_base_ref: str | None = None,
 ) -> str | None:
-    """Return the merge base of the pull request's head and ``base_branch``.
+    """Return the merge base of the pull request's head and base revision.
 
     Args:
         github_pr_info: Dict with ``repo``, ``pr_number``, and optional ``token``.
-        base_branch: Base ref of the pull request.
+        base_branch: Base ref of the pull request (fallback when ``pr_base_ref``
+            is not supplied).
         pr_head_ref: Optional pinned PR head commit SHA; used directly when
             provided instead of re-fetching the PR head SHA from GitHub.
+        pr_base_ref: Optional pinned PR base commit SHA matching the accepted
+            PR patch; preferred over ``base_branch`` when provided so PR
+            retargeting cannot compare against a stale base branch.
 
     Returns:
         Merge-base commit SHA, or ``None`` when the GitHub API cannot resolve it
@@ -1720,7 +1905,7 @@ def _fetch_merge_base_sha(
     if github_pr_info.get("pr_number") is None:
         logger.warning(
             msg="Cannot resolve merge base without a PR number",
-            extra={"repo": github_pr_info.get("repo"), "base": base_branch},
+            extra={"repo": github_pr_info.get("repo"), "base": pr_base_ref or base_branch},
         )
         return None
 
@@ -1728,9 +1913,10 @@ def _fetch_merge_base_sha(
     if not head_sha:
         return None
 
+    effective_base = pr_base_ref or github_pr_info.get("base_sha") or base_branch
     repo = github_pr_info["repo"]
     token = github_pr_info.get("token")
-    url = f"https://api.github.com/repos/{repo}/compare/{base_branch}...{head_sha}"
+    url = f"https://api.github.com/repos/{repo}/compare/{effective_base}...{head_sha}"
     headers = {
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "pytest-marker-analyzer",
@@ -1745,7 +1931,7 @@ def _fetch_merge_base_sha(
     except (urllib.error.URLError, json.JSONDecodeError, KeyError, OSError) as exc:
         logger.warning(
             msg="Failed to resolve merge base with the base branch",
-            extra={"base": base_branch, "error": str(exc)},
+            extra={"base": effective_base, "error": str(exc)},
         )
         return None
 
@@ -1756,6 +1942,7 @@ def _resolve_old_revision(
     github_pr_info: dict[str, Any] | None,
     pr_head_ref: str | None = None,
     local_head_ref: str | None = None,
+    pr_base_ref: str | None = None,
 ) -> str | None:
     """Resolve the revision the changed-file diff is computed against.
 
@@ -1774,17 +1961,21 @@ def _resolve_old_revision(
             ``_fetch_merge_base_sha`` and included in the cache key.
         local_head_ref: Optional pinned local commit SHA forwarded to
             ``_resolve_git_merge_base`` and included in the cache key.
+        pr_base_ref: Optional pinned PR base commit SHA forwarded to
+            ``_fetch_merge_base_sha`` and included in the cache key.
 
     Returns:
         Merge-base revision, or ``None`` when it cannot be resolved — callers
         must then stay conservative.
     """
+    effective_pr_base = pr_base_ref or (github_pr_info.get("base_sha") if github_pr_info else None) or ""
     cache_key = (
         str(repo_root),
         base_branch,
         github_pr_info.get("pr_number", 0) if github_pr_info else 0,
         pr_head_ref or "",
         local_head_ref or "",
+        effective_pr_base,
     )
     if cache_key not in _OLD_REVISION_CACHE:
         _OLD_REVISION_CACHE[cache_key] = (
@@ -1792,6 +1983,7 @@ def _resolve_old_revision(
                 github_pr_info=github_pr_info,
                 base_branch=base_branch,
                 pr_head_ref=pr_head_ref,
+                pr_base_ref=pr_base_ref,
             )
             if github_pr_info
             else _resolve_git_merge_base(
@@ -1810,6 +2002,7 @@ def _fetch_old_file_source(
     github_pr_info: dict[str, Any] | None,
     pr_head_ref: str | None = None,
     local_head_ref: str | None = None,
+    pr_base_ref: str | None = None,
 ) -> str | None:
     """Fetch the version of a file the changed-file diff is computed against.
 
@@ -1829,6 +2022,8 @@ def _fetch_old_file_source(
             merge base consistently with prefetched diffs.
         local_head_ref: Optional pinned local commit SHA used to resolve the
             merge base consistently with local diffs and ``git show``.
+        pr_base_ref: Optional pinned PR base commit SHA used to resolve the
+            merge base consistently with prefetched diffs.
 
     Returns:
         The file content at the merge base, or ``None`` when it cannot be
@@ -1848,6 +2043,7 @@ def _fetch_old_file_source(
         github_pr_info=github_pr_info,
         pr_head_ref=pr_head_ref,
         local_head_ref=local_head_ref,
+        pr_base_ref=pr_base_ref,
     )
     if old_revision is None:
         return None
@@ -1934,18 +2130,21 @@ def _parse_diff_for_changed_lines(diff_content: str) -> set[int]:
     """
     changed_lines: set[int] = set()
     current_line = 0
+    in_hunk = False
 
     for line in diff_content.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+
         if line.startswith("@@"):
             match = re.search(pattern=r"\+(\d+)", string=line)
             if match:
                 current_line = int(match.group(1))
+                in_hunk = True
             continue
 
-        if line.startswith(("---", "+++")):
-            continue
-
-        if current_line == 0:
+        if not in_hunk or current_line == 0:
             continue
 
         if line.startswith("+"):
@@ -1967,7 +2166,9 @@ def _parse_diff_for_changed_lines(diff_content: str) -> set[int]:
 def _diff_has_deletions(diff_content: str) -> bool:
     """Check if a unified diff contains any deletion lines.
 
-    Deletion lines start with ``-`` but are not the ``---`` file header.
+    Deletion lines start with ``-`` inside a hunk; pre-hunk ``---`` file
+    headers are ignored, while deleted lines whose content begins with ``--``
+    (for example ``----`` for a deleted ``---`` line) are still recognized.
     A diff with no deletions means only additions were made, which is a
     strong signal that symbols touching only added lines are genuinely new.
 
@@ -1977,7 +2178,19 @@ def _diff_has_deletions(diff_content: str) -> bool:
     Returns:
         ``True`` if the diff contains at least one deletion line.
     """
-    return any(line.startswith("-") and not line.startswith("---") for line in diff_content.splitlines())
+    in_hunk = False
+    for line in diff_content.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if re.match(pattern=r"^@@ -\d+", string=line):
+            in_hunk = True
+            continue
+        if not in_hunk and line.startswith("---"):
+            continue
+        if line.startswith("-"):
+            return True
+    return False
 
 
 # Quoted segments are stripped before counting parentheses so that a literal
@@ -2017,21 +2230,28 @@ def _iter_diff_statements(diff_content: str) -> Iterator[tuple[str, str, int, in
     lines = diff_content.splitlines()
     old_line_number = 0
     new_line_number = 0
+    in_hunk = False
     index = 0
     while index < len(lines):
         line = lines[index]
         sign = line[:1]
+        if line.startswith("diff --git "):
+            in_hunk = False
+            index += 1
+            yield "", "", old_line_number, new_line_number
+            continue
         hunk_header = re.match(pattern=r"^@@ -(\d+)(?:,\d+)?(?:\s+\+(\d+))?", string=line)
         if hunk_header:
             old_line_number = int(hunk_header.group(1))
             new_line_number = int(hunk_header.group(2)) if hunk_header.group(2) is not None else 0
+            in_hunk = True
             index += 1
             yield "", "", old_line_number, new_line_number
             continue
-        if sign not in {"+", "-"} or line.startswith(("---", "+++")):
+        if sign not in {"+", "-"} or (not in_hunk and line.startswith(("---", "+++"))):
             index += 1
             yield "", "", old_line_number, new_line_number
-            if not line.startswith(("---", "+++", "\\")):
+            if in_hunk and not line.startswith("\\"):
                 # Context lines exist in both versions, so they advance both counters too.
                 old_line_number += 1
                 new_line_number += 1
@@ -2546,16 +2766,15 @@ def _get_diff_content(
     return None
 
 
-def _fetch_pr_head_sha(github_pr_info: dict[str, Any]) -> str | None:
-    """Fetch the HEAD commit SHA of a pull request.
-
-    # TODO: Consider extracting head SHA from existing PR info to avoid duplicate API call
+def _fetch_pr_head_and_base_shas(github_pr_info: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Fetch the HEAD and base commit SHAs of a pull request together.
 
     Args:
-        github_pr_info: Dict with repo, pr_number, and optional token.
+        github_pr_info: Dict with ``repo``, ``pr_number``, and optional ``token``.
 
     Returns:
-        HEAD SHA string, or None if fetch fails.
+        Tuple ``(head_sha, base_sha)`` when both are present and non-empty
+        strings, or ``(None, None)`` if the API call or parsing fails.
     """
     repo = github_pr_info["repo"]
     token = github_pr_info.get("token")
@@ -2573,13 +2792,29 @@ def _fetch_pr_head_sha(github_pr_info: dict[str, Any]) -> str | None:
         request = urllib.request.Request(pr_url, headers=headers)
         with urllib.request.urlopen(request, timeout=GITHUB_API_TIMEOUT_SECONDS) as response:
             pr_data = json.loads(response.read().decode())
-            return pr_data["head"]["sha"]
-    except (urllib.error.URLError, json.JSONDecodeError, KeyError, OSError) as exc:
+            head_sha = pr_data["head"]["sha"]
+            base_sha = pr_data["base"]["sha"]
+            if isinstance(head_sha, str) and head_sha and isinstance(base_sha, str) and base_sha:
+                return head_sha, base_sha
+    except (urllib.error.URLError, json.JSONDecodeError, KeyError, TypeError, OSError) as exc:
         logger.info(
-            msg="Failed to get PR head ref",
+            msg="Failed to get PR head and base refs",
             extra={"pr_number": pr_number, "error": str(exc)},
         )
-        return None
+    return None, None
+
+
+def _fetch_pr_head_sha(github_pr_info: dict[str, Any]) -> str | None:
+    """Fetch the HEAD commit SHA of a pull request.
+
+    Args:
+        github_pr_info: Dict with repo, pr_number, and optional token.
+
+    Returns:
+        HEAD SHA string, or None if fetch fails.
+    """
+    head_sha, _ = _fetch_pr_head_and_base_shas(github_pr_info=github_pr_info)
+    return head_sha
 
 
 def _fetch_file_at_ref_with_status(
@@ -2758,12 +2993,15 @@ def _read_new_file_source(
 
 _DOCSTRING_INTROSPECTION_NAMES = frozenset({
     "__doc__",
+    "__dict__",
     "getdoc",
     "get_docstring",
     "doctest",
     "pydoc",
     "wraps",
     "update_wrapper",
+    "vars",
+    "help",
 })
 
 
@@ -2771,12 +3009,12 @@ def _uses_runtime_docstrings(tree: ast.AST) -> bool:
     """Return whether a tree reads docstrings at runtime.
 
     A docstring is inert unless the code reads it through ``__doc__``, an
-    introspection helper (``inspect.getdoc``, ``ast.get_docstring``,
-    ``doctest``, ``pydoc``) or a decorator that copies it
-    (``functools.wraps``, ``functools.update_wrapper``), so only then does
-    editing a docstring change behaviour.  Aliases are covered too: any import
-    of one of those modules or names counts, because the alias hides the name
-    the call itself would reveal.
+    introspection/namespace helper (``inspect.getdoc``, ``ast.get_docstring``,
+    ``doctest``, ``pydoc``, ``help``, ``vars``, ``__dict__``) or a decorator
+    that copies it (``functools.wraps``, ``functools.update_wrapper``), so only
+    then does editing a docstring change behaviour.  Aliases are covered too:
+    any import of one of those modules or names counts, because the alias hides
+    the name the call itself would reveal.
 
     Args:
         tree: Parsed module, class, or function node.
@@ -5502,6 +5740,7 @@ def _extract_modified_symbols(
     allow_docstring_stripping: bool = True,
     check_external_docstring_readers: Callable[[], bool] | None = None,
     local_head_ref: str | None = None,
+    pr_base_ref: str | None = None,
 ) -> SymbolClassification | None:
     """Determine which top-level symbols were modified or added in a file.
 
@@ -5564,6 +5803,9 @@ def _extract_modified_symbols(
         local_head_ref: Optional pinned local commit SHA; when omitted in
             local mode, ``HEAD`` is resolved once at entry so diff,
             merge-base, and ``git show`` read the same commit.
+        pr_base_ref: Optional pinned PR base commit SHA used in PR mode to
+            resolve the exact merge-base commit when fetching old file
+            revisions.
 
     Returns:
         ``SymbolClassification`` with modified and new symbol sets, or
@@ -5663,6 +5905,7 @@ def _extract_modified_symbols(
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
                     local_head_ref=local_head_ref,
+                    pr_base_ref=pr_base_ref,
                 )
             )
         return cached_sources["old"]
@@ -6192,7 +6435,11 @@ def _find_relevant_conftests_helper(test_file: Path, repo_root: Path) -> set[Pat
     return relevant
 
 
-def _discover_static_pytest_plugin_paths(conftest_path: Path, repo_root: Path) -> set[Path]:
+def _discover_static_pytest_plugin_paths(
+    conftest_path: Path,
+    repo_root: Path,
+    unresolved_modules_out: set[str] | None = None,
+) -> set[Path]:
     """Transitively discover static in-repo ``pytest_plugins`` file paths from a conftest.
 
     Parses ``conftest_path`` and any statically referenced in-repo
@@ -6201,11 +6448,19 @@ def _discover_static_pytest_plugin_paths(conftest_path: Path, repo_root: Path) -
     lexical and resolved containment inside ``repo_root``.  Declared in-repo
     targets whose top-level package directory exists in ``repo_root`` are still
     recorded when the target ``.py`` file is missing on disk so deleted plugins
-    remain associated with their declaring ``conftest.py``.
+    remain associated with their declaring ``conftest.py``.  Any remaining
+    statically declared module names that do not resolve on disk (such as a
+    deleted top-level single-segment plugin or an external plugin) are recorded
+    in ``unresolved_modules_out`` when provided so callers can match them
+    against removed repository paths without treating external plugins as
+    repository files.
 
     Args:
         conftest_path: Path to a ``conftest.py`` file.
         repo_root: Repository root path.
+        unresolved_modules_out: Optional set populated in place with static
+            valid-identifier ``pytest_plugins`` module names that could not be
+            resolved to an existing in-repo file or package directory.
 
     Returns:
         Set of resolved in-repo ``pytest_plugins`` module file paths.
@@ -6250,6 +6505,8 @@ def _discover_static_pytest_plugin_paths(conftest_path: Path, repo_root: Path) -
         elif len(module_parts) >= 2 and (resolved_root / module_parts[0]).is_dir():
             candidate_path = package_candidate if module_base.is_dir() else module_candidate
         else:
+            if unresolved_modules_out is not None:
+                unresolved_modules_out.add(module_name)
             continue
 
         if not candidate_path.is_relative_to(resolved_root):
@@ -6422,33 +6679,27 @@ def _iter_runtime_ast_nodes(node: ast.AST) -> Iterator[ast.AST]:
         pending.extend(reversed(list(ast.iter_child_nodes(node=current))))
 
 
-def _compute_intermediate_proven_safe_names(
+def _analyze_intermediate_narrowing(
     intermediate_path: Path,
     changed_file: Path,
     overlapping: set[str],
     repo_root: Path,
-) -> frozenset[str]:
-    """Compute top-level names in an intermediate module proven unaffected by ``overlapping``.
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+) -> tuple[bool, frozenset[str]]:
+    """Analyze an intermediate module for import-time safety and proven-safe exports.
 
-    Analyzes ``intermediate_path`` to identify top-level definitions and
-    explicit non-overlapping imports (from other modules or unchanged symbols
-    from ``changed_file``) that neither transitively reference any local
-    binding of ``overlapping`` nor are affected by import-time side effects or
-    control-flow mutations.  Local overlapping ``from <changed_file>`` imports
-    inside function or method bodies taint the enclosing definition (propagating
-    through intra-module callers), and a non-``changed_file`` top-level star
-    import clears previously collected safe names so potentially shadowed
-    bindings are not treated as safe.  Fails closed (returns an empty
-    frozenset) on any read/parse error, opaque import of ``changed_file``
-    (including ``import pkg.submod`` and ``from pkg.submod import ...`` when
-    ``changed_file`` is an ancestor package ``__init__.py``), relative ``from``
-    import, runtime ``from`` import targeting ``changed_file`` inside a
-    structural/conditional/``TYPE_CHECKING``-``else`` statement or non-method
-    class body, unmapped overlapping symbol, or any non-pure import-time
-    evaluated expression referencing an expanded affected symbol (including
-    structural statements, non-pure assignment/annotation expressions,
-    function/class decorators, non-pure defaults/annotations, class
-    bases/keywords, and non-pure class-body statements).
+    Reads ``intermediate_path`` at the pinned revision via
+    ``_read_intermediate_source`` (failing closed when ``github_pr_info`` is
+    set without ``pr_head_ref``, using local ``git show`` in verified
+    ``--checkout`` mode, and falling back to disk only when neither PR nor
+    local pinned context is supplied), then checks whether any modified symbol
+    in ``overlapping`` can execute at import time and computes top-level names
+    proven unaffected by ``overlapping``.
 
     Args:
         intermediate_path: Path to the intermediate module imported by a conftest.
@@ -6456,20 +6707,43 @@ def _compute_intermediate_proven_safe_names(
         overlapping: Modified symbol names from ``changed_file`` imported by
             ``intermediate_path``.
         repo_root: Repository root path for resolving imports.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
 
     Returns:
-        Frozenset of top-level names in ``intermediate_path`` proven unaffected
-        by ``overlapping``.  Empty when analysis must fail closed.
+        Tuple ``(import_time_clean, proven_safe_names)`` where
+        ``import_time_clean`` is ``True`` only when no fail-closed condition or
+        import-time reference to ``overlapping`` was found, and
+        ``proven_safe_names`` is the frozenset of top-level names proven
+        unaffected by ``overlapping`` (empty whenever ``import_time_clean`` is
+        ``False``).
     """
+    source = _read_intermediate_source(
+        file_path=intermediate_path,
+        repo_root=repo_root,
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+        pinned_file_cache=pinned_file_cache,
+        pinned_file_lock=pinned_file_lock,
+    )
+    if source is None:
+        return False, frozenset()
     try:
-        source = intermediate_path.read_text(encoding="utf-8")
         intermediate_tree = ast.parse(source=source, filename=str(intermediate_path))
-    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+    except SyntaxError as exc:
         logger.info(
             msg="Failed to parse intermediate module for transitive symbol narrowing",
             extra={"file": str(intermediate_path), "error": str(exc)},
         )
-        return frozenset()
+        return False, frozenset()
 
     local_overlapping: set[str] = set()
     matched_overlapping: set[str] = set()
@@ -6534,16 +6808,16 @@ def _compute_intermediate_proven_safe_names(
                 continue
             for else_stmt in stmt.orelse:
                 if has_opaque_changed_import(statement=else_stmt) or has_changed_from_import(statement=else_stmt):
-                    return frozenset()
+                    return False, frozenset()
                 structural_statements.append(else_stmt)
                 bound_in_else = _bound_names_in_scope(statement=else_stmt)
                 if "*" in bound_in_else:
-                    return frozenset()
+                    return False, frozenset()
                 structural_bound_names.update(bound_in_else)
             continue
 
         if has_opaque_changed_import(statement=stmt):
-            return frozenset()
+            return False, frozenset()
 
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
@@ -6570,7 +6844,7 @@ def _compute_intermediate_proven_safe_names(
                     for alias in stmt.names:
                         safe_import_names.add(alias.asname or alias.name)
             else:
-                return frozenset()
+                return False, frozenset()
             continue
 
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -6580,7 +6854,7 @@ def _compute_intermediate_proven_safe_names(
                     if not isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and has_changed_from_import(
                         statement=member
                     ):
-                        return frozenset()
+                        return False, frozenset()
             for runtime_node in _iter_runtime_ast_nodes(node=stmt):
                 if (
                     isinstance(runtime_node, ast.ImportFrom)
@@ -6606,15 +6880,15 @@ def _compute_intermediate_proven_safe_names(
             continue
 
         if has_changed_from_import(statement=stmt):
-            return frozenset()
+            return False, frozenset()
         structural_statements.append(stmt)
         bound_in_stmt = _bound_names_in_scope(statement=stmt)
         if "*" in bound_in_stmt:
-            return frozenset()
+            return False, frozenset()
         structural_bound_names.update(bound_in_stmt)
 
     if not local_overlapping or matched_overlapping != overlapping:
-        return frozenset()
+        return False, frozenset()
 
     expanded_symbols, _ = _expand_intra_module_callers(
         new_module=intermediate_tree,
@@ -6627,7 +6901,7 @@ def _compute_intermediate_proven_safe_names(
 
     for structural_stmt in structural_statements:
         if _collect_free_name_references(node=structural_stmt) & expanded_symbols:
-            return frozenset()
+            return False, frozenset()
 
     def expr_has_non_pure_affected_ref(expr: ast.expr) -> bool:
         return not _is_pure_definition_expr(expr=expr) and bool(
@@ -6671,20 +6945,156 @@ def _compute_intermediate_proven_safe_names(
     for stmt in intermediate_tree.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if bool(_collect_unsafe_function_header_references(func_node=stmt) & expanded_symbols):
-                return frozenset()
+                return False, frozenset()
         elif isinstance(stmt, ast.ClassDef):
             if class_has_unsafe_import_time_ref(class_node=stmt):
-                return frozenset()
+                return False, frozenset()
         elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
             if expr_has_non_pure_affected_ref(expr=stmt.value):
-                return frozenset()
+                return False, frozenset()
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             if expr_has_non_pure_affected_ref(expr=stmt.annotation):
-                return frozenset()
+                return False, frozenset()
             if stmt.value is not None and expr_has_non_pure_affected_ref(expr=stmt.value):
-                return frozenset()
+                return False, frozenset()
 
-    return frozenset((defined_names | safe_import_names) - expanded_symbols - structural_bound_names)
+    return True, frozenset((defined_names | safe_import_names) - expanded_symbols - structural_bound_names)
+
+
+def _compute_intermediate_proven_safe_names(
+    intermediate_path: Path,
+    changed_file: Path,
+    overlapping: set[str],
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+) -> frozenset[str]:
+    """Compute top-level names in an intermediate module proven unaffected by ``overlapping``.
+
+    Delegates to ``_analyze_intermediate_narrowing`` (reading ``intermediate_path``
+    at the pinned revision via ``_read_intermediate_source``).
+
+    Args:
+        intermediate_path: Path to the intermediate module imported by a conftest.
+        changed_file: Path to the changed module imported by ``intermediate_path``.
+        overlapping: Modified symbol names from ``changed_file`` imported by
+            ``intermediate_path``.
+        repo_root: Repository root path for resolving imports.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
+
+    Returns:
+        Frozenset of top-level names in ``intermediate_path`` proven unaffected
+        by ``overlapping``.  Empty when analysis must fail closed.
+    """
+    _, proven_safe_names = _analyze_intermediate_narrowing(
+        intermediate_path=intermediate_path,
+        changed_file=changed_file,
+        overlapping=overlapping,
+        repo_root=repo_root,
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+        pinned_file_cache=pinned_file_cache,
+        pinned_file_lock=pinned_file_lock,
+    )
+    return proven_safe_names
+
+
+def _narrow_intermediate_with_import_safety(
+    intermediate_path: Path,
+    changed_file: Path,
+    overlapping: set[str],
+    conftest_imported: set[str],
+    repo_root: Path,
+    narrowing_cache: dict[tuple[Path, Path, frozenset[str]], tuple[bool, frozenset[str]]] | None = None,
+    narrowing_cache_lock: threading.Lock | None = None,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+) -> tuple[bool, set[str]]:
+    """Evaluate intermediate import-time safety and narrow affected imported symbols.
+
+    Uses per-run caching keyed by ``(intermediate_path, changed_file, frozenset(overlapping))``
+    storing ``(import_time_clean, proven_safe_names)`` (protected by
+    ``narrowing_cache_lock`` when provided) so both symbol-imported and opaque
+    intermediate pathways share one analysis per intermediate module across
+    worker threads.
+
+    Args:
+        intermediate_path: Intermediate module imported by a ``conftest.py``.
+        changed_file: Changed module imported by ``intermediate_path``.
+        overlapping: Modified symbols from ``changed_file`` imported by
+            ``intermediate_path``.
+        conftest_imported: Symbols imported by ``conftest.py`` from
+            ``intermediate_path``.
+        repo_root: Repository root path for resolving module imports.
+        narrowing_cache: Optional per-run cache mapping
+            ``(intermediate_path, changed_file, frozenset(overlapping))`` to
+            ``(import_time_clean, proven_safe_names)``.
+        narrowing_cache_lock: Optional lock synchronizing reads and writes to
+            ``narrowing_cache`` across worker threads.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
+
+    Returns:
+        Tuple ``(import_time_clean, affected_symbols)`` where
+        ``import_time_clean`` is ``True`` only when importing
+        ``intermediate_path`` cannot execute modified symbols in
+        ``overlapping``, and ``affected_symbols`` is the subset of
+        ``conftest_imported`` that may be affected.
+    """
+    cache_key = (intermediate_path, changed_file, frozenset(overlapping))
+    if narrowing_cache is not None:
+        if narrowing_cache_lock is not None:
+            with narrowing_cache_lock:
+                cached_entry = narrowing_cache.get(cache_key)
+        else:
+            cached_entry = narrowing_cache.get(cache_key)
+        if cached_entry is not None:
+            import_time_clean, proven_safe_names = cached_entry
+            return import_time_clean, conftest_imported - proven_safe_names
+
+    import_time_clean, proven_safe_names = _analyze_intermediate_narrowing(
+        intermediate_path=intermediate_path,
+        changed_file=changed_file,
+        overlapping=overlapping,
+        repo_root=repo_root,
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+        pinned_file_cache=pinned_file_cache,
+        pinned_file_lock=pinned_file_lock,
+    )
+    if narrowing_cache is not None:
+        if narrowing_cache_lock is not None:
+            with narrowing_cache_lock:
+                narrowing_cache[cache_key] = (import_time_clean, proven_safe_names)
+        else:
+            narrowing_cache[cache_key] = (import_time_clean, proven_safe_names)
+
+    return import_time_clean, conftest_imported - proven_safe_names
 
 
 def _narrow_intermediate_affected_symbols(
@@ -6695,6 +7105,12 @@ def _narrow_intermediate_affected_symbols(
     repo_root: Path,
     narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] | None = None,
     narrowing_cache_lock: threading.Lock | None = None,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
 ) -> set[str]:
     """Narrow ``conftest_imported`` to symbols in ``intermediate_path`` affected by ``overlapping``.
 
@@ -6715,6 +7131,14 @@ def _narrow_intermediate_affected_symbols(
             proven-safe top-level names in ``intermediate_path``.
         narrowing_cache_lock: Optional lock synchronizing reads and writes to
             ``narrowing_cache`` across threads.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether the analyzer is running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
 
     Returns:
         Subset of ``conftest_imported`` that may be affected by ``overlapping``
@@ -6736,6 +7160,12 @@ def _narrow_intermediate_affected_symbols(
         changed_file=changed_file,
         overlapping=overlapping,
         repo_root=repo_root,
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+        pinned_file_cache=pinned_file_cache,
+        pinned_file_lock=pinned_file_lock,
     )
     if narrowing_cache is not None:
         if narrowing_cache_lock is not None:
@@ -6755,9 +7185,17 @@ def _check_conftest_pathway(
     modified_symbols_cache: dict[Path, SymbolClassification | None],
     fixtures_dict: dict[str, Fixture],
     repo_root: Path,
-    intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] | None = None,
+    intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], tuple[bool, frozenset[str]]] | None = None,
     intermediate_narrowing_lock: threading.Lock | None = None,
     fallback_if_unresolved: bool = True,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
+    file_imports_lock: threading.Lock | None = None,
 ) -> tuple[bool, list[str]]:
     """Check if a changed file affects a test via conftest or plugin imports.
 
@@ -6766,8 +7204,12 @@ def _check_conftest_pathway(
     whether any fixture used (directly or transitively) by ``marked_test`` is
     affected by ``changed_file`` via opaque imports (honoring
     ``has_unattributed_changes`` and ``has_runtime_docstring_change``), direct
-    symbol imports, or 1-hop transitive intermediate module imports (narrowed
-    via ``_narrow_intermediate_affected_symbols``).
+    symbol imports, or 1-hop transitive intermediate module imports.
+    Intermediate modules are read at the pinned revision (failing closed on
+    missing PR head refs, read errors, or parse errors) and checked for
+    import-time safety via ``_narrow_intermediate_with_import_safety`` so
+    import-time execution of modified or unattributed code flags even
+    fixtureless tests.
 
     Args:
         changed_file: The changed file to check.
@@ -6780,8 +7222,9 @@ def _check_conftest_pathway(
             to their symbol classifications.
         fixtures_dict: Dictionary of all fixtures.
         repo_root: Repository root path.
-        intermediate_narrowing_cache: Optional per-run cache for transitive
-            intermediate symbol narrowing.
+        intermediate_narrowing_cache: Optional per-run cache mapping
+            ``(intermediate_path, changed_file, frozenset(overlapping))`` to
+            ``(import_time_clean, proven_safe_names)``.
         intermediate_narrowing_lock: Optional lock synchronizing access to
             ``intermediate_narrowing_cache`` across worker threads.
         fallback_if_unresolved: When ``True``, fall back conservatively to
@@ -6789,6 +7232,24 @@ def _check_conftest_pathway(
             ``changed_file``.  When ``False`` (used when ``marked_test``
             already has an explicit non-overlapping ``symbol_imports`` entry
             for ``changed_file``), return ``(False, [])`` instead.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads of
+            intermediate modules.
+        pr_head_ref: Optional pinned PR head commit SHA used in PR mode for
+            pinned intermediate module reads.
+        is_checkout: Whether the analyzer is running in verified ``--checkout``
+            mode where local ``git show`` reads ``pr_head_ref`` without GitHub
+            API calls.
+        local_head_ref: Optional pinned local commit SHA for local ``git show``
+            reads of intermediate modules.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)``.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
+        file_imports_cache: Optional per-run cache mapping
+            ``(file_path, ref_key)`` to extracted intermediate imports or
+            ``None`` on read/parse failure.
+        file_imports_lock: Optional lock synchronizing access to
+            ``file_imports_cache`` across worker threads.
 
     Returns:
         Tuple of ``(is_affected, matching_deps)`` where ``is_affected`` is
@@ -6881,10 +7342,25 @@ def _check_conftest_pathway(
         for intermediate_path, conftest_imported_from_intermediate in conftest_syms.items():
             if intermediate_path == changed_file:
                 continue
-            intermediate_syms, intermediate_opaque_deps = _extract_file_imports(
+            extracted_imports = _extract_file_imports(
                 file_path=intermediate_path,
                 repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+                file_imports_cache=file_imports_cache,
+                file_imports_lock=file_imports_lock,
             )
+            if extracted_imports is None:
+                matching_deps.append(
+                    f"{changed_file.relative_to(repo_root)} (unreadable intermediate "
+                    f"{intermediate_path.relative_to(repo_root)} via {conftest_path.relative_to(repo_root)})"
+                )
+                return True, matching_deps
+            intermediate_syms, intermediate_opaque_deps = extracted_imports
             is_opaque_hop = changed_file in intermediate_opaque_deps
             if not is_opaque_hop and changed_file not in intermediate_syms:
                 continue
@@ -6906,12 +7382,18 @@ def _check_conftest_pathway(
                     conftest_resolved = True
                     continue
             elif classification is not None:
+                if classification.has_unattributed_changes:
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (unattributed transitive via "
+                        f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
                 intermediate_imported = intermediate_syms[changed_file]
                 overlapping = intermediate_imported & classification.modified_symbols
                 if not overlapping:
                     conftest_resolved = True
                     continue
-                symbols_to_check = _narrow_intermediate_affected_symbols(
+                import_time_clean, symbols_to_check = _narrow_intermediate_with_import_safety(
                     intermediate_path=intermediate_path,
                     changed_file=changed_file,
                     overlapping=overlapping,
@@ -6919,10 +7401,44 @@ def _check_conftest_pathway(
                     repo_root=repo_root,
                     narrowing_cache=intermediate_narrowing_cache,
                     narrowing_cache_lock=intermediate_narrowing_lock,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
                 )
+                if not import_time_clean:
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (import-time transitive via "
+                        f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
                 if not symbols_to_check:
                     conftest_resolved = True
                     continue
+            else:
+                import_time_clean, _ = _narrow_intermediate_with_import_safety(
+                    intermediate_path=intermediate_path,
+                    changed_file=changed_file,
+                    overlapping=intermediate_syms[changed_file],
+                    conftest_imported=set(),
+                    repo_root=repo_root,
+                    narrowing_cache=intermediate_narrowing_cache,
+                    narrowing_cache_lock=intermediate_narrowing_lock,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                )
+                if not import_time_clean:
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (import-time risk via "
+                        f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
 
             # Diff unavailable, opaque hop, or modified symbols overlap — apply fixture narrowing
             for fixture_name, fixture in fixtures_dict.items():
@@ -6938,16 +7454,40 @@ def _check_conftest_pathway(
                     )
                     return True, matching_deps
 
+            if is_opaque_hop:
+                # Opaque intermediate->changed_file hop with modified symbols may execute
+                # modified code at import time even when no used fixture calls it.
+                matching_deps.append(
+                    f"{changed_file.relative_to(repo_root)} (opaque transitive via "
+                    f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                )
+                return True, matching_deps
+
             conftest_resolved = True
 
         # Check transitive path: conftest -> opaque_intermediate -> changed_file
         for opaque_intermediate in opaque_set:
             if opaque_intermediate == changed_file:
                 continue
-            opaque_intermediate_syms, opaque_intermediate_opaque_deps = _extract_file_imports(
+            extracted_opaque_imports = _extract_file_imports(
                 file_path=opaque_intermediate,
                 repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+                file_imports_cache=file_imports_cache,
+                file_imports_lock=file_imports_lock,
             )
+            if extracted_opaque_imports is None:
+                matching_deps.append(
+                    f"{changed_file.relative_to(repo_root)} (unreadable intermediate "
+                    f"{opaque_intermediate.relative_to(repo_root)} via {conftest_path.relative_to(repo_root)})"
+                )
+                return True, matching_deps
+            opaque_intermediate_syms, opaque_intermediate_opaque_deps = extracted_opaque_imports
             if changed_file not in opaque_intermediate_syms and changed_file not in opaque_intermediate_opaque_deps:
                 continue
             if (
@@ -6963,6 +7503,7 @@ def _check_conftest_pathway(
                 and changed_file not in opaque_intermediate_opaque_deps
                 and classification is not None
                 and not classification.has_runtime_docstring_change
+                and not classification.has_unattributed_changes
                 and not (opaque_intermediate_syms[changed_file] & classification.modified_symbols)
             ):
                 conftest_resolved = True
@@ -6971,8 +7512,34 @@ def _check_conftest_pathway(
                 fixture.file_path == conftest_path and fixture_name in used_fixtures
                 for fixture_name, fixture in fixtures_dict.items()
             )
+            has_import_time_risk = changed_file in opaque_intermediate_opaque_deps
+            if (
+                not has_import_time_risk
+                and not uses_conftest_fixture
+                and classification is not None
+                and not classification.has_runtime_docstring_change
+                and not classification.has_unattributed_changes
+            ):
+                overlapping = opaque_intermediate_syms[changed_file] & classification.modified_symbols
+                import_time_clean, _ = _narrow_intermediate_with_import_safety(
+                    intermediate_path=opaque_intermediate,
+                    changed_file=changed_file,
+                    overlapping=overlapping,
+                    conftest_imported=set(),
+                    repo_root=repo_root,
+                    narrowing_cache=intermediate_narrowing_cache,
+                    narrowing_cache_lock=intermediate_narrowing_lock,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                )
+                has_import_time_risk = not import_time_clean
             if (
                 uses_conftest_fixture
+                or has_import_time_risk
                 or classification is None
                 or classification.has_runtime_docstring_change
                 or classification.has_unattributed_changes
@@ -7029,9 +7596,14 @@ def _check_test_impact(
     pr_head_ref: str | None = None,
     local_head_ref: str | None = None,
     force_file_level: bool = False,
-    intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] | None = None,
+    intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], tuple[bool, frozenset[str]]] | None = None,
     intermediate_narrowing_lock: threading.Lock | None = None,
     plugin_declaring_conftests: dict[Path, list[Path]] | None = None,
+    pr_base_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
+    file_imports_lock: threading.Lock | None = None,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
 
@@ -7086,13 +7658,26 @@ def _check_test_impact(
             any changed file matches the test file, its dependencies, its
             ``plugin_dependencies``, an in-scope ``conftest.py``, or a plugin
             whose declaring ``conftest.py`` encloses the test.
-        intermediate_narrowing_cache: Optional per-run cache for transitive
-            intermediate symbol narrowing.
+        intermediate_narrowing_cache: Optional per-run cache mapping
+            ``(intermediate_path, changed_file, frozenset(overlapping))`` to
+            ``(import_time_clean, proven_safe_names)``.
         intermediate_narrowing_lock: Optional lock synchronizing access to
             ``intermediate_narrowing_cache`` across worker threads.
         plugin_declaring_conftests: Optional mapping from each static
             ``pytest_plugins`` module path to the ``conftest.py`` path(s)
             declaring it.
+        pr_base_ref: Optional pinned PR base commit SHA used in PR mode when
+            resolving merge-base revisions for conftest fallback checks.
+        pinned_file_cache: Optional per-run cache mapping
+            ``(cache_key, file_path)`` to ``(source, is_not_found)`` for pinned
+            intermediate module reads.
+        pinned_file_lock: Optional lock synchronizing access to
+            ``pinned_file_cache`` across worker threads.
+        file_imports_cache: Optional per-run cache mapping
+            ``(file_path, ref_key)`` to extracted intermediate imports or
+            ``None`` on read/parse failure.
+        file_imports_lock: Optional lock synchronizing access to
+            ``file_imports_cache`` across worker threads.
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -7248,6 +7833,7 @@ def _check_test_impact(
                         pr_head_ref=pr_head_ref,
                         local_head_ref=local_head_ref,
                         declaring_conftests=declaring_conftests,
+                        pr_base_ref=pr_base_ref,
                     )
 
                 # None signals a structural or unclassifiable conftest/plugin change
@@ -7371,6 +7957,14 @@ def _check_test_impact(
                             intermediate_narrowing_cache=intermediate_narrowing_cache,
                             intermediate_narrowing_lock=intermediate_narrowing_lock,
                             fallback_if_unresolved=False,
+                            github_pr_info=github_pr_info,
+                            pr_head_ref=pr_head_ref,
+                            is_checkout=is_checkout,
+                            local_head_ref=local_head_ref,
+                            pinned_file_cache=pinned_file_cache,
+                            pinned_file_lock=pinned_file_lock,
+                            file_imports_cache=file_imports_cache,
+                            file_imports_lock=file_imports_lock,
                         )
                         if is_affected:
                             test_affected = True
@@ -7386,6 +7980,14 @@ def _check_test_impact(
                     repo_root=repo_root,
                     intermediate_narrowing_cache=intermediate_narrowing_cache,
                     intermediate_narrowing_lock=intermediate_narrowing_lock,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                    file_imports_cache=file_imports_cache,
+                    file_imports_lock=file_imports_lock,
                 )
                 if is_affected:
                     test_affected = True
@@ -7728,7 +8330,13 @@ def _pytest_hooks_changed(
     new_tree: ast.Module | None,
     strip_docstrings: bool,
 ) -> bool:
-    """Return whether top-level ``pytest_*`` hooks differ between revisions.
+    """Return whether top-level ``pytest_*`` hook bindings differ between revisions.
+
+    Compares all effective top-level bindings (function definitions, imports,
+    classes, and plain-name assignments) whose bound name starts with
+    ``"pytest_"`` (excluding ``pytest_plugins``, which is handled separately by
+    ``_pytest_plugins_changed``).  Docstring-only edits on ``def pytest_*``
+    functions are still filtered when ``strip_docstrings`` is ``True``.
 
     Args:
         old_tree: Parsed base conftest module, or ``None`` when unavailable.
@@ -7737,19 +8345,18 @@ def _pytest_hooks_changed(
             comparing hook definitions.
 
     Returns:
-        ``True`` if any top-level ``pytest_*`` hook function was added,
+        ``True`` if any top-level ``pytest_*`` hook binding was added,
         removed, or behaviourally modified between ``old_tree`` and
         ``new_tree``.
     """
 
-    def collect_hooks(tree: ast.Module) -> dict[str, list[str]]:
-        hooks_by_name: dict[str, list[str]] = {}
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("pytest_"):
-                hooks_by_name.setdefault(stmt.name, []).append(
-                    _behavioral_ast_dump(tree=stmt, strip_docstrings=strip_docstrings)
-                )
-        return hooks_by_name
+    def collect_hooks(tree: ast.Module) -> dict[str, list[tuple[str, str]]]:
+        bindings = _collect_top_level_bindings(tree=tree, strip_docstrings=strip_docstrings)
+        return {
+            name: entries
+            for name, entries in bindings.items()
+            if name.startswith("pytest_") and name != "pytest_plugins"
+        }
 
     if old_tree is None and new_tree is None:
         return False
@@ -7777,6 +8384,7 @@ def _extract_modified_items_from_conftest(
     commit_exists_cache: dict[str, bool] | None = None,
     parsed_tree_cache: dict[tuple[Path, str], ast.Module | None] | None = None,
     declaring_conftests: Sequence[Path] | None = None,
+    pr_base_ref: str | None = None,
 ) -> tuple[set[str] | None, set[str] | None]:
     """Extract modified fixtures and functions from a ``conftest.py`` or static plugin module.
 
@@ -7925,6 +8533,9 @@ def _extract_modified_items_from_conftest(
             declare ``changed_file`` via ``pytest_plugins`` so plugins living
             outside their declaring conftest's directory subtree still inspect
             those conftests and their ancestors.
+        pr_base_ref: Optional pinned PR base commit SHA used in PR mode to
+            resolve the exact merge-base commit when fetching old conftest or
+            plugin revisions.
 
     Returns:
         Tuple of (modified_fixtures, modified_functions) containing only
@@ -8106,6 +8717,7 @@ def _extract_modified_items_from_conftest(
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
                     local_head_ref=local_head_ref,
+                    pr_base_ref=pr_base_ref,
                 )
             )
         if "new" not in sources:
@@ -8325,6 +8937,7 @@ def _extract_modified_items_from_conftest(
             sources_cache=sources,
             allow_docstring_stripping=strip_docstrings,
             local_head_ref=local_head_ref,
+            pr_base_ref=pr_base_ref,
         )
         if classification is None:
             # Symbol classification failed (unmapped module-level edit, unreadable/unparsable
@@ -10253,12 +10866,23 @@ def _parse_diff_for_functions_from_hunks(diff_content: str) -> set[str]:
     current_function: str | None = None
     has_changes_in_function = False
     pending_decorator_change = False
+    in_hunk = False
 
     for line in diff_content.splitlines():
+        if line.startswith("diff --git "):
+            if current_function and (has_changes_in_function or pending_decorator_change):
+                modified.add(current_function)
+            current_function = None
+            has_changes_in_function = False
+            pending_decorator_change = False
+            in_hunk = False
+            continue
+
         if line.startswith("@@"):
             if current_function and (has_changes_in_function or pending_decorator_change):
                 modified.add(current_function)
 
+            in_hunk = True
             match = re.search(pattern=r"@@.*@@\s*(?:async\s+)?def\s+(\w+)", string=line)
             if match:
                 current_function = match.group(1)
@@ -10269,7 +10893,10 @@ def _parse_diff_for_functions_from_hunks(diff_content: str) -> set[str]:
                 pending_decorator_change = False
             continue
 
-        if line.startswith(("+", "-")) and not line.startswith(("+++", "---", "@@")):
+        if not in_hunk and line.startswith(("+++", "---")):
+            continue
+
+        if line.startswith(("+", "-")):
             stripped = line[1:].strip()
             if stripped and not stripped.startswith("#"):
                 # Check if this line defines a new function — reset tracking
@@ -10392,14 +11019,32 @@ def _parse_diff_for_functions(
 
 
 def _build_intra_class_call_graph(class_node: ast.ClassDef) -> dict[str, set[str]]:
-    """Build call graph of self.method() calls within a class.
+    """Build intra-class dependency graph of member calls and attribute accesses.
+
+    Tracks ``self.method()`` calls as well as ``self.<attr>`` (and ``cls.<attr>``
+    / ``<ClassName>.<attr>``) attribute reads and writes/deletes targeting
+    declared class members (such as ``@property`` getters/setters/deleters or
+    class attributes) so modifying a property or helper propagates to methods
+    that depend on it.
 
     Args:
         class_node: AST ClassDef node.
 
     Returns:
-        Mapping of method name to set of callee method names via self.X() calls.
+        Mapping of method name to set of referenced member names.
     """
+    declared_members: set[str] = set()
+    for child in ast.iter_child_nodes(class_node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            declared_members.add(child.name)
+        elif isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    declared_members.add(target.id)
+        elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+            declared_members.add(child.target.id)
+
+    receiver_names = {"self", "cls", class_node.name}
     call_graph: dict[str, set[str]] = {}
     for node in ast.iter_child_nodes(class_node):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -10410,10 +11055,17 @@ def _build_intra_class_call_graph(class_node: ast.ClassDef) -> dict[str, set[str
                 isinstance(child, ast.Call)
                 and isinstance(child.func, ast.Attribute)
                 and isinstance(child.func.value, ast.Name)
-                and child.func.value.id == "self"
+                and child.func.value.id in receiver_names
             ):
                 callees.add(child.func.attr)
-        call_graph[node.name] = callees
+            elif (
+                isinstance(child, ast.Attribute)
+                and isinstance(child.value, ast.Name)
+                and child.value.id in receiver_names
+                and (isinstance(child.ctx, ast.Load) or child.attr in declared_members)
+            ):
+                callees.add(child.attr)
+        call_graph.setdefault(node.name, set()).update(callees)
     return call_graph
 
 
@@ -10606,6 +11258,7 @@ class MarkerTestAnalyzer:
         self.marked_tests: dict[str, MarkedTest] = {}
         self.conftest_files: list[Path] = []
         self.conftest_plugin_map: dict[Path, set[Path]] = {}
+        self.conftest_unresolved_plugins: dict[Path, set[str]] = {}
         self.plugin_files: set[Path] = set()
         self.fixtures: dict[str, Fixture] = {}  # name -> Fixture
         self.autouse_fixtures_by_file: dict[Path, set[str]] = {}
@@ -11131,15 +11784,20 @@ class MarkerTestAnalyzer:
                 self.conftest_files.append(resolved_conftest)
 
         self.conftest_plugin_map = {}
+        self.conftest_unresolved_plugins = {}
         self.plugin_files = set()
         for resolved_conftest in self.conftest_files:
+            unresolved_modules: set[str] = set()
             plugin_paths = _discover_static_pytest_plugin_paths(
                 conftest_path=resolved_conftest,
                 repo_root=resolved_root,
+                unresolved_modules_out=unresolved_modules,
             )
             if plugin_paths:
                 self.conftest_plugin_map[resolved_conftest] = plugin_paths
                 self.plugin_files.update(plugin_paths)
+            if unresolved_modules:
+                self.conftest_unresolved_plugins[resolved_conftest] = unresolved_modules
 
         logger.info(
             msg="Found conftest.py and static pytest_plugins files",
@@ -11305,24 +11963,31 @@ class MarkerTestAnalyzer:
                 or self.base_branch
             )
 
-        # Fetch PR head SHA before and after pre-fetching PR diffs so patches
-        # are guaranteed to match the commit revision used for source reads.
-        # Retry once if the PR head advances mid-prefetch, preserving any
-        # observed rename mappings across attempts.
+        # Fetch PR head and base SHAs before and after pre-fetching PR diffs so
+        # patches are guaranteed to match the commit revisions used for source
+        # reads. Retry once if the PR head or base drifts mid-prefetch,
+        # preserving rename mappings from any completed prefetch attempt
+        # (failed or mismatched prefetch attempts clear their rename map).
         pr_diffs_cache: dict[str, str] | None = None
         pr_file_statuses: dict[str, str] | None = None
         observed_rename_pairs: set[tuple[str, str]] = set()
         pr_head_ref: str | None = None
+        pr_base_ref: str | None = None
         pr_head_mismatch = False
         pr_head_mismatch_persistent = False
         force_all_tests = False
         if self.github_pr_info:
-            next_head_ref: str | None = None
+            next_refs: tuple[str, str] | None = None
             last_failure_reason = "prefetch_failed"
             for _attempt in range(2):
-                attempt_head_before = next_head_ref or _fetch_pr_head_sha(github_pr_info=self.github_pr_info)
-                next_head_ref = None
-                if attempt_head_before is None:
+                if next_refs is not None:
+                    attempt_head_before, attempt_base_before = next_refs
+                    next_refs = None
+                else:
+                    attempt_head_before, attempt_base_before = _fetch_pr_head_and_base_shas(
+                        github_pr_info=self.github_pr_info,
+                    )
+                if attempt_head_before is None or attempt_base_before is None:
                     last_failure_reason = "head_fetch_failed"
                     continue
                 attempt_previous_filenames: dict[str, str] = {}
@@ -11341,30 +12006,37 @@ class MarkerTestAnalyzer:
                         extra={
                             "pr_number": self.github_pr_info["pr_number"],
                             "head_sha_before": attempt_head_before,
+                            "base_sha_before": attempt_base_before,
                         },
                     )
                     continue
-                attempt_head_after = _fetch_pr_head_sha(github_pr_info=self.github_pr_info)
-                if attempt_head_after == attempt_head_before:
+                attempt_head_after, attempt_base_after = _fetch_pr_head_and_base_shas(
+                    github_pr_info=self.github_pr_info,
+                )
+                if attempt_head_after == attempt_head_before and attempt_base_after == attempt_base_before:
                     pr_head_ref = attempt_head_before
+                    pr_base_ref = attempt_base_before
                     pr_diffs_cache = attempt_diffs
                     pr_file_statuses = attempt_statuses
                     break
                 last_failure_reason = "head_mismatch"
                 logger.warning(
-                    msg="PR head SHA mismatch during diff prefetch",
+                    msg="PR head or base SHA mismatch during diff prefetch",
                     extra={
                         "pr_number": self.github_pr_info["pr_number"],
                         "head_sha_before": attempt_head_before,
                         "head_sha_after": attempt_head_after,
+                        "base_sha_before": attempt_base_before,
+                        "base_sha_after": attempt_base_after,
                     },
                 )
-                next_head_ref = attempt_head_after
+                if attempt_head_after is not None and attempt_base_after is not None:
+                    next_refs = (attempt_head_after, attempt_base_after)
             else:
                 failure_msg = (
-                    "PR head SHA mismatch persisted after retry — flagging all marked tests conservatively"
+                    "PR head or base SHA mismatch persisted after retry — flagging all marked tests conservatively"
                     if last_failure_reason == "head_mismatch"
-                    else "PR diff prefetch or head verification failed after retry — "
+                    else "PR diff prefetch or head/base verification failed after retry — "
                     "flagging all marked tests conservatively"
                 )
                 logger.warning(
@@ -11378,6 +12050,7 @@ class MarkerTestAnalyzer:
                 pr_head_mismatch_persistent = True
                 force_all_tests = True
                 pr_head_ref = None
+                pr_base_ref = None
                 pr_diffs_cache = None
                 pr_file_statuses = None
 
@@ -11424,12 +12097,29 @@ class MarkerTestAnalyzer:
                 )
                 pr_head_mismatch = True
 
+        resolved_root = self.repo_root.resolve()
+        unresolved_plugin_candidates: dict[Path, list[Path]] = {}
+        for conftest_path, unresolved_modules in self.conftest_unresolved_plugins.items():
+            for module_name in unresolved_modules:
+                module_base = resolved_root.joinpath(*module_name.split("."))
+                for candidate in (module_base.with_suffix(".py"), module_base / "__init__.py"):
+                    normalized_candidate = _normalize_repo_path(file_path=candidate, repo_root=self.repo_root)
+                    unresolved_plugin_candidates.setdefault(normalized_candidate, []).append(conftest_path)
+
         if self.github_pr_info and observed_rename_pairs:
             for new_filename, previous_filename in observed_rename_pairs:
                 dest_path = _normalize_repo_path(file_path=self.repo_root / new_filename, repo_root=self.repo_root)
                 prev_path = _normalize_repo_path(file_path=self.repo_root / previous_filename, repo_root=self.repo_root)
-                new_is_conftest = Path(new_filename).name == "conftest.py" or dest_path in self.plugin_files
-                prev_is_conftest = Path(previous_filename).name == "conftest.py" or prev_path in self.plugin_files
+                new_is_conftest = (
+                    Path(new_filename).name == "conftest.py"
+                    or dest_path in self.plugin_files
+                    or dest_path in unresolved_plugin_candidates
+                )
+                prev_is_conftest = (
+                    Path(previous_filename).name == "conftest.py"
+                    or prev_path in self.plugin_files
+                    or prev_path in unresolved_plugin_candidates
+                )
                 if pr_head_mismatch_persistent or new_is_conftest or prev_is_conftest:
                     changed_set.add(dest_path)
                     changed_set.add(prev_path)
@@ -11448,6 +12138,9 @@ class MarkerTestAnalyzer:
         for conftest_path, plugin_paths in self.conftest_plugin_map.items():
             for plugin_path in plugin_paths:
                 plugin_declaring_conftests.setdefault(plugin_path, []).append(conftest_path)
+        for candidate_path, declaring_list in unresolved_plugin_candidates.items():
+            if candidate_path in changed_set:
+                plugin_declaring_conftests.setdefault(candidate_path, []).extend(declaring_list)
 
         runtime_docstring_cache: dict[Path, bool] = {}
         sources_by_file: dict[Path, SourcesCache] = {}
@@ -11458,7 +12151,9 @@ class MarkerTestAnalyzer:
             if changed_file.suffix != ".py":
                 continue
             is_conftest_file = changed_file.name == "conftest.py"
-            is_fixture_provider = is_conftest_file or changed_file in self.plugin_files
+            is_fixture_provider = (
+                is_conftest_file or changed_file in self.plugin_files or changed_file in plugin_declaring_conftests
+            )
             if pr_head_mismatch:
                 if is_fixture_provider:
                     conftest_modified_items_cache[changed_file] = (None, None)
@@ -11510,6 +12205,7 @@ class MarkerTestAnalyzer:
                     commit_exists_cache=commit_exists_cache,
                     parsed_tree_cache=parsed_tree_cache,
                     declaring_conftests=plugin_declaring_conftests.get(changed_file),
+                    pr_base_ref=pr_base_ref,
                 )
             if need_symbol_analysis:
                 modified_symbols_cache[changed_file] = _extract_modified_symbols(
@@ -11524,6 +12220,7 @@ class MarkerTestAnalyzer:
                     sources_cache=file_sources,
                     check_external_docstring_readers=check_external_docstring_readers,
                     local_head_ref=local_head_ref,
+                    pr_base_ref=pr_base_ref,
                 )
 
         if force_all_tests:
@@ -11545,8 +12242,11 @@ class MarkerTestAnalyzer:
         else:
             # Check each marked test for dependency matches in parallel using ThreadPoolExecutor
             # (I/O-bound: git operations and file reading)
-            intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], frozenset[str]] = {}
+            intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], tuple[bool, frozenset[str]]] = {}
             intermediate_narrowing_lock = threading.Lock()
+            pinned_file_lock = threading.Lock()
+            file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] = {}
+            file_imports_lock = threading.Lock()
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 # Submit all test impact check tasks
                 future_to_test = {
@@ -11572,6 +12272,11 @@ class MarkerTestAnalyzer:
                         intermediate_narrowing_cache=intermediate_narrowing_cache,
                         intermediate_narrowing_lock=intermediate_narrowing_lock,
                         plugin_declaring_conftests=plugin_declaring_conftests,
+                        pr_base_ref=pr_base_ref,
+                        pinned_file_cache=pinned_file_cache,
+                        pinned_file_lock=pinned_file_lock,
+                        file_imports_cache=file_imports_cache,
+                        file_imports_lock=file_imports_lock,
                     ): node_id
                     for node_id, marked_test in self.marked_tests.items()
                 }
@@ -11852,7 +12557,7 @@ def run_github_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, in
             # Pass github_pr_info even in checkout mode so the GitHub API
             # diffs cache is available when local git diff fails (e.g.,
             # base branch fetch failure or shallow clone limitations).
-            github_pr_info = {
+            github_pr_info: dict[str, Any] = {
                 "repo": args.repo,
                 "pr_number": args.pr,
                 "token": token,
@@ -11865,6 +12570,8 @@ def run_github_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, in
                 "pr_number": args.pr,
                 "token": token,
             }
+        if pr_info.get("base_sha"):
+            github_pr_info["base_sha"] = pr_info["base_sha"]
 
         changed_files_list = [repo_root / fname for fname in changed_file_names]
 
@@ -11894,6 +12601,42 @@ def run_github_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, in
     finally:
         os.chdir(original_dir)  # Restore original directory
         cleanup_temp_dir(temp_dir=temp_dir)
+
+
+def _verify_local_head_unchanged(repo_root: Path, expected_head_ref: str) -> None:
+    """Verify that repository ``HEAD`` still matches ``expected_head_ref``.
+
+    Args:
+        repo_root: Repository root path.
+        expected_head_ref: Commit SHA pinned at the start of local analysis.
+
+    Raises:
+        AnalyzerGitError: If ``git rev-parse HEAD`` fails or resolves to a
+            different commit than ``expected_head_ref``.
+    """
+    try:
+        succeeded, stdout, stderr = run_command(
+            command=["git", "rev-parse", "HEAD"],
+            verify_stderr=False,
+            check=False,
+            log_errors=False,
+            cwd=repo_root,
+            encoding="utf-8",
+            timeout=10,
+        )
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
+        raise AnalyzerGitError(f"Failed to verify local HEAD stability in '{repo_root}': {exc}") from exc
+
+    current_head_ref = stdout.strip() if succeeded else ""
+    if not succeeded or not current_head_ref:
+        raise AnalyzerGitError(
+            f"Failed to verify local HEAD stability in '{repo_root}': {stderr.strip() or 'empty rev-parse output'}"
+        )
+    if current_head_ref != expected_head_ref:
+        raise AnalyzerGitError(
+            f"Local HEAD drifted during analysis (pinned {expected_head_ref}, now {current_head_ref}); "
+            "rerun against a stable checkout"
+        )
 
 
 def run_local_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, int]:
@@ -11937,14 +12680,15 @@ def run_local_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, int
             files=args.files,
             local_head_ref=local_head_ref,
         )  # keyword args used
+        if not changed_files:
+            logger.warning(msg="No changed files found")
+
+        result = analyzer.analyze_impact(changed_files=changed_files, local_head_ref=local_head_ref)
+        _verify_local_head_unchanged(repo_root=repo_root, expected_head_ref=local_head_ref)
     except AnalyzerGitError as exc:
         logger.error(msg=str(exc))
         return None, 1
 
-    if not changed_files:
-        logger.warning(msg="No changed files found")
-
-    result = analyzer.analyze_impact(changed_files=changed_files, local_head_ref=local_head_ref)
     return result, 0
 
 

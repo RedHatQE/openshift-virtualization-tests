@@ -33,6 +33,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     MarkerTestAnalyzer,
     SymbolClassification,
     _added_file_safe_and_unsafe_lines,
+    _analyze_intermediate_narrowing,
     _build_intra_class_call_graph,
     _build_line_to_symbol_map,
     _build_unambiguous_definition_nodes,
@@ -52,9 +53,11 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _expand_intra_module_callers,
     _expand_modified_members_transitively,
     _extract_deleted_symbols_from_diff,
+    _extract_file_imports,
     _extract_modified_items_from_conftest,
     _extract_modified_symbols,
     _extract_static_pytest_plugins,
+    _fetch_merge_base_sha,
     _fetch_old_file_source,
     _file_uses_runtime_docstrings,
     _format_repo_relative_path,
@@ -71,6 +74,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _non_behavioral_class_members,
     _parse_diff_for_functions,
     _prefetch_pr_diffs,
+    _read_intermediate_source,
     _read_new_file_source,
     _read_pinned_repo_file_with_status,
     _resolve_local_head_sha,
@@ -1588,18 +1592,18 @@ class TestExtractModifiedSymbolsUnattributed:
                 from the caller.
                 """
         ''')
+        old_source = source.replace("from the caller.", "from the environment.")
         file_path = tmp_path / "module.py"
-        file_path.write_text(source)
+        file_path.write_text(data=source, encoding="utf-8")
 
-        diff_content = (
-            "--- a/module.py\n"
-            "+++ b/module.py\n"
-            "@@ -2,4 +2,4 @@\n"
-            " \n"
-            "     Values are taken\n"
-            "-        from the environment.\n"
-            "+        from the caller.\n"
-            '     """\n'
+        diff_content = "".join(
+            difflib.unified_diff(
+                a=old_source.splitlines(keepends=True),
+                b=source.splitlines(keepends=True),
+                fromfile="a/module.py",
+                tofile="b/module.py",
+                n=3,
+            )
         )
         mock_result = type("Result", (), {"returncode": 0, "stdout": diff_content, "stderr": ""})()
         with (
@@ -1609,7 +1613,7 @@ class TestExtractModifiedSymbolsUnattributed:
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
-                return_value=source.replace("from the caller.", "from the environment."),
+                return_value=old_source,
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
@@ -1643,18 +1647,18 @@ class TestExtractModifiedSymbolsUnattributed:
                 """
                 return True
         ''')
+        old_source = source.replace("from the caller.", "from the environment.")
         file_path = tmp_path / "module.py"
-        file_path.write_text(source)
+        file_path.write_text(data=source, encoding="utf-8")
 
-        diff_content = (
-            "--- a/module.py\n"
-            "+++ b/module.py\n"
-            "@@ -3,4 +3,4 @@\n"
-            " \n"
-            "     Values are taken\n"
-            "-        from the environment.\n"
-            "+        from the caller.\n"
-            '     """\n'
+        diff_content = "".join(
+            difflib.unified_diff(
+                a=old_source.splitlines(keepends=True),
+                b=source.splitlines(keepends=True),
+                fromfile="a/module.py",
+                tofile="b/module.py",
+                n=3,
+            )
         )
         mock_result = type("Result", (), {"returncode": 0, "stdout": diff_content, "stderr": ""})()
         with (
@@ -1664,7 +1668,7 @@ class TestExtractModifiedSymbolsUnattributed:
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
-                return_value=source.replace("from the caller.", "from the environment."),
+                return_value=old_source,
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
@@ -6444,6 +6448,112 @@ class TestCheckConftestPathwayTransitive:
             f"expected empty matching_deps for unrelated intermediate symbol, got {matching_deps}"
         )
 
+    def test_transitive_fixture_narrowing_uses_committed_head_over_dirty_working_tree(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Dirty working-tree edits to an intermediate module must not hide committed HEAD usage."""
+        committed_utils_source = textwrap.dedent("""\
+            from utilities.artifactory import get_artifactory_secret
+
+
+            def create_cirros_vm():
+                return get_artifactory_secret()
+
+
+            def verify_cpumanager_workers():
+                return get_artifactory_secret()
+        """)
+        dirty_utils_source = textwrap.dedent("""\
+            from utilities.artifactory import get_artifactory_secret
+
+
+            def create_cirros_vm():
+                return get_artifactory_secret()
+
+
+            def verify_cpumanager_workers():
+                return True
+        """)
+        conftest_source = textwrap.dedent("""\
+            import pytest
+            from tests.utils import create_cirros_vm, verify_cpumanager_workers
+
+
+            @pytest.fixture()
+            def special_infra_sanity():
+                return verify_cpumanager_workers()
+        """)
+        test_source = textwrap.dedent("""\
+            import pytest
+
+
+            @pytest.mark.smoke
+            def test_smoke_basic(special_infra_sanity):
+                assert special_infra_sanity
+        """)
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "utilities/artifactory.py": "def get_artifactory_secret():\n    return 'secret'\n",
+                "tests/utils.py": committed_utils_source,
+                "tests/conftest.py": conftest_source,
+                "tests/test_smoke.py": test_source,
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"utilities/artifactory.py": "def get_artifactory_secret():\n    return 'updated-secret'\n"},
+            message="modify artifactory secret",
+        )
+        local_head_ref = _resolve_local_head_sha(repo_root=git_repo)
+        assert local_head_ref is not None, "expected committed HEAD SHA in test git repository"
+
+        intermediate_path = base_paths["tests/utils.py"].resolve()
+        intermediate_path.write_text(data=dirty_utils_source, encoding="utf-8")
+
+        conftest_path = base_paths["tests/conftest.py"].resolve()
+        changed_file = feature_paths["utilities/artifactory.py"].resolve()
+        test_file = base_paths["tests/test_smoke.py"].resolve()
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_smoke_basic",
+            node_id="tests/test_smoke.py::test_smoke_basic",
+            dependencies={conftest_path, intermediate_path, changed_file},
+            fixtures={"special_infra_sanity"},
+            symbol_imports={},
+        )
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={
+                conftest_path: {intermediate_path: {"verify_cpumanager_workers", "create_cirros_vm"}},
+            },
+            conftest_opaque_deps={},
+            modified_symbols_cache={
+                changed_file: SymbolClassification(modified_symbols={"get_artifactory_secret"}, new_symbols=set()),
+            },
+            fixtures_dict={
+                "special_infra_sanity": Fixture(
+                    name="special_infra_sanity",
+                    file_path=conftest_path,
+                    function_calls={"verify_cpumanager_workers"},
+                ),
+            },
+            repo_root=git_repo,
+            local_head_ref=local_head_ref,
+        )
+
+        assert is_affected is True, (
+            f"dirty working-tree intermediate body must not suppress flagging from committed HEAD, "
+            f"got matching_deps={matching_deps}"
+        )
+        assert any("verify_cpumanager_workers" in dep_reason for dep_reason in matching_deps), (
+            f"expected verify_cpumanager_workers in matching_deps from committed HEAD, got {matching_deps}"
+        )
+
     def test_transitive_caller_alias_and_reexport_are_flagged(self, tmp_path: Path) -> None:
         """Transitive intra-module callers, aliased imports, and re-exports remain flagged."""
         changed_file = tmp_path / "utilities" / "artifactory.py"
@@ -7044,11 +7154,21 @@ class TestImportContinuationSafety:
         assert result is not None, "Import continuation with alias should not trigger fallback"
 
     def test_closing_paren_is_safe(self, tmp_path: Path) -> None:
-        """Closing parenthesis of multi-line import is treated as safe."""
-        source = "from os.path import (\n    join,\n)\n\ndef func():\n    pass\n"
-        diff = "--- a/utils.py\n+++ b/utils.py\n@@ -1,2 +1,3 @@\n from os.path import (\n+    join,\n )\n"
+        """Closing parenthesis of multi-line import is treated as safe when added on its own line."""
+        old_source = "from os.path import (join,)\n\ndef func():\n    pass\n"
+        new_source = "from os.path import (\n    join,\n)\n\ndef func():\n    pass\n"
+        diff = "".join(
+            difflib.unified_diff(
+                a=old_source.splitlines(keepends=True),
+                b=new_source.splitlines(keepends=True),
+                fromfile="a/utils.py",
+                tofile="b/utils.py",
+                n=3,
+            )
+        )
+        assert "\n+)\n" in diff, f"expected standalone closing paren as an added diff line, got:\n{diff}"
         source_file = tmp_path / "utils.py"
-        source_file.write_text(source)
+        source_file.write_text(data=new_source, encoding="utf-8")
 
         with (
             patch(
@@ -7056,8 +7176,12 @@ class TestImportContinuationSafety:
                 return_value=diff,
             ),
             patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=old_source,
+            ),
+            patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
-                return_value=source,
+                return_value=new_source,
             ),
         ):
             result = _extract_modified_symbols(
@@ -7696,6 +7820,18 @@ class TestConftestStructuralDeletionsAndLineMapping:
             )
         )
         old_symbol_map = _build_line_to_symbol_map(source=old_source)
+        deleted_statements = [
+            (statement, old_line_number)
+            for sign, statement, old_line_number, _ in _iter_diff_statements(diff_content=diff_content)
+            if sign == "-"
+        ]
+        assert ("---", 3) in deleted_statements, (
+            f"expected _iter_diff_statements to emit deleted '---' at old line 3, got {deleted_statements}"
+        )
+        assert ("def deleted_func():", 6) in deleted_statements, (
+            f"expected _iter_diff_statements to emit deleted 'def deleted_func():' at old line 6, "
+            f"got {deleted_statements}"
+        )
 
         removal_symbols, has_unattributed, _ = _collect_removal_symbols(
             diff_content=diff_content,
@@ -9155,7 +9291,7 @@ class TestPrModeHeadShaMismatch:
         tmp_path: Path,
         changed_filename: str,
     ) -> None:
-        """When _fetch_pr_head_sha changes across prefetch, analyze_impact falls back and runs tests."""
+        """When _fetch_pr_head_and_base_shas changes across prefetch, analyze_impact falls back and runs tests."""
         changed_file = tmp_path / changed_filename
         changed_file.write_text(data="def helper() -> int:\n    return 1\n", encoding="utf-8")
         test_file = tmp_path / "tests" / "test_sample.py"
@@ -9192,8 +9328,8 @@ class TestPrModeHeadShaMismatch:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                side_effect=["sha-1", "sha-2", "sha-3"],
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                side_effect=[("sha-1", "base-1"), ("sha-2", "base-1"), ("sha-3", "base-1")],
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
@@ -9235,8 +9371,8 @@ class TestPrModeHeadShaMismatch:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                return_value="pr-head-sha",
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                return_value=("pr-head-sha", "pr-base-sha"),
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
@@ -9380,8 +9516,8 @@ class TestPrModeHeadShaMismatch:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                side_effect=["sha-1", "sha-2", "sha-2"],
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                side_effect=[("sha-1", "base-1"), ("sha-2", "base-1"), ("sha-2", "base-1")],
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
@@ -9477,8 +9613,8 @@ class TestPrModeHeadShaMismatch:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                side_effect=["sha-1", "sha-2", "sha-3"],
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                side_effect=[("sha-1", "base-1"), ("sha-2", "base-1"), ("sha-3", "base-1")],
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
@@ -9622,13 +9758,18 @@ class TestPrModeHeadShaMismatch:
         with patch(
             target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
             side_effect=[build_pr_files_response(files_payload=page_one_payload), page_two_error],
-        ):
+        ) as urlopen_mock:
             diffs, statuses = _prefetch_pr_diffs(
                 repo="owner/repo",
                 pr_number=7,
                 previous_filenames_out=previous_filenames,
             )
 
+        requested_urls = [call.args[0].full_url for call in urlopen_mock.call_args_list]
+        assert requested_urls == [
+            f"https://api.github.com/repos/owner/repo/pulls/7/files?per_page={GITHUB_API_MAX_PER_PAGE}&page=1",
+            f"https://api.github.com/repos/owner/repo/pulls/7/files?per_page={GITHUB_API_MAX_PER_PAGE}&page=2",
+        ], f"expected pages 1 and 2 requested in order before page-2 failure, got {requested_urls}"
         assert (diffs, statuses) == (None, None), (
             f"incomplete pagination raising {page_two_error!r} must return (None, None), got {(diffs, statuses)}"
         )
@@ -9998,8 +10139,8 @@ class TestAstEquivalenceAndConftestEdgeCases:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                return_value="headsha",
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                return_value=("headsha", "basesha"),
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
@@ -10172,8 +10313,8 @@ class TestAstEquivalenceAndConftestEdgeCases:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                return_value="headsha",
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                return_value=("headsha", "basesha"),
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
@@ -11091,8 +11232,8 @@ class TestAstEquivalenceAndConftestEdgeCases:
 
         with (
             patch(
-                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_sha",
-                return_value="headsha",
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                return_value=("headsha", "basesha"),
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
@@ -14419,7 +14560,7 @@ class TestAstEquivalenceAndConftestEdgeCases:
         argnames=("helper_body",),
         argvalues=[
             pytest.param("global STATE\n    STATE = NEW_VAL", id="global-assign-in-helper"),
-            pytest.param("STATE += NEW_VAL", id="augassign-in-helper"),
+            pytest.param("global STATE\n    STATE += NEW_VAL", id="augassign-in-helper"),
         ],
     )
     def test_helper_global_or_augassign_mutation_keeps_downstream_consumer_behavioral(
@@ -14612,21 +14753,24 @@ class TestAstEquivalenceAndConftestEdgeCases:
         )
 
     @pytest.mark.parametrize(
-        argnames=("old_class_body", "new_class_body"),
+        argnames=("counter_init", "old_class_body", "new_class_body"),
         argvalues=[
             pytest.param(
+                "COUNTER = 0",
                 "    global COUNTER\n    COUNTER = 1",
                 "    global COUNTER\n    COUNTER = 2",
                 id="class-global-assign",
             ),
             pytest.param(
+                "COUNTER = 0",
                 "    global COUNTER\n    COUNTER += 1",
                 "    global COUNTER\n    COUNTER += 2",
                 id="class-global-augassign",
             ),
             pytest.param(
-                "    COUNTER += 1",
-                "    COUNTER += 2",
+                "COUNTER = [0]",
+                "    COUNTER += [1]",
+                "    COUNTER += [2]",
                 id="class-augassign-without-global",
             ),
         ],
@@ -14634,12 +14778,13 @@ class TestAstEquivalenceAndConftestEdgeCases:
     def test_class_mutator_global_or_augassign_keeps_downstream_snap_behavioral(
         self,
         git_repo: Path,
+        counter_init: str,
         old_class_body: str,
         new_class_body: str,
     ) -> None:
         """Editing global assignment or AugAssign inside class Mutator keeps downstream SNAP = COUNTER behavioral."""
-        old_source = f"COUNTER = 0\n\n\nclass Mutator:\n{old_class_body}\n\n\nSNAP = COUNTER  # old\n"
-        new_source = f"COUNTER = 0\n\n\nclass Mutator:\n{new_class_body}\n\n\nSNAP = COUNTER  # new\n"
+        old_source = f"{counter_init}\n\n\nclass Mutator:\n{old_class_body}\n\n\nSNAP = COUNTER  # old\n"
+        new_source = f"{counter_init}\n\n\nclass Mutator:\n{new_class_body}\n\n\nSNAP = COUNTER  # new\n"
         relative_path = "utilities/class_mutator.py"
         commit_repo_files(repo_path=git_repo, files={relative_path: old_source}, message="base")
         feature_paths = create_feature_commit(repo_path=git_repo, files={relative_path: new_source}, message="head")
@@ -17368,8 +17513,9 @@ class TestOpaqueImportAndPlainImportRegressions:
             f"path {mod_path} imported both explicitly and opaquely must be excluded from symbol_imports, "
             f"got {symbol_imports}"
         )
-        assert symbol_imports == {pkg_init_path: {"pkg_fn"}}, (
-            f"expected only non-submodule symbol pkg_fn under {pkg_init_path}, got {symbol_imports}"
+        assert symbol_imports == {pkg_init_path: {"pkg_fn", "submod"}}, (
+            f"expected both pkg_fn and submod under {pkg_init_path} because package exports shadow submodules, "
+            f"got {symbol_imports}"
         )
         assert set(symbol_imports).isdisjoint(opaque_deps), (
             f"symbol_imports keys and opaque_deps must be disjoint, overlap={set(symbol_imports) & opaque_deps}"
@@ -17603,3 +17749,996 @@ class TestOpaqueImportAndPlainImportRegressions:
             f"changing helper_mod plain import feeding CONFIG -> my_fix must flag my_fix test, got {impact}"
         )
         assert affected_node_ids == {my_fix_node}, f"expected only {my_fix_node} to be flagged, got {affected_node_ids}"
+
+
+class TestCodeRabbitRound6Regressions:
+    """Regression tests for CodeRabbit round-6 production fixes (#5-#14)."""
+
+    def test_package_export_shadowing_submodule_flags_test_while_keeping_submodule_opaque(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Editing pkg/__init__.py::settings flags 'from pkg import settings' even when pkg/settings.py exists."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": 'def settings() -> str:\n    return "v1"\n',
+                "pkg/settings.py": 'def sub_helper() -> str:\n    return "sub"\n',
+                "tests/test_pkg_settings.py": (
+                    "import pytest\n"
+                    "from pkg import settings\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_pkg_settings() -> None:\n"
+                    '    assert settings() == "v1"\n'
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/__init__.py": 'def settings() -> str:\n    return "v2"\n'},
+            message="update pkg settings export",
+        )
+        pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
+        pkg_settings_path = base_paths["pkg/settings.py"].resolve()
+        test_path = base_paths["tests/test_pkg_settings.py"].resolve()
+
+        visitor = ImportVisitor()
+        visitor.visit(node=ast.parse(source=test_path.read_text(encoding="utf-8")))
+        symbol_imports, opaque_deps = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=git_repo.resolve())
+        assert symbol_imports == {pkg_init_path: {"settings"}}, (
+            f"expected settings retained under {pkg_init_path}, got {symbol_imports}"
+        )
+        assert pkg_settings_path in opaque_deps, (
+            f"expected submodule {pkg_settings_path} retained in opaque_deps, got {opaque_deps}"
+        )
+
+        node_id = "tests/test_pkg_settings.py::test_pkg_settings"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_pkg_settings",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying pkg/__init__.py::settings must flag test importing 'from pkg import settings', got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    def test_pr_retargeting_base_sha_drift_retries_and_forwards_verified_pr_base_ref(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """PR retargeting with unchanged head SHA retries and passes verified pr_base_ref to _fetch_merge_base_sha."""
+        utils_file = tmp_path / "utils.py"
+        utils_file.write_text(data="def helper() -> int:\n    return 2\n", encoding="utf-8")
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(data="def test_helper() -> None:\n    assert True\n", encoding="utf-8")
+
+        analyzer = MarkerTestAnalyzer(
+            marker_expression="smoke",
+            repo_root=tmp_path,
+            base_branch="main",
+            github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+        )
+        node_id = "tests/test_sample.py::test_helper"
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_file.resolve(),
+                test_name="test_helper",
+                node_id=node_id,
+                dependencies={utils_file.resolve()},
+                fixtures=set(),
+                symbol_imports={utils_file.resolve(): {"helper"}},
+            )
+        }
+        pr_patch = "@@ -1,2 +1,2 @@\n def helper() -> int:\n-    return 1\n+    return 2\n"
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                side_effect=[("head-1", "base-old"), ("head-1", "base-new"), ("head-1", "base-new")],
+            ) as fetch_shas_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
+                return_value=({"utils.py": pr_patch}, {"utils.py": "modified"}),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_merge_base_sha",
+                return_value="merge-base-new",
+            ) as merge_base_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_file_at_ref_with_status",
+                side_effect=lambda **kwargs: (
+                    ("def helper() -> int:\n    return 1\n", False)
+                    if kwargs["ref"] == "merge-base-new"
+                    else ("def helper() -> int:\n    return 2\n", False)
+                ),
+            ),
+        ):
+            impact = analyzer.analyze_impact(changed_files=[utils_file])
+
+        assert fetch_shas_mock.call_count == 3, (
+            f"base SHA drift with unchanged head SHA must trigger one retry (3 SHA fetches), "
+            f"got {fetch_shas_mock.call_count}"
+        )
+        assert merge_base_mock.call_count == 1, (
+            f"expected _fetch_merge_base_sha called once with verified base SHA, got {merge_base_mock.call_count}"
+        )
+        assert merge_base_mock.call_args.kwargs["pr_base_ref"] == "base-new", (
+            f"expected verified pr_base_ref='base-new' forwarded to _fetch_merge_base_sha, "
+            f"got {merge_base_mock.call_args.kwargs}"
+        )
+        assert merge_base_mock.call_args.kwargs["pr_head_ref"] == "head-1", (
+            f"expected verified pr_head_ref='head-1' forwarded to _fetch_merge_base_sha, "
+            f"got {merge_base_mock.call_args.kwargs}"
+        )
+        assert impact.should_run_tests is True, (
+            f"modified helper() after PR retargeting retry must flag dependent test, got {impact}"
+        )
+
+    def test_pr_retargeting_persistent_base_sha_drift_fails_closed_for_all_tests(self, tmp_path: Path) -> None:
+        """Persistent base SHA drift with identical head SHA fails closed and flags all marked tests."""
+        utils_file = tmp_path / "utils.py"
+        utils_file.write_text(data="def helper() -> int:\n    return 1\n", encoding="utf-8")
+        dep_test = tmp_path / "tests" / "test_dep.py"
+        unrelated_test = tmp_path / "tests" / "test_unrelated.py"
+        dep_test.parent.mkdir(parents=True, exist_ok=True)
+        dep_test.write_text(data="def test_dep() -> None:\n    assert True\n", encoding="utf-8")
+        unrelated_test.write_text(data="def test_unrelated() -> None:\n    assert True\n", encoding="utf-8")
+
+        analyzer = MarkerTestAnalyzer(
+            marker_expression="smoke",
+            repo_root=tmp_path,
+            base_branch="main",
+            github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+        )
+        dep_node_id = "tests/test_dep.py::test_dep"
+        unrelated_node_id = "tests/test_unrelated.py::test_unrelated"
+        analyzer.marked_tests = {
+            dep_node_id: MarkedTest(
+                file_path=dep_test.resolve(),
+                test_name="test_dep",
+                node_id=dep_node_id,
+                dependencies={utils_file.resolve()},
+                fixtures=set(),
+                symbol_imports={utils_file.resolve(): {"helper"}},
+            ),
+            unrelated_node_id: MarkedTest(
+                file_path=unrelated_test.resolve(),
+                test_name="test_unrelated",
+                node_id=unrelated_node_id,
+                dependencies=set(),
+                fixtures=set(),
+            ),
+        }
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                side_effect=[("same-head", "base-1"), ("same-head", "base-2"), ("same-head", "base-3")],
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
+                return_value=({"utils.py": "@@ -1 +1 @@\n-old\n+new\n"}, {"utils.py": "modified"}),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._extract_modified_symbols",
+                side_effect=AssertionError("_extract_modified_symbols must not run when PR base SHA drift persists"),
+            ),
+        ):
+            impact = analyzer.analyze_impact(changed_files=[utils_file])
+
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"persistent PR base SHA drift must fail closed and run tests, got {impact}"
+        )
+        assert affected_node_ids == {dep_node_id, unrelated_node_id}, (
+            f"persistent PR base SHA drift must flag all marked tests, got {affected_node_ids}"
+        )
+
+    def test_fetch_merge_base_sha_uses_verified_pr_base_ref_over_base_branch(self) -> None:
+        """_fetch_merge_base_sha compares against pr_base_ref instead of stale base_branch when supplied."""
+        compare_response = MagicMock()
+        compare_response.__enter__.return_value = compare_response
+        compare_response.read.return_value = json.dumps({"merge_base_commit": {"sha": "verified-mb"}}).encode()
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+            return_value=compare_response,
+        ) as urlopen_mock:
+            merge_base_sha = _fetch_merge_base_sha(
+                github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+                base_branch="main",
+                pr_head_ref="verified-head",
+                pr_base_ref="verified-base",
+            )
+
+        assert merge_base_sha == "verified-mb", f"expected merge_base_sha='verified-mb', got {merge_base_sha!r}"
+        requested_url = urlopen_mock.call_args.args[0].full_url
+        assert "/compare/verified-base...verified-head" in requested_url, (
+            f"expected GitHub compare URL to use verified-base...verified-head, got {requested_url}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_utils_source", "new_utils_source", "test_source", "imported_symbols"),
+        argvalues=[
+            pytest.param(
+                'class Example:\n    """Old class docstring."""\n    value = 1\n',
+                'class Example:\n    """New class docstring."""\n    value = 1\n',
+                (
+                    "import pytest\n"
+                    "from utils import Example\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_helper() -> None:\n"
+                    '    assert "Old class docstring." in vars(Example).values()\n'
+                ),
+                {"Example"},
+                id="vars-reads-class-docstring",
+            ),
+            pytest.param(
+                'class Example:\n    """Old class docstring."""\n    value = 1\n',
+                'class Example:\n    """New class docstring."""\n    value = 1\n',
+                (
+                    "import pytest\n"
+                    "from utils import Example\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_helper() -> None:\n"
+                    '    assert "Old class docstring." in Example.__dict__.values()\n'
+                ),
+                {"Example"},
+                id="dunder-dict-reads-class-docstring",
+            ),
+            pytest.param(
+                'def helper() -> int:\n    """Old helper docstring."""\n    return 1\n',
+                'def helper() -> int:\n    """New helper docstring."""\n    return 1\n',
+                (
+                    "import pytest\n"
+                    "from utils import helper\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_helper() -> None:\n"
+                    "    help(helper)\n"
+                ),
+                {"helper"},
+                id="help-reads-function-docstring",
+            ),
+        ],
+    )
+    def test_vars_dunder_dict_and_help_disable_docstring_stripping(
+        self,
+        git_repo: Path,
+        old_utils_source: str,
+        new_utils_source: str,
+        test_source: str,
+        imported_symbols: set[str],
+    ) -> None:
+        """vars(Example), Example.__dict__, and help(helper) prevent docstring-only edits from skipping tests."""
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils_source,
+            new_utils_source=new_utils_source,
+            test_source=test_source,
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols=imported_symbols,
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[utils_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"runtime docstring reader ({imported_symbols}) must keep docstring-only edit behavioral, got {impact}"
+        )
+        assert affected_node_ids == {"tests/test_sample.py::test_helper"}, (
+            f"expected tests/test_sample.py::test_helper flagged for docstring-only edit, got {affected_node_ids}"
+        )
+
+    def test_property_edit_keeps_reader_method_with_docstring_edit_in_modified_members(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Reader.read() accessing @property self.value stays in modified_members when value changes."""
+        old_source = textwrap.dedent('''\
+            class Reader:
+                @property
+                def value(self) -> int:
+                    return 1
+
+                def read(self) -> int:
+                    """Old docstring."""
+                    return self.value
+        ''')
+        new_source = textwrap.dedent('''\
+            class Reader:
+                @property
+                def value(self) -> int:
+                    return 2
+
+                def read(self) -> int:
+                    """New docstring."""
+                    return self.value
+        ''')
+        commit_repo_files(repo_path=git_repo, files={"reader.py": old_source}, message="base")
+        feature_paths = create_feature_commit(repo_path=git_repo, files={"reader.py": new_source}, message="head")
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["reader.py"],
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, "expected SymbolClassification for property edit in Reader"
+        assert classification.modified_symbols == {"Reader"}, (
+            f"expected Reader in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert classification.modified_members == {"Reader": {"value", "read"}}, (
+            f"property edit must keep Reader.read in modified_members despite docstring-only edit on read(), "
+            f"got {classification.modified_members}"
+        )
+
+    def test_deleted_top_level_single_segment_pytest_plugin_flags_root_scope_without_marking_external(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Deleting top-level smoke_plugin.py flags root conftest scope while external pytester is not a repo file."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "conftest.py": 'pytest_plugins = ["smoke_plugin", "pytester"]\n',
+                "smoke_plugin.py": (
+                    "import pytest\n\n@pytest.fixture()\ndef smoke_plugin_fixture() -> int:\n    return 1\n"
+                ),
+                "tests/test_sample.py": "def test_sample() -> None:\n    assert True\n",
+            },
+            message="base",
+        )
+        removed_plugin_path = remove_repo_file_on_branch(
+            repo_path=git_repo,
+            relative_path="smoke_plugin.py",
+            message="remove smoke_plugin",
+        )
+
+        unresolved_modules: set[str] = set()
+        resolved_plugin_paths = _discover_static_pytest_plugin_paths(
+            conftest_path=base_paths["conftest.py"].resolve(),
+            repo_root=git_repo.resolve(),
+            unresolved_modules_out=unresolved_modules,
+        )
+        assert resolved_plugin_paths == set(), (
+            f"deleted single-segment plugin and external plugin must not resolve on disk, got {resolved_plugin_paths}"
+        )
+        assert unresolved_modules == {"smoke_plugin", "pytester"}, (
+            f"expected unresolved_modules={{'smoke_plugin', 'pytester'}}, got {unresolved_modules}"
+        )
+
+        node_id = "tests/test_sample.py::test_sample"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_sample.py"].resolve(),
+                test_name="test_sample",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        pytester_candidate = git_repo.resolve() / "pytester.py"
+        assert pytester_candidate not in analyzer.plugin_files, (
+            f"external plugin 'pytester' must not be registered as a repo plugin file: {analyzer.plugin_files}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[removed_plugin_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"deleting top-level single-segment pytest_plugins target smoke_plugin.py must flag root scope, "
+            f"got {impact}"
+        )
+        assert affected_node_ids == {node_id}, (
+            f"expected {node_id} flagged on smoke_plugin removal, got {affected_node_ids}"
+        )
+
+    def test_opaque_intermediate_does_not_skip_when_changed_file_has_unattributed_changes(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Opaque intermediate importing an unmodified symbol must not skip when changed.py has unattributed edits."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="import intermediate\n", encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data="from changed import settings\n", encoding="utf-8")
+
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(data="settings = []\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(data="def test_sample(my_fix: list[str]) -> None:\n    assert my_fix\n", encoding="utf-8")
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures={"my_fix"},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "my_fix": Fixture(name="my_fix", file_path=conftest_path, function_calls=set()),
+        }
+        classification = SymbolClassification(
+            modified_symbols=set(),
+            new_symbols=set(),
+            has_unattributed_changes=True,
+        )
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={conftest_path: {intermediate_path}},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is True, (
+            f"unattributed top-level change in changed.py must not be skipped through opaque intermediate, "
+            f"got is_affected={is_affected} matching_deps={matching_deps}"
+        )
+        assert matching_deps, "expected non-empty matching_deps for unattributed change via opaque intermediate"
+
+    def test_opaque_intermediate_module_scope_call_to_modified_symbol_flags_fixtureless_test(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """conftest importing intermediate that calls modified utility.configure() at import time flags fixtureless tests."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="import intermediate\n", encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data="from utility import configure\n\nconfigure()\n",
+            encoding="utf-8",
+        )
+
+        utility_file = tmp_path / "utility.py"
+        utility_file.write_text(data="def configure() -> None:\n    pass\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(data="def test_sample() -> None:\n    assert True\n", encoding="utf-8")
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, utility_file},
+            fixtures=set(),
+        )
+        classification = SymbolClassification(modified_symbols={"configure"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=utility_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={conftest_path: {intermediate_path}},
+            modified_symbols_cache={utility_file: classification},
+            fixtures_dict={},
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is True, (
+            f"module-scope call to modified configure() inside opaque intermediate must flag fixtureless test, "
+            f"got is_affected={is_affected} matching_deps={matching_deps}"
+        )
+        assert matching_deps, "expected non-empty matching_deps for import-time call in opaque intermediate"
+
+    @pytest.mark.parametrize(
+        argnames=("old_source", "new_source", "expected_result"),
+        argvalues=[
+            pytest.param(
+                "from setup_a import pytest_configure\n",
+                "from setup_b import pytest_configure\n",
+                (None, None),
+                id="imported-pytest-hook-changed",
+            ),
+            pytest.param(
+                "def hook_a(config):\n    return None\n\ndef hook_b(config):\n    return None\n\npytest_configure = hook_a\n",
+                "def hook_a(config):\n    return None\n\ndef hook_b(config):\n    return None\n\npytest_configure = hook_b\n",
+                (None, None),
+                id="assigned-pytest-hook-changed",
+            ),
+            pytest.param(
+                'def pytest_configure(config):\n    """Old hook docstring."""\n    return None\n',
+                'def pytest_configure(config):\n    """New hook docstring."""\n    return None\n',
+                (set(), set()),
+                id="def-pytest-hook-docstring-only-filtered",
+            ),
+        ],
+    )
+    def test_conftest_pytest_hook_rebind_is_structural_while_def_docstring_edit_is_filtered(
+        self,
+        git_repo: Path,
+        old_source: str,
+        new_source: str,
+        expected_result: tuple[set[str] | None, set[str] | None],
+    ) -> None:
+        """Rebinding pytest_configure via import or assignment is structural; docstring-only def edit stays filtered."""
+        modified_items = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_source,
+            new_source=new_source,
+            extractor=_extract_modified_items_from_conftest,
+        )
+
+        assert modified_items == expected_result, (
+            f"expected {expected_result} for conftest pytest_configure edit, got {modified_items}"
+        )
+
+    def test_run_local_mode_exits_nonzero_when_head_drifts_mid_run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        git_repo: Path,
+    ) -> None:
+        """run_local_mode returns (None, 1) when git HEAD changes between pinning and end of analysis."""
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "utils.py": "def helper() -> int:\n    return 1\n",
+                "tests/test_sample.py": "def test_sample() -> None:\n    assert True\n",
+            },
+            message="base",
+        )
+        create_feature_commit(
+            repo_path=git_repo,
+            files={"utils.py": "def helper() -> int:\n    return 2\n"},
+            message="feature change",
+        )
+        monkeypatch.chdir(git_repo)
+        args = argparse.Namespace(markers="smoke", base="main", files=None)
+
+        def drift_head_and_return(
+            changed_files: list[Path],
+            local_head_ref: str | None = None,
+        ) -> MagicMock:
+            assert changed_files, "expected changed files passed to analyze_impact"
+            assert local_head_ref is not None, "expected pinned local_head_ref passed to analyze_impact"
+            run_command(command=["git", "checkout", "-q", "main"], cwd=git_repo, check=True, verify_stderr=False)
+            return MagicMock()
+
+        mock_analyzer = MagicMock()
+        mock_analyzer.marked_tests = {"tests/test_sample.py::test_sample": MagicMock()}
+        mock_analyzer.analyze_impact.side_effect = drift_head_and_return
+
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer.MarkerTestAnalyzer",
+            return_value=mock_analyzer,
+        ):
+            result, exit_code = run_local_mode(args=args)
+
+        assert (result, exit_code) == (None, 1), (
+            f"run_local_mode must exit nonzero (None, 1) when HEAD drifts mid-run, got {(result, exit_code)}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="import_mode",
+        argvalues=[
+            pytest.param("symbol", id="symbol-imported-intermediate"),
+            pytest.param("opaque", id="opaque-imported-intermediate"),
+        ],
+    )
+    def test_unreadable_intermediate_fails_closed_even_when_resolved_and_no_fallback(
+        self,
+        tmp_path: Path,
+        import_mode: str,
+    ) -> None:
+        """SyntaxError in a conftest intermediate returns None from _extract_file_imports and fails closed."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_source = (
+            "from changed import untouched\nfrom intermediate import broken_helper\n"
+            if import_mode == "symbol"
+            else "from changed import untouched\nimport intermediate\n"
+        )
+        conftest_path.write_text(data=conftest_source, encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data="def broken(:\n", encoding="utf-8")
+
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef untouched() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(data="def test_sample() -> None:\n    assert True\n", encoding="utf-8")
+
+        extracted = _extract_file_imports(file_path=intermediate_path, repo_root=tmp_path)
+        assert extracted is None, f"expected None from _extract_file_imports on SyntaxError, got {extracted}"
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures=set(),
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        # Direct non-overlapping import on the same conftest sets conftest_resolved=True before checking intermediates.
+        conftest_symbol_imports: dict[Path, dict[Path, set[str]]] = (
+            {conftest_path: {changed_file: {"untouched"}, intermediate_path: {"broken_helper"}}}
+            if import_mode == "symbol"
+            else {conftest_path: {changed_file: {"untouched"}}}
+        )
+        conftest_opaque_deps: dict[Path, set[Path]] = (
+            {} if import_mode == "symbol" else {conftest_path: {intermediate_path}}
+        )
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports=conftest_symbol_imports,
+            conftest_opaque_deps=conftest_opaque_deps,
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict={},
+            repo_root=tmp_path,
+            fallback_if_unresolved=False,
+        )
+
+        assert is_affected is True, (
+            f"unreadable intermediate ({import_mode}) must fail closed even with conftest_resolved=True "
+            f"and fallback_if_unresolved=False, got is_affected={is_affected} matching_deps={matching_deps}"
+        )
+        assert any("unreadable intermediate" in dep for dep in matching_deps), (
+            f"expected 'unreadable intermediate' in matching_deps, got {matching_deps}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="is_checkout",
+        argvalues=[
+            pytest.param(False, id="api-mode"),
+            pytest.param(True, id="checkout-mode"),
+        ],
+    )
+    def test_pr_info_without_pr_head_ref_fails_closed_without_reading_disk(
+        self,
+        tmp_path: Path,
+        is_checkout: bool,
+    ) -> None:
+        """Missing pr_head_ref with github_pr_info set returns None/(False, frozenset()) without reading disk."""
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data="from changed import modified_fn\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        github_pr_info = {"repo": "org/repo", "pr_number": 42}
+
+        with patch.object(
+            target=Path,
+            attribute="read_text",
+            side_effect=AssertionError("must not read working-tree file when pr_head_ref is None"),
+        ):
+            source = _read_intermediate_source(
+                file_path=intermediate_path,
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_head_ref=None,
+                is_checkout=is_checkout,
+            )
+            extracted = _extract_file_imports(
+                file_path=intermediate_path,
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_head_ref=None,
+                is_checkout=is_checkout,
+            )
+            narrowing_result = _analyze_intermediate_narrowing(
+                intermediate_path=intermediate_path,
+                changed_file=changed_file,
+                overlapping={"modified_fn"},
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_head_ref=None,
+                is_checkout=is_checkout,
+            )
+
+        assert source is None, f"expected None from _read_intermediate_source without pr_head_ref, got {source!r}"
+        assert extracted is None, f"expected None from _extract_file_imports without pr_head_ref, got {extracted}"
+        assert narrowing_result == (False, frozenset()), (
+            f"expected (False, frozenset()) from _analyze_intermediate_narrowing without pr_head_ref, "
+            f"got {narrowing_result}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("intermediate_source", "classification", "expected_reason"),
+        argvalues=[
+            pytest.param(
+                "from changed import untouched\n\ndef safe_helper() -> int:\n    return 2\n",
+                SymbolClassification(modified_symbols=set(), new_symbols=set(), has_unattributed_changes=True),
+                "unattributed transitive via",
+                id="unattributed-changes-empty-modified-symbols",
+            ),
+            pytest.param(
+                "from changed import configure\n\nconfigure()\n\ndef safe_helper() -> int:\n    return 2\n",
+                SymbolClassification(modified_symbols={"configure"}, new_symbols=set()),
+                "import-time transitive via",
+                id="module-scope-call-to-modified-symbol",
+            ),
+            pytest.param(
+                "import changed\n\ndef safe_helper() -> int:\n    return 2\n",
+                SymbolClassification(modified_symbols={"configure"}, new_symbols=set()),
+                "opaque transitive via",
+                id="opaque-hop-with-modified-symbols",
+            ),
+        ],
+    )
+    def test_conftest_symbol_transitive_loop_fails_closed_for_fixtureless_test(
+        self,
+        tmp_path: Path,
+        intermediate_source: str,
+        classification: SymbolClassification,
+        expected_reason: str,
+    ) -> None:
+        """conftest_syms transitive loop flags fixtureless tests on unattributed edits, import-time calls, and opaque hops."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="from intermediate import safe_helper\n", encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(
+            data="def configure() -> None:\n    pass\n\ndef untouched() -> int:\n    return 1\n",
+            encoding="utf-8",
+        )
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(data="def test_sample() -> None:\n    assert True\n", encoding="utf-8")
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures=set(),
+        )
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={conftest_path: {intermediate_path: {"safe_helper"}}},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict={},
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is True, (
+            f"conftest_syms transitive case ({expected_reason}) must flag fixtureless test, "
+            f"got is_affected={is_affected} matching_deps={matching_deps}"
+        )
+        assert any(expected_reason in dep for dep in matching_deps), (
+            f"expected '{expected_reason}' in matching_deps, got {matching_deps}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="import_mode",
+        argvalues=[
+            pytest.param("symbol", id="conftest-syms-path"),
+            pytest.param("opaque", id="opaque-intermediate-path"),
+        ],
+    )
+    def test_check_conftest_pathway_reuses_per_run_intermediate_caches_across_tests(
+        self,
+        tmp_path: Path,
+        import_mode: str,
+    ) -> None:
+        """Shared file_imports_cache, intermediate_narrowing_cache, and pinned_file_cache avoid re-reading or re-analyzing."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_source = (
+            "from intermediate import safe_helper\n" if import_mode == "symbol" else "import intermediate\n"
+        )
+        conftest_path.write_text(data=conftest_source, encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=(
+                "from changed import modified_fn\n\n"
+                "def affected_helper() -> int:\n"
+                "    return modified_fn()\n\n"
+                "def safe_helper() -> int:\n"
+                "    return 2\n"
+            ),
+            encoding="utf-8",
+        )
+
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(
+            data="def test_first() -> None:\n    assert True\n\ndef test_second() -> None:\n    assert True\n",
+            encoding="utf-8",
+        )
+
+        first_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_first",
+            node_id="tests/test_sample.py::test_first",
+            dependencies={conftest_path, changed_file},
+            fixtures=set(),
+        )
+        second_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_second",
+            node_id="tests/test_sample.py::test_second",
+            dependencies={conftest_path, changed_file},
+            fixtures=set(),
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        conftest_symbol_imports: dict[Path, dict[Path, set[str]]] = (
+            {conftest_path: {intermediate_path: {"safe_helper"}}} if import_mode == "symbol" else {}
+        )
+        conftest_opaque_deps: dict[Path, set[Path]] = (
+            {} if import_mode == "symbol" else {conftest_path: {intermediate_path}}
+        )
+        file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] = {}
+        intermediate_narrowing_cache: dict[tuple[Path, Path, frozenset[str]], tuple[bool, frozenset[str]]] = {}
+        pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] = {}
+
+        original_read_text = Path.read_text
+        intermediate_disk_reads: list[Path] = []
+
+        def counting_read_text(path_obj: Path, encoding: str | None = None, errors: str | None = None) -> str:
+            if path_obj == intermediate_path:
+                intermediate_disk_reads.append(path_obj)
+            return original_read_text(self=path_obj, encoding=encoding, errors=errors)
+
+        with (
+            patch.object(target=Path, attribute="read_text", new=counting_read_text),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._analyze_intermediate_narrowing",
+                wraps=_analyze_intermediate_narrowing,
+            ) as mock_analyze,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_intermediate_source",
+                wraps=_read_intermediate_source,
+            ) as mock_read_source,
+        ):
+            first_result = _check_conftest_pathway(
+                changed_file=changed_file,
+                marked_test=first_test,
+                conftest_symbol_imports=conftest_symbol_imports,
+                conftest_opaque_deps=conftest_opaque_deps,
+                modified_symbols_cache={changed_file: classification},
+                fixtures_dict={},
+                repo_root=tmp_path,
+                intermediate_narrowing_cache=intermediate_narrowing_cache,
+                pinned_file_cache=pinned_file_cache,
+                file_imports_cache=file_imports_cache,
+            )
+            first_read_source_calls = mock_read_source.call_count
+            second_result = _check_conftest_pathway(
+                changed_file=changed_file,
+                marked_test=second_test,
+                conftest_symbol_imports=conftest_symbol_imports,
+                conftest_opaque_deps=conftest_opaque_deps,
+                modified_symbols_cache={changed_file: classification},
+                fixtures_dict={},
+                repo_root=tmp_path,
+                intermediate_narrowing_cache=intermediate_narrowing_cache,
+                pinned_file_cache=pinned_file_cache,
+                file_imports_cache=file_imports_cache,
+            )
+
+        assert first_result == (False, []), (
+            f"expected first {import_mode} check to resolve safely as (False, []), got {first_result}"
+        )
+        assert second_result == (False, []), (
+            f"expected second {import_mode} check to resolve safely as (False, []), got {second_result}"
+        )
+        assert mock_analyze.call_count == 1, (
+            f"expected _analyze_intermediate_narrowing called once across two tests ({import_mode}), "
+            f"got {mock_analyze.call_count}"
+        )
+        assert mock_read_source.call_count == first_read_source_calls, (
+            f"expected second _check_conftest_pathway call ({import_mode}) to skip _read_intermediate_source "
+            f"via file_imports_cache/intermediate_narrowing_cache, got {mock_read_source.call_count} "
+            f"vs {first_read_source_calls}"
+        )
+        assert intermediate_disk_reads == [intermediate_path], (
+            f"expected intermediate.py read from disk once via pinned_file_cache ({import_mode}), "
+            f"got {len(intermediate_disk_reads)} reads"
+        )
+        assert (intermediate_path, "disk") in file_imports_cache, (
+            f"expected (intermediate_path, 'disk') cached in file_imports_cache, got {file_imports_cache}"
+        )
+        assert (intermediate_path, changed_file, frozenset({"modified_fn"})) in intermediate_narrowing_cache, (
+            f"expected narrowing key cached in intermediate_narrowing_cache, got {intermediate_narrowing_cache}"
+        )
+        assert ("disk", intermediate_path) in pinned_file_cache, (
+            f"expected ('disk', intermediate_path) cached in pinned_file_cache, got {pinned_file_cache}"
+        )
+
+    def test_check_conftest_pathway_flags_import_time_risk_without_classification_and_caches_missing_file(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """classification=None flags import-time call in symbol-imported intermediate and missing disk read caches (None, True)."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="from intermediate import safe_helper\n", encoding="utf-8")
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=("from changed import configure\n\nconfigure()\n\ndef safe_helper() -> int:\n    return 2\n"),
+            encoding="utf-8",
+        )
+
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(data="def configure() -> None:\n    pass\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(data="def test_fixtureless() -> None:\n    assert True\n", encoding="utf-8")
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_fixtureless",
+            node_id="tests/test_sample.py::test_fixtureless",
+            dependencies={conftest_path, changed_file},
+            fixtures=set(),
+        )
+        pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] = {}
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={conftest_path: {intermediate_path: {"safe_helper"}}},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: None},
+            fixtures_dict={},
+            repo_root=tmp_path,
+            pinned_file_cache=pinned_file_cache,
+        )
+
+        assert is_affected is True, (
+            f"expected fixtureless test flagged for import-time call with classification=None, "
+            f"got is_affected={is_affected}, matching_deps={matching_deps}"
+        )
+        assert any("import-time risk" in dep for dep in matching_deps), (
+            f"expected 'import-time risk' in matching_deps, got {matching_deps}"
+        )
+
+        missing_intermediate = tmp_path / "missing_intermediate.py"
+        missing_source = _read_intermediate_source(
+            file_path=missing_intermediate,
+            repo_root=tmp_path,
+            pinned_file_cache=pinned_file_cache,
+        )
+        assert missing_source is None, f"expected None for missing disk file, got {missing_source!r}"
+        assert pinned_file_cache.get(("disk", missing_intermediate)) == (None, True), (
+            f"expected pinned_file_cache entry (None, True) for missing disk file, "
+            f"got {pinned_file_cache.get(('disk', missing_intermediate))!r}"
+        )
+        cached_pinned_status = _read_pinned_repo_file_with_status(
+            file_path=missing_intermediate,
+            repo_root=tmp_path,
+            file_cache=pinned_file_cache,
+        )
+        assert cached_pinned_status == (None, True), (
+            f"expected _read_pinned_repo_file_with_status to read cached (None, True), got {cached_pinned_status!r}"
+        )

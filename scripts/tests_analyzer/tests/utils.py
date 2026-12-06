@@ -32,6 +32,14 @@ def init_git_repo(repo_path: Path) -> Path:
         check=True,
         verify_stderr=False,
     )
+    empty_excludes_file = repo_path / ".git" / "empty_excludes"
+    empty_excludes_file.write_text(data="", encoding="utf-8")
+    run_command(
+        command=["git", "config", "core.excludesFile", str(empty_excludes_file)],
+        cwd=repo_path,
+        check=True,
+        verify_stderr=False,
+    )
     run_command(
         command=["git", "config", "commit.gpgsign", "false"],
         cwd=repo_path,
