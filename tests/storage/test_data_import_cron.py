@@ -15,6 +15,7 @@ from ocp_resources.storage_profile import StorageProfile
 from ocp_resources.volume_snapshot import VolumeSnapshot
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
+from tests.storage.utils import wait_for_data_import_cron_imported_digest
 from utilities.constants import Images
 from utilities.constants.storage import BIND_IMMEDIATE_ANNOTATION, OUTDATED, WILDCARD_CRON_EXPRESSION
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_3MIN, TIMEOUT_5SEC
@@ -171,7 +172,7 @@ def second_imported_object(
 
 
 @pytest.fixture()
-def rhel8_image_stream_digest_update(rhel8_image_stream):
+def rhel8_image_stream_digest_update_after_first_import(first_imported_object, rhel8_image_stream):
     ResourceEditor(
         patches={
             rhel8_image_stream: {
@@ -208,8 +209,20 @@ def second_object_cleanup(
     resource_class(namespace=namespace.name, name=second_object_name, client=admin_client).clean_up()
 
 
+@pytest.fixture()
+def data_import_cron_imported_digest(
+    data_import_cron_image_stream, rhel8_image_stream_digest_update_after_first_import
+):
+    wait_for_data_import_cron_imported_digest(
+        data_import_cron=data_import_cron_image_stream,
+        expected_digest=RHEL8_DIGEST,
+    )
+    yield data_import_cron_image_stream
+
+
 @pytest.mark.polarion("CNV-7602")
 @pytest.mark.s390x
+@pytest.mark.usefixtures("data_import_cron_imported_digest")
 def test_data_import_cron_garbage_collection(
     admin_client,
     namespace,
@@ -218,7 +231,6 @@ def test_data_import_cron_garbage_collection(
     data_import_cron_image_stream,
     first_imported_object,
     first_object_name,
-    rhel8_image_stream_digest_update,
     second_imported_object,
     second_object_name,
     storage_with_import_cron_source_snapshot,

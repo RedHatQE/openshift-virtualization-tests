@@ -12,6 +12,7 @@ import requests
 from ocp_resources.cluster_role import ClusterRole
 from ocp_resources.config_map import ConfigMap
 from ocp_resources.daemon_set import DaemonSet
+from ocp_resources.data_import_cron import DataImportCron
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.hostpath_provisioner import HostPathProvisioner
 from ocp_resources.resource import Resource
@@ -25,7 +26,11 @@ from pyhelper_utils.shell import run_ssh_commands
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
-from tests.storage.constants import BLANK_DV_SIZE, NO_STORAGE_CLASS_FAILURE_MESSAGE
+from tests.storage.constants import (
+    BLANK_DV_SIZE,
+    DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION,
+    NO_STORAGE_CLASS_FAILURE_MESSAGE,
+)
 from utilities import console
 from utilities.constants import Images
 from utilities.constants.cluster import LS_COMMAND
@@ -593,3 +598,50 @@ def mount_hotplug_volume(vm: VirtualMachineForTests, device: str, mount_path: st
         wait_timeout=TIMEOUT_2MIN,
         sleep=TIMEOUT_5SEC,
     )
+
+
+def wait_for_data_import_cron_imported_digest(data_import_cron: DataImportCron, expected_digest: str) -> None:
+    """
+    Wait until a DataImportCron completes an import of the expected image digest.
+
+    Polls until the digest recorded by the DataImportCron (in the
+    ``cdi.kubevirt.io/storage.import.imageStreamDockerRef`` annotation) matches
+    ``expected_digest``, and the DataImportCron's UpToDate condition confirms the
+    import of that digest completed successfully.
+
+    Args:
+        data_import_cron: The DataImportCron to verify.
+        expected_digest: The sha256 digest (hex, without the ``sha256:`` prefix) the
+            DataImportCron is expected to import.
+
+    Raises:
+        TimeoutExpiredError: If the DataImportCron does not complete an import of the
+            expected digest within the timeout.
+    """
+
+    def _imported_expected_digest() -> bool:
+        # Read the resource once per sample so the condition and annotation come from
+        # the same resource version; each `.instance` access performs a fresh GET.
+        cron_instance = data_import_cron.instance
+        # status is conditionally populated until the DataImportCron is first processed
+        if cron_instance.status is None:
+            return False
+        if not any(
+            condition["type"] == DataImportCron.Condition.UP_TO_DATE and condition["status"] == "True"
+            for condition in cron_instance.status.conditions
+        ):
+            return False
+        image_ref = cron_instance.metadata.annotations[DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION]
+        return image_ref.endswith(f"@sha256:{expected_digest}")
+
+    try:
+        for sample in TimeoutSampler(
+            wait_timeout=TIMEOUT_5MIN,
+            sleep=TIMEOUT_5SEC,
+            func=_imported_expected_digest,
+        ):
+            if sample:
+                return
+    except TimeoutExpiredError:
+        LOGGER.error(f"DataImportCron {data_import_cron.name} did not complete an import of digest {expected_digest}")
+        raise
