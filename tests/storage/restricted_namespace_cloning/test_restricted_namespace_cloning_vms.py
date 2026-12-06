@@ -2,10 +2,7 @@
 Restricted namespace cloning
 """
 
-import logging
-
 import pytest
-from kubernetes.client.rest import ApiException
 
 from tests.storage.constants import ADMIN_NAMESPACE_PARAM
 from tests.storage.restricted_namespace_cloning.constants import (
@@ -30,17 +27,12 @@ from tests.storage.restricted_namespace_cloning.constants import (
 from tests.storage.restricted_namespace_cloning.utils import verify_snapshot_used_namespace_transfer
 from utilities.constants import Images
 from utilities.constants.images import OS_FLAVOR_FEDORA
-from utilities.constants.pytest import QUARANTINED
-from utilities.storage import ErrorMsg
 from utilities.virt import VirtualMachineForTests
 
 pytestmark = [
     pytest.mark.usefixtures("fail_when_no_unprivileged_client_available"),
     pytest.mark.post_upgrade,
 ]
-
-
-LOGGER = logging.getLogger(__name__)
 
 
 def get_dv_template(data_volume_clone_settings):
@@ -56,22 +48,18 @@ def create_vm_negative(
     unprivileged_client,
     data_volume_clone_settings,
 ):
-    with pytest.raises(
-        ApiException,
-        match=ErrorMsg.CANNOT_CREATE_RESOURCE,
-    ):
-        with VirtualMachineForTests(
-            name=VM_FOR_TEST,
-            namespace=namespace,
-            os_flavor=OS_FLAVOR_FEDORA,
-            service_accounts=service_accounts,
-            client=unprivileged_client,
-            memory_guest=Images.Fedora.DEFAULT_MEMORY_SIZE,
-            data_volume_template=get_dv_template(data_volume_clone_settings=data_volume_clone_settings),
-            username="dummy",
-            password="dummy",
-        ):
-            return
+    with VirtualMachineForTests(
+        name=VM_FOR_TEST,
+        namespace=namespace,
+        os_flavor=OS_FLAVOR_FEDORA,
+        service_accounts=service_accounts,
+        client=unprivileged_client,
+        memory_guest=Images.Fedora.DEFAULT_MEMORY_SIZE,
+        data_volume_template=get_dv_template(data_volume_clone_settings=data_volume_clone_settings),
+    ) as vm:
+        vm.wait_for_condition(condition="Failure", status="True")
+        failure = next(condition for condition in vm.instance.status.conditions if condition.type == "Failure")
+        assert "insufficient permissions in clone source namespace" in failure.message, failure.message
 
 
 @pytest.mark.sno
@@ -107,10 +95,6 @@ def test_create_vm_with_cloned_data_volume_positive(
     )
 
 
-@pytest.mark.xfail(
-    reason=f"{QUARANTINED}: fails since 4.19; CNV-63482",
-    run=False,
-)
 @pytest.mark.parametrize(
     "namespace, dv_cloned_from_datasource, permissions_datavolume_source, permissions_datavolume_destination",
     [
