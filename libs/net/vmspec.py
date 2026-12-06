@@ -194,7 +194,6 @@ def _lookup_first_ip_address(
     return next((ip for ip_addr in ip_addresses if (ip := ipaddress.ip_address(ip_addr)).version == ip_family), None)
 
 
-
 def wait_for_vmi_condition_status(
     vm: BaseVirtualMachine,
     condition: str,
