@@ -121,6 +121,7 @@ pytest_plugins = [
     "tests.fixtures.upgrade.config",
     "tests.fixtures.upgrade.resources",
     "tests.fixtures.pytest_config",
+    "utilities.pytest_junit_markers",
 ]
 
 LOGGER = logging.getLogger(__name__)

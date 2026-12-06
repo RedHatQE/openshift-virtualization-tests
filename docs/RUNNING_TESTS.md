@@ -204,6 +204,8 @@ There are other parameters that can be passed to the test suite if needed.
 --jira
 ```
 
+When `--junitxml` is passed, [`utilities/pytest_junit_markers.py`](../utilities/pytest_junit_markers.py) automatically annotates each `<testcase>` in the JUnit XML report with Datadog marker properties (`dd_tags[test.marker.<name>]="true"`) for project markers declared in [`pytest.ini`](../pytest.ini) (excluding execution-ordering, plumbing, and ID markers listed in `EXCLUDED_PROJECT_MARKERS`). Both static and dynamically attached markers are captured, and no marker properties are recorded when `--junitxml` is omitted.
+
 ### Logging
 
 Log file 'pytest-tests.log' is generated with the full pytest output in openshift-virtualization-tests root directory.
