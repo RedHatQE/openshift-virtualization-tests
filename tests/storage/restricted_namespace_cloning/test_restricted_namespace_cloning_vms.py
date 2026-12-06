@@ -2,6 +2,8 @@
 Restricted namespace cloning
 """
 
+import re
+
 import pytest
 
 from tests.storage.constants import ADMIN_NAMESPACE_PARAM
@@ -27,6 +29,7 @@ from tests.storage.restricted_namespace_cloning.constants import (
 from tests.storage.restricted_namespace_cloning.utils import verify_snapshot_used_namespace_transfer
 from utilities.constants import Images
 from utilities.constants.images import OS_FLAVOR_FEDORA
+from utilities.storage import ErrorMsg
 from utilities.virt import VirtualMachineForTests
 
 pytestmark = [
@@ -59,7 +62,7 @@ def create_vm_negative(
     ) as vm:
         vm.wait_for_condition(condition="Failure", status="True")
         failure = next(condition for condition in vm.instance.status.conditions if condition.type == "Failure")
-        assert "insufficient permissions in clone source namespace" in failure.message, failure.message
+        assert re.search(ErrorMsg.CANNOT_CREATE_RESOURCE, failure.message), failure.message
 
 
 @pytest.mark.sno
