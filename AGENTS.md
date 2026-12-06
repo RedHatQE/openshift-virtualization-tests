@@ -207,6 +207,7 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 ### Fixture Guidelines (CRITICAL)
 
 1. **Single Action REQUIRED**: Fixtures MUST do ONE action only (single responsibility)
+   - Entering a context manager counts as one action: a fixture whose body is `with Resource(...) as resource: yield resource` is single-action, even if the class's `__enter__`/`__exit__` internally performs multiple steps (creation, teardown, optional readiness wait via a constructor flag). Readiness waits the fixture itself performs in its body (e.g. calling `wait_for_condition`) are still a second action.
 2. **Naming REQUIRED**: ALWAYS use NOUNS (what they provide), NEVER verbs
    - ✅ `vm_with_disk`
    - ❌ `create_vm_with_disk`
