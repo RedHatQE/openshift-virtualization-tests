@@ -11,6 +11,7 @@ pytestmark = [
         "flat_l2_port",
     ),
     pytest.mark.ipv4,
+    pytest.mark.single_nic,
 ]
 
 

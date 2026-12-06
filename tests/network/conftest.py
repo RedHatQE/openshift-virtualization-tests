@@ -162,10 +162,16 @@ def network_sanity(
     collected_tests = request.session.items
 
     def _verify_multi_nic(_request):
-        marker_args = _request.config.getoption("-m")
+        network_tests = [
+            test
+            for test in collected_tests
+            if test.get_closest_marker("network")
+            and not test.get_closest_marker("deprecated_api")
+            and not test.get_closest_marker("post_test_alerts")
+        ]
         # TODO: add multi_nic marker to tests that require multiple NICs
-        if marker_args and "single_nic" in marker_args and "not single_nic" not in marker_args:
-            LOGGER.info("Running only single-NIC network cases, no need to verify multi NIC support")
+        if network_tests and all(test.get_closest_marker("single_nic") for test in network_tests):
+            LOGGER.info("All collected network tests are single-NIC, no need to verify multi NIC support")
             return
 
         # TODO: network tests should be marked with multi_nic to allow explicit checks based on markers

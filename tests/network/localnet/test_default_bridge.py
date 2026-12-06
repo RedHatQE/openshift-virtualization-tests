@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from libs.net.traffic_generator import TcpServer, VMTcpClient
     from libs.vm.vm import BaseVirtualMachine
 
+pytestmark = pytest.mark.vlan
+
 
 @pytest.mark.gating
 @pytest.mark.single_nic

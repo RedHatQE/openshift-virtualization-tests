@@ -132,7 +132,7 @@ reviews:
         `dpdk`, `swap`, `cpu_manager`, `numa`, `hugepages`, `jumbo_frame`, `rwx_default_storage`,
         `descheduler`, `high_resource_vm`.
 
-        Exempt (do NOT require `special_infra`): `single_nic`, `remote_cluster`, `mixed_os_nodes`,
+        Exempt (do NOT require `special_infra`): `single_nic`, `vlan`, `remote_cluster`, `mixed_os_nodes`,
         `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`, `service_mesh`, `nmstate`).
 
         ## Quarantine mechanism matching

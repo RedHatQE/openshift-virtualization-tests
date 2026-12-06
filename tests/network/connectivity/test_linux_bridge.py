@@ -10,6 +10,7 @@ from tests.network.utils import assert_no_ping
 from utilities.network import assert_ping_successful
 
 
+@pytest.mark.vlan
 class TestConnectivityLinuxBridge:
     @pytest.mark.gating
     @pytest.mark.post_upgrade

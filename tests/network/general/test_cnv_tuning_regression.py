@@ -54,6 +54,7 @@ def cnv_tuning_vm(unprivileged_client, worker_node1, linux_bridge_nad, linux_bri
 
 
 @pytest.mark.ipv4
+@pytest.mark.single_nic
 @pytest.mark.s390x
 def test_vm_cnv_tuning_regression(cnv_tuning_vm):
     """

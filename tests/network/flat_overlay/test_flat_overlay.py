@@ -14,6 +14,7 @@ pytestmark = [
         "multi_network_policy_enabled",
     ),
     pytest.mark.ipv4,
+    pytest.mark.single_nic,
 ]
 
 
