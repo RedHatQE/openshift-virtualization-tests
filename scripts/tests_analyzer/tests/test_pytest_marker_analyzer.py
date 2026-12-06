@@ -61,6 +61,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _fetch_old_file_source,
     _file_uses_runtime_docstrings,
     _format_repo_relative_path,
+    _get_diff_content,
     _get_modified_function_names,
     _has_structural_module_level_change,
     _infer_file_status_from_diff,
@@ -79,6 +80,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _read_pinned_repo_file_with_status,
     _resolve_local_head_sha,
     _resolve_visitor_symbol_imports,
+    _scope_entry_depends_on_items,
     _statement_skeleton,
     _unchanged_import_binding_names,
     get_pr_file_diff,
@@ -4964,13 +4966,14 @@ class TestFetchOldFileSourceRevision:
     def test_local_mode_reads_the_merge_base(self, tmp_path: Path) -> None:
         """``git diff main...HEAD`` is relative to the merge base, not to main's tip."""
         file_path = tmp_path / "module.py"
-        file_path.write_text("def helper():\n    return True\n")
+        file_path.write_text(data="def helper():\n    return True\n", encoding="utf-8")
         merge_base_result = MagicMock(returncode=0, stdout="mergebasesha\n", stderr="")
         show_result = MagicMock(returncode=0, stdout="def helper():\n    return False\n", stderr="")
+        ls_tree_result = MagicMock(returncode=0, stdout="100644 blob abcdef1234567890\tmodule.py\n", stderr="")
 
         with patch(
             target="scripts.tests_analyzer.pytest_marker_analyzer.subprocess.run",
-            side_effect=[merge_base_result, show_result],
+            side_effect=[merge_base_result, show_result, ls_tree_result],
         ) as run_mock:
             content = _fetch_old_file_source(
                 file_path=file_path,
@@ -4984,7 +4987,8 @@ class TestFetchOldFileSourceRevision:
         assert commands == [
             ["git", "merge-base", "main", "HEAD"],
             ["git", "show", "mergebasesha:module.py"],
-        ], f"the file must be read from the merge base, not from main: {commands}"
+            ["git", "ls-tree", "mergebasesha", "--", "module.py"],
+        ], f"the file must be read from the merge base and verified as a regular blob, not from main: {commands}"
 
     def test_local_mode_unresolvable_merge_base_is_conservative(self, tmp_path: Path) -> None:
         """Without a merge base the old content is unknown, so nothing is attributed."""
@@ -5012,6 +5016,7 @@ class TestFetchOldFileSourceRevision:
         file_path.write_text("def helper():\n    return True\n")
         compare_response = self._json_response({"merge_base_commit": {"sha": "mergebasesha"}})
         contents_response = self._json_response({
+            "type": "file",
             "encoding": "base64",
             "content": base64.b64encode(b"def helper():\n    return False\n").decode(),
         })
@@ -5041,21 +5046,23 @@ class TestFetchOldFileSourceRevision:
     def test_merge_base_is_resolved_once_per_run(self, tmp_path: Path) -> None:
         """The merge base is a property of the run, so it is resolved once."""
         file_path = tmp_path / "module.py"
-        file_path.write_text("def helper():\n    return True\n")
+        file_path.write_text(data="def helper():\n    return True\n", encoding="utf-8")
         merge_base_result = MagicMock(returncode=0, stdout="mergebasesha\n", stderr="")
         show_result = MagicMock(returncode=0, stdout="def helper():\n    return False\n", stderr="")
+        ls_tree_result = MagicMock(returncode=0, stdout="100644 blob abcdef1234567890\tmodule.py\n", stderr="")
 
         with patch(
             target="scripts.tests_analyzer.pytest_marker_analyzer.subprocess.run",
-            side_effect=[merge_base_result, show_result, show_result],
+            side_effect=[merge_base_result, show_result, ls_tree_result, show_result, ls_tree_result],
         ) as run_mock:
             for _ in range(2):
-                _fetch_old_file_source(
+                content = _fetch_old_file_source(
                     file_path=file_path,
                     base_branch="main",
                     repo_root=tmp_path,
                     github_pr_info=None,
                 )
+                assert content == "def helper():\n    return False\n", "the base content must be returned on each read"
 
         merge_base_calls = [call for call in run_mock.call_args_list if call.args[0][1] == "merge-base"]
         assert len(merge_base_calls) == 1, f"the merge base must be resolved once per run: {merge_base_calls}"
@@ -7192,6 +7199,51 @@ class TestImportContinuationSafety:
             )
         assert result is not None, "Closing paren should not trigger file-level fallback"
 
+    def test_closing_paren_is_safe_when_function_also_changes(self, tmp_path: Path) -> None:
+        """Closing parenthesis line is classified cleanly even when AST fast path is bypassed by a func() edit."""
+        old_source = "from os.path import (join,)\n\ndef func():\n    return 1\n"
+        new_source = "from os.path import (\n    join,\n)\n\ndef func():\n    return 2\n"
+        diff = "".join(
+            difflib.unified_diff(
+                a=old_source.splitlines(keepends=True),
+                b=new_source.splitlines(keepends=True),
+                fromfile="a/utils.py",
+                tofile="b/utils.py",
+                n=3,
+            )
+        )
+        assert "\n+)\n" in diff, f"expected standalone closing paren as an added diff line, got:\n{diff}"
+        source_file = tmp_path / "utils.py"
+        source_file.write_text(data=new_source, encoding="utf-8")
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=diff,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=old_source,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=new_source,
+            ),
+        ):
+            classification = _extract_modified_symbols(
+                file_path=source_file,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+            )
+
+        assert classification is not None, (
+            "Closing paren alongside a behavioral func() edit must not trigger file-level fallback"
+        )
+        assert classification.modified_symbols == {"func"}, (
+            f"expected only func in modified_symbols when closing paren is added, got {classification.modified_symbols}"
+        )
+
 
 class TestParseDiffForFunctionsContextReset:
     """Tests that _parse_diff_for_functions resets context on new function definitions."""
@@ -8993,16 +9045,22 @@ class TestCrossModuleRuntimeDocstrings:
         argnames=("run_results", "expected_commands", "expected_uses_docstrings"),
         argvalues=[
             pytest.param(
-                [(True, "def helper() -> int:\n    return 1\n", "")],
-                [["git", "show", "headsha:dep.py"]],
+                {
+                    "show": (True, "def helper() -> int:\n    return 1\n", ""),
+                    "ls-tree": (True, "100644 blob abcdef1234567890\tdep.py\n", ""),
+                },
+                [
+                    ["git", "show", "headsha:dep.py"],
+                    ["git", "ls-tree", "headsha", "--", "dep.py"],
+                ],
                 False,
                 id="git-show-plain-source",
             ),
             pytest.param(
-                [
-                    (False, "", "fatal: path 'dep.py' does not exist in 'headsha'"),
-                    (True, "", ""),
-                ],
+                {
+                    "show": (False, "", "fatal: path 'dep.py' does not exist in 'headsha'"),
+                    "cat-file": (True, "", ""),
+                },
                 [
                     ["git", "show", "headsha:dep.py"],
                     ["git", "cat-file", "-e", "headsha^{commit}"],
@@ -9011,10 +9069,10 @@ class TestCrossModuleRuntimeDocstrings:
                 id="git-missing-path-returns-false",
             ),
             pytest.param(
-                [
-                    (False, "", "fatal: path 'dep.py' does not exist in 'headsha'"),
-                    (False, "", ""),
-                ],
+                {
+                    "show": (False, "", "fatal: path 'dep.py' does not exist in 'headsha'"),
+                    "cat-file": (False, "", ""),
+                },
                 [
                     ["git", "show", "headsha:dep.py"],
                     ["git", "cat-file", "-e", "headsha^{commit}"],
@@ -9023,7 +9081,9 @@ class TestCrossModuleRuntimeDocstrings:
                 id="git-missing-path-with-missing-commit-fails-closed",
             ),
             pytest.param(
-                [(False, "", "fatal: bad object headsha\n")],
+                {
+                    "show": (False, "", "fatal: bad object headsha\n"),
+                },
                 [["git", "show", "headsha:dep.py"]],
                 True,
                 id="git-unexpected-error-fails-closed",
@@ -9033,7 +9093,7 @@ class TestCrossModuleRuntimeDocstrings:
     def test_file_uses_runtime_docstrings_checkout_mode_uses_git_show(
         self,
         tmp_path: Path,
-        run_results: list[tuple[bool, str, str]],
+        run_results: dict[str, tuple[bool, str, str]],
         expected_commands: list[list[str]],
         expected_uses_docstrings: bool,
     ) -> None:
@@ -9041,10 +9101,15 @@ class TestCrossModuleRuntimeDocstrings:
         target_file = tmp_path / "dep.py"
         cache: dict[Path, bool] = {}
 
+        def dispatch_git_command(command: list[str], **_kwargs: object) -> tuple[bool, str, str]:
+            subcommand = command[1]
+            assert subcommand in run_results, f"unexpected git subcommand {subcommand!r} in {command}"
+            return run_results[subcommand]
+
         with (
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
-                side_effect=run_results,
+                side_effect=dispatch_git_command,
             ) as run_cmd_mock,
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_file_at_ref_with_status",
@@ -17478,7 +17543,7 @@ class TestOpaqueImportAndPlainImportRegressions:
     """Targeted regression tests for opaque import resolution, conftest pathways, and plain-import bindings."""
 
     def test_resolve_visitor_symbol_imports_submodule_opaque_and_path_disjointness(self, tmp_path: Path) -> None:
-        """Submodule ``from pkg import submod`` resolves opaquely and shares no ``Path`` with ``symbol_imports``."""
+        """Submodule ``from pkg import submod`` puts both submodule and parent package in ``opaque_deps`` with Path disjointness."""
         pkg_dir = tmp_path / "pkg"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         pkg_init_path = pkg_dir / "__init__.py"
@@ -17508,13 +17573,21 @@ class TestOpaqueImportAndPlainImportRegressions:
         assert submod_path not in symbol_imports, (
             f"submodule {submod_path} must not appear in symbol_imports, got {symbol_imports}"
         )
+        assert pkg_init_path in opaque_deps, (
+            f"expected parent package {pkg_init_path} in opaque_deps for 'from pkg import pkg_fn, submod', "
+            f"got {opaque_deps}"
+        )
+        assert pkg_init_path not in symbol_imports, (
+            f"parent package {pkg_init_path} imported alongside submodule must not appear in symbol_imports, "
+            f"got {symbol_imports}"
+        )
         assert mod_path in opaque_deps, f"expected {mod_path} in opaque_deps via 'import sub.mod', got {opaque_deps}"
         assert mod_path not in symbol_imports, (
             f"path {mod_path} imported both explicitly and opaquely must be excluded from symbol_imports, "
             f"got {symbol_imports}"
         )
-        assert symbol_imports == {pkg_init_path: {"pkg_fn", "submod"}}, (
-            f"expected both pkg_fn and submod under {pkg_init_path} because package exports shadow submodules, "
+        assert symbol_imports == {}, (
+            f"expected empty symbol_imports because both {pkg_init_path} and {mod_path} are in opaque_deps, "
             f"got {symbol_imports}"
         )
         assert set(symbol_imports).isdisjoint(opaque_deps), (
@@ -17754,15 +17827,32 @@ class TestOpaqueImportAndPlainImportRegressions:
 class TestCodeRabbitRound6Regressions:
     """Regression tests for CodeRabbit round-6 production fixes (#5-#14)."""
 
+    @pytest.mark.parametrize(
+        argnames=("head_pkg_init_source", "edited_symbol"),
+        argvalues=[
+            pytest.param(
+                'MODE = "v1"\n\ndef settings() -> str:\n    return "v2"\n',
+                "settings",
+                id="edit-shadowing-settings-export",
+            ),
+            pytest.param(
+                'MODE = "v2"\n\ndef settings() -> str:\n    return "v1"\n',
+                "MODE",
+                id="edit-package-initializer-mode",
+            ),
+        ],
+    )
     def test_package_export_shadowing_submodule_flags_test_while_keeping_submodule_opaque(
         self,
         git_repo: Path,
+        head_pkg_init_source: str,
+        edited_symbol: str,
     ) -> None:
-        """Editing pkg/__init__.py::settings flags 'from pkg import settings' even when pkg/settings.py exists."""
+        """Editing pkg/__init__.py::settings or pkg/__init__.py::MODE flags 'from pkg import settings' via opaque pkg."""
         base_paths = commit_repo_files(
             repo_path=git_repo,
             files={
-                "pkg/__init__.py": 'def settings() -> str:\n    return "v1"\n',
+                "pkg/__init__.py": 'MODE = "v1"\n\ndef settings() -> str:\n    return "v1"\n',
                 "pkg/settings.py": 'def sub_helper() -> str:\n    return "sub"\n',
                 "tests/test_pkg_settings.py": (
                     "import pytest\n"
@@ -17776,8 +17866,8 @@ class TestCodeRabbitRound6Regressions:
         )
         feature_paths = create_feature_commit(
             repo_path=git_repo,
-            files={"pkg/__init__.py": 'def settings() -> str:\n    return "v2"\n'},
-            message="update pkg settings export",
+            files={"pkg/__init__.py": head_pkg_init_source},
+            message=f"update pkg {edited_symbol}",
         )
         pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
         pkg_settings_path = base_paths["pkg/settings.py"].resolve()
@@ -17786,8 +17876,11 @@ class TestCodeRabbitRound6Regressions:
         visitor = ImportVisitor()
         visitor.visit(node=ast.parse(source=test_path.read_text(encoding="utf-8")))
         symbol_imports, opaque_deps = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=git_repo.resolve())
-        assert symbol_imports == {pkg_init_path: {"settings"}}, (
-            f"expected settings retained under {pkg_init_path}, got {symbol_imports}"
+        assert symbol_imports == {}, (
+            f"expected empty symbol_imports when {pkg_init_path} is opaque alongside submodule, got {symbol_imports}"
+        )
+        assert pkg_init_path in opaque_deps, (
+            f"expected parent package {pkg_init_path} in opaque_deps alongside submodule, got {opaque_deps}"
         )
         assert pkg_settings_path in opaque_deps, (
             f"expected submodule {pkg_settings_path} retained in opaque_deps, got {opaque_deps}"
@@ -17807,7 +17900,8 @@ class TestCodeRabbitRound6Regressions:
         impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
         affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
         assert impact.should_run_tests is True, (
-            f"modifying pkg/__init__.py::settings must flag test importing 'from pkg import settings', got {impact}"
+            f"modifying pkg/__init__.py::{edited_symbol} must flag test importing 'from pkg import settings', "
+            f"got {impact}"
         )
         assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
 
@@ -17815,7 +17909,7 @@ class TestCodeRabbitRound6Regressions:
         self,
         tmp_path: Path,
     ) -> None:
-        """PR retargeting with unchanged head SHA retries and passes verified pr_base_ref to _fetch_merge_base_sha."""
+        """PR retargeting with unchanged head SHA retries, discards stale patch, and passes verified pr_base_ref."""
         utils_file = tmp_path / "utils.py"
         utils_file.write_text(data="def helper() -> int:\n    return 2\n", encoding="utf-8")
         test_file = tmp_path / "tests" / "test_sample.py"
@@ -17839,7 +17933,8 @@ class TestCodeRabbitRound6Regressions:
                 symbol_imports={utils_file.resolve(): {"helper"}},
             )
         }
-        pr_patch = "@@ -1,2 +1,2 @@\n def helper() -> int:\n-    return 1\n+    return 2\n"
+        stale_first_patch = "@@ -1,2 +1,2 @@\n def stale_unused() -> int:\n-    return 9\n+    return 10\n"
+        retry_patch = "@@ -1,2 +1,2 @@\n def helper() -> int:\n-    return 1\n+    return 2\n"
 
         with (
             patch(
@@ -17848,8 +17943,15 @@ class TestCodeRabbitRound6Regressions:
             ) as fetch_shas_mock,
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
-                return_value=({"utils.py": pr_patch}, {"utils.py": "modified"}),
-            ),
+                side_effect=[
+                    ({"utils.py": stale_first_patch}, {"utils.py": "modified"}),
+                    ({"utils.py": retry_patch}, {"utils.py": "modified"}),
+                ],
+            ) as prefetch_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._extract_modified_symbols",
+                wraps=_extract_modified_symbols,
+            ) as extract_mock,
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_merge_base_sha",
                 return_value="merge-base-new",
@@ -17868,6 +17970,16 @@ class TestCodeRabbitRound6Regressions:
         assert fetch_shas_mock.call_count == 3, (
             f"base SHA drift with unchanged head SHA must trigger one retry (3 SHA fetches), "
             f"got {fetch_shas_mock.call_count}"
+        )
+        assert prefetch_mock.call_count == 2, (
+            f"expected _prefetch_pr_diffs called twice (rejected attempt + verified retry), "
+            f"got {prefetch_mock.call_count}"
+        )
+        assert extract_mock.call_count == 1, (
+            f"expected classifier _extract_modified_symbols called once on retry patch, got {extract_mock.call_count}"
+        )
+        assert extract_mock.call_args.kwargs["pr_diffs_cache"] == {"utils.py": retry_patch}, (
+            f"classifier must receive only the accepted retry patch, got {extract_mock.call_args.kwargs['pr_diffs_cache']}"
         )
         assert merge_base_mock.call_count == 1, (
             f"expected _fetch_merge_base_sha called once with verified base SHA, got {merge_base_mock.call_count}"
@@ -17924,11 +18036,11 @@ class TestCodeRabbitRound6Regressions:
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
                 side_effect=[("same-head", "base-1"), ("same-head", "base-2"), ("same-head", "base-3")],
-            ),
+            ) as fetch_shas_mock,
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._prefetch_pr_diffs",
                 return_value=({"utils.py": "@@ -1 +1 @@\n-old\n+new\n"}, {"utils.py": "modified"}),
-            ),
+            ) as prefetch_mock,
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._extract_modified_symbols",
                 side_effect=AssertionError("_extract_modified_symbols must not run when PR base SHA drift persists"),
@@ -17936,6 +18048,13 @@ class TestCodeRabbitRound6Regressions:
         ):
             impact = analyzer.analyze_impact(changed_files=[utils_file])
 
+        assert fetch_shas_mock.call_count == 3, (
+            f"persistent PR base SHA drift must consume all 3 SHA observations, got {fetch_shas_mock.call_count}"
+        )
+        assert prefetch_mock.call_count == 2, (
+            f"persistent PR base SHA drift must run _prefetch_pr_diffs twice before failing closed, "
+            f"got {prefetch_mock.call_count}"
+        )
         affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
         assert impact.should_run_tests is True, (
             f"persistent PR base SHA drift must fail closed and run tests, got {impact}"
@@ -18186,6 +18305,7 @@ class TestCodeRabbitRound6Regressions:
             modified_symbols_cache={changed_file: classification},
             fixtures_dict=fixtures_dict,
             repo_root=tmp_path,
+            fallback_if_unresolved=False,
         )
 
         assert is_affected is True, (
@@ -18232,6 +18352,7 @@ class TestCodeRabbitRound6Regressions:
             modified_symbols_cache={utility_file: classification},
             fixtures_dict={},
             repo_root=tmp_path,
+            fallback_if_unresolved=False,
         )
 
         assert is_affected is True, (
@@ -18741,4 +18862,763 @@ class TestCodeRabbitRound6Regressions:
         )
         assert cached_pinned_status == (None, True), (
             f"expected _read_pinned_repo_file_with_status to read cached (None, True), got {cached_pinned_status!r}"
+        )
+
+
+class TestCodeRabbitRound7Regressions:
+    """Regression tests for CodeRabbit round-7 production fixes (#3-#8)."""
+
+    def test_submodule_import_flags_test_when_parent_package_mode_changes(self, git_repo: Path) -> None:
+        """``from pkg import submod`` where ``pkg/submod.py`` imports ``MODE`` flags test when ``pkg/__init__.py::MODE`` changes."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": 'MODE = "v1"\n',
+                "pkg/submod.py": "from pkg import MODE\n\ndef read_mode() -> str:\n    return MODE\n",
+                "tests/test_submod.py": (
+                    "import pytest\n"
+                    "from pkg import submod\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_submod() -> None:\n"
+                    '    assert submod.read_mode() == "v1"\n'
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/__init__.py": 'MODE = "v2"\n'},
+            message="update pkg MODE",
+        )
+        pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
+        pkg_submod_path = base_paths["pkg/submod.py"].resolve()
+        test_path = base_paths["tests/test_submod.py"].resolve()
+
+        visitor = ImportVisitor()
+        visitor.visit(node=ast.parse(source=test_path.read_text(encoding="utf-8")))
+        symbol_imports, opaque_deps = _resolve_visitor_symbol_imports(visitor=visitor, repo_root=git_repo.resolve())
+        assert symbol_imports == {}, f"expected empty symbol_imports for submodule import, got {symbol_imports}"
+        assert {pkg_init_path, pkg_submod_path} <= opaque_deps, (
+            f"expected both parent package and submodule in opaque_deps, got {opaque_deps}"
+        )
+
+        node_id = "tests/test_submod.py::test_submod"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_submod",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"editing MODE in pkg/__init__.py must flag test importing 'from pkg import submod', got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames="backend",
+        argvalues=[
+            pytest.param("git", id="git-ls-tree-symlink-mode"),
+            pytest.param("github-api", id="github-contents-api-symlink-type"),
+            pytest.param("disk", id="disk-path-symlink"),
+        ],
+    )
+    def test_pinned_symlink_rejected_and_conftest_pathway_fails_closed(
+        self,
+        tmp_path: Path,
+        backend: str,
+    ) -> None:
+        """Symlinks across git, GitHub Contents API, and disk return (None, False) and fail closed as unreadable intermediate."""
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(
+            data="from changed import untouched\nfrom intermediate import helper\n",
+            encoding="utf-8",
+        )
+        changed_file = tmp_path / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef untouched() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(data="def test_sample() -> None:\n    assert True\n", encoding="utf-8")
+
+        target_file = tmp_path / "target_module.py"
+        target_file.write_text(data="def helper() -> int:\n    return 1\n", encoding="utf-8")
+        intermediate_path = tmp_path / "intermediate.py"
+        if backend == "disk":
+            intermediate_path.symlink_to(target_file)
+        else:
+            intermediate_path.write_text(data="def helper() -> int:\n    return 1\n", encoding="utf-8")
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures=set(),
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        conftest_symbol_imports: dict[Path, dict[Path, set[str]]] = {
+            conftest_path: {changed_file: {"untouched"}, intermediate_path: {"helper"}},
+        }
+
+        if backend == "git":
+
+            def dispatch_git_symlink(command: list[str], **_kwargs: object) -> tuple[bool, str, str]:
+                subcommand = command[1]
+                if subcommand == "show":
+                    return True, "target_module.py", ""
+                if subcommand == "ls-tree":
+                    return True, "120000 blob abcdef1234567890\tintermediate.py\n", ""
+                raise AssertionError(f"unexpected git subcommand {subcommand!r} in {command}")
+
+            with patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                side_effect=dispatch_git_symlink,
+            ):
+                pinned_status = _read_pinned_repo_file_with_status(
+                    file_path=intermediate_path,
+                    repo_root=tmp_path,
+                    local_head_ref="deadbeef",
+                )
+                is_affected, matching_deps = _check_conftest_pathway(
+                    changed_file=changed_file,
+                    marked_test=marked_test,
+                    conftest_symbol_imports=conftest_symbol_imports,
+                    conftest_opaque_deps={},
+                    modified_symbols_cache={changed_file: classification},
+                    fixtures_dict={},
+                    repo_root=tmp_path,
+                    local_head_ref="deadbeef",
+                    fallback_if_unresolved=False,
+                )
+        elif backend == "github-api":
+            symlink_payload = {
+                "type": "symlink",
+                "target": "target_module.py",
+                "encoding": "base64",
+                "content": base64.b64encode(b"target_module.py").decode(),
+            }
+            github_pr_info = {"repo": "owner/repo", "pr_number": 7, "token": "token"}
+
+            def build_symlink_response(*_args: object, **_kwargs: object) -> MagicMock:
+                response = MagicMock()
+                response.__enter__.return_value = response
+                response.read.return_value = json.dumps(symlink_payload).encode()
+                return response
+
+            with patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                side_effect=build_symlink_response,
+            ):
+                pinned_status = _read_pinned_repo_file_with_status(
+                    file_path=intermediate_path,
+                    repo_root=tmp_path,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref="headsha",
+                    is_checkout=False,
+                )
+                is_affected, matching_deps = _check_conftest_pathway(
+                    changed_file=changed_file,
+                    marked_test=marked_test,
+                    conftest_symbol_imports=conftest_symbol_imports,
+                    conftest_opaque_deps={},
+                    modified_symbols_cache={changed_file: classification},
+                    fixtures_dict={},
+                    repo_root=tmp_path,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref="headsha",
+                    is_checkout=False,
+                    fallback_if_unresolved=False,
+                )
+        else:
+            pinned_status = _read_pinned_repo_file_with_status(
+                file_path=intermediate_path,
+                repo_root=tmp_path,
+            )
+            is_affected, matching_deps = _check_conftest_pathway(
+                changed_file=changed_file,
+                marked_test=marked_test,
+                conftest_symbol_imports=conftest_symbol_imports,
+                conftest_opaque_deps={},
+                modified_symbols_cache={changed_file: classification},
+                fixtures_dict={},
+                repo_root=tmp_path,
+                fallback_if_unresolved=False,
+            )
+
+        assert pinned_status == (None, False), (
+            f"expected (None, False) when rejecting {backend} symlink, got {pinned_status!r}"
+        )
+        assert is_affected is True, (
+            f"{backend} symlink intermediate must fail closed in _check_conftest_pathway, "
+            f"got is_affected={is_affected} matching_deps={matching_deps}"
+        )
+        assert any("unreadable intermediate" in dep for dep in matching_deps), (
+            f"expected 'unreadable intermediate' for {backend} symlink, got {matching_deps}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="pr_diffs_cache",
+        argvalues=[
+            pytest.param({}, id="empty-snapshot-cache"),
+            pytest.param({"other.py": "@@ -1 +1 @@\n-old\n+new\n"}, id="cache-missing-target-path"),
+        ],
+    )
+    def test_pr_diffs_cache_miss_returns_none_without_live_diff_fallback(
+        self,
+        tmp_path: Path,
+        pr_diffs_cache: dict[str, str],
+    ) -> None:
+        """Non-None pr_diffs_cache missing target path returns None without calling get_pr_file_diff or git diff."""
+        target_file = tmp_path / "utils.py"
+        target_file.write_text(data="def helper() -> int:\n    return 1\n", encoding="utf-8")
+        github_pr_info = {"repo": "owner/repo", "pr_number": 7, "token": "token"}
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_file_diff",
+                return_value="@@ -1 +1 @@\n-old\n+new\n",
+            ) as get_pr_diff_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                return_value=(True, "@@ -1 +1 @@\n-old\n+new\n", ""),
+            ) as run_command_mock,
+        ):
+            diff_content = _get_diff_content(
+                file_path=target_file,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_diffs_cache=pr_diffs_cache,
+                pr_head_ref="headsha",
+            )
+            modified_functions = _get_modified_function_names(
+                file_path=target_file,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=github_pr_info,
+                pr_diffs_cache=pr_diffs_cache,
+                is_checkout=True,
+                pr_head_ref="headsha",
+            )
+
+        assert diff_content is None, (
+            f"expected _get_diff_content to return None on pr_diffs_cache miss, got {diff_content!r}"
+        )
+        assert modified_functions is None, (
+            f"expected _get_modified_function_names to return None on pr_diffs_cache miss, got {modified_functions!r}"
+        )
+        get_pr_diff_mock.assert_not_called()
+        run_command_mock.assert_not_called()
+
+    def test_deleted_dotted_pytest_plugin_with_remaining_data_dir_records_unresolved_and_flags_scope(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Deleting plugins/status.py while plugins/status/data.txt exists records unresolved module and flags conftest scope."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "tests/conftest.py": 'pytest_plugins = ["plugins.status"]\n',
+                "plugins/__init__.py": "",
+                "plugins/status.py": (
+                    "import pytest\n\n@pytest.fixture()\ndef status_fixture() -> int:\n    return 1\n"
+                ),
+                "plugins/status/data.txt": "keep directory present after status.py removal\n",
+                "tests/test_in_scope.py": "def test_in_scope() -> None:\n    assert True\n",
+                "other/test_out_of_scope.py": "def test_out_of_scope() -> None:\n    assert True\n",
+            },
+            message="base",
+        )
+        removed_plugin_path = remove_repo_file_on_branch(
+            repo_path=git_repo,
+            relative_path="plugins/status.py",
+            message="remove plugins/status.py",
+        )
+        assert (git_repo / "plugins" / "status" / "data.txt").is_file(), (
+            "plugins/status/data.txt must remain on disk so plugins/status/ directory still exists"
+        )
+
+        unresolved_modules: set[str] = set()
+        resolved_plugin_paths = _discover_static_pytest_plugin_paths(
+            conftest_path=base_paths["tests/conftest.py"].resolve(),
+            repo_root=git_repo.resolve(),
+            unresolved_modules_out=unresolved_modules,
+        )
+        assert resolved_plugin_paths == set(), (
+            f"expected empty resolved_plugin_paths when plugins/status.py is deleted and no __init__.py exists, "
+            f"got {resolved_plugin_paths}"
+        )
+        assert unresolved_modules == {"plugins.status"}, (
+            f"expected unresolved_modules={{'plugins.status'}}, got {unresolved_modules}"
+        )
+
+        in_scope_node = "tests/test_in_scope.py::test_in_scope"
+        out_of_scope_node = "other/test_out_of_scope.py::test_out_of_scope"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            in_scope_node: MarkedTest(
+                file_path=base_paths["tests/test_in_scope.py"].resolve(),
+                test_name="test_in_scope",
+                node_id=in_scope_node,
+            ),
+            out_of_scope_node: MarkedTest(
+                file_path=base_paths["other/test_out_of_scope.py"].resolve(),
+                test_name="test_out_of_scope",
+                node_id=out_of_scope_node,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[removed_plugin_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"removing plugins/status.py referenced by tests/conftest.py must flag tests in scope, got {impact}"
+        )
+        assert affected_node_ids == {in_scope_node}, (
+            f"expected only declaring conftest scope ({in_scope_node}) flagged, got {affected_node_ids}"
+        )
+
+    def test_assigned_and_opaque_pytest_hook_bindings_traverse_and_fail_closed(self, git_repo: Path) -> None:
+        """``pytest_configure = configure`` traverses to ``configure`` and opaque hook bindings fail closed unless cleared."""
+        alias_tree = ast.parse(
+            source=textwrap.dedent("""\
+                def configure(config: object) -> int:
+                    return 1
+
+
+                def unrelated() -> int:
+                    return 2
+
+
+                pytest_configure = configure
+            """)
+        )
+        assert (
+            _scope_entry_depends_on_items(
+                ancestor_trees=[],
+                local_trees=[alias_tree],
+                modified_fixtures=set(),
+                modified_functions={"configure"},
+            )
+            is True
+        ), "editing configure() must traverse pytest_configure -> configure via _scope_entry_depends_on_items"
+        assert (
+            _scope_entry_depends_on_items(
+                ancestor_trees=[],
+                local_trees=[alias_tree],
+                modified_fixtures=set(),
+                modified_functions={"unrelated"},
+            )
+            is False
+        ), "editing unrelated() must not trigger pytest_configure = configure dependency"
+
+        opaque_hook_tree = ast.parse(
+            source=textwrap.dedent("""\
+                def make_hook() -> object:
+                    return lambda config: None
+
+
+                def unrelated() -> int:
+                    return 2
+
+
+                pytest_configure = make_hook()
+            """)
+        )
+        assert (
+            _scope_entry_depends_on_items(
+                ancestor_trees=[],
+                local_trees=[opaque_hook_tree],
+                modified_fixtures=set(),
+                modified_functions={"unrelated"},
+            )
+            is True
+        ), "opaque hook binding pytest_configure = make_hook() must fail closed"
+
+        overwritten_hook_tree = ast.parse(
+            source=textwrap.dedent("""\
+                def make_hook() -> object:
+                    return lambda config: None
+
+
+                def clean_hook(config: object) -> int:
+                    return 1
+
+
+                def unrelated() -> int:
+                    return 2
+
+
+                pytest_configure = make_hook()
+                pytest_configure = clean_hook
+            """)
+        )
+        assert (
+            _scope_entry_depends_on_items(
+                ancestor_trees=[],
+                local_trees=[overwritten_hook_tree],
+                modified_fixtures=set(),
+                modified_functions={"unrelated"},
+            )
+            is False
+        ), "unconditionally overwritten opaque hook binding must not fail closed for unrelated edit"
+        assert (
+            _scope_entry_depends_on_items(
+                ancestor_trees=[],
+                local_trees=[overwritten_hook_tree],
+                modified_fixtures=set(),
+                modified_functions={"clean_hook"},
+            )
+            is True
+        ), "unconditionally overwritten hook binding must still traverse to clean_hook"
+
+        deleted_hook_tree = ast.parse(
+            source=textwrap.dedent("""\
+                def make_hook() -> object:
+                    return lambda config: None
+
+
+                def unrelated() -> int:
+                    return 2
+
+
+                pytest_configure = make_hook()
+                del pytest_configure
+            """)
+        )
+        assert (
+            _scope_entry_depends_on_items(
+                ancestor_trees=[],
+                local_trees=[deleted_hook_tree],
+                modified_fixtures=set(),
+                modified_functions={"unrelated"},
+            )
+            is False
+        ), "unconditionally deleted opaque hook binding must not fail closed"
+
+        base_conftest = textwrap.dedent("""\
+            def configure(config: object) -> int:
+                return 1
+
+
+            pytest_configure = configure
+        """)
+        head_conftest = textwrap.dedent("""\
+            def configure(config: object) -> int:
+                return 2
+
+
+            pytest_configure = configure
+        """)
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "tests/conftest.py": base_conftest,
+                "tests/test_fixtureless.py": "def test_fixtureless() -> None:\n    assert True\n",
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"tests/conftest.py": head_conftest},
+            message="edit configure body referenced by pytest_configure alias",
+        )
+        conftest_path = feature_paths["tests/conftest.py"].resolve()
+
+        modified_items = _extract_modified_items_from_conftest(
+            changed_file=conftest_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert modified_items == (None, None), (
+            f"editing configure() bound via pytest_configure = configure must return (None, None), got {modified_items}"
+        )
+
+        node_id = "tests/test_fixtureless.py::test_fixtureless"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_fixtureless.py"].resolve(),
+                test_name="test_fixtureless",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[conftest_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"editing configure() aliased to pytest_configure must flag fixtureless tests in scope, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    def test_intra_class_call_graph_tracks_custom_receiver_but_excludes_staticmethod(self) -> None:
+        """Custom receiver ``instance`` tracks ``@property value -> read`` while ``@staticmethod helper(instance)`` does not."""
+        module_tree = ast.parse(
+            source=textwrap.dedent("""\
+                import builtins
+
+
+                class Reader:
+                    @property
+                    def value(self) -> int:
+                        return 1
+
+                    def read(instance) -> int:
+                        return instance.value
+
+                    @staticmethod
+                    def helper(instance) -> int:
+                        return instance.value
+
+                    @builtins.staticmethod
+                    def builtin_helper(instance) -> int:
+                        return instance.value
+            """)
+        )
+        class_node = module_tree.body[1]
+        assert isinstance(class_node, ast.ClassDef), f"expected ClassDef node, got {type(class_node).__name__}"
+
+        call_graph = _build_intra_class_call_graph(class_node=class_node)
+        assert call_graph["read"] == {"value"}, (
+            f"custom receiver 'instance' in read(instance) must track @property value, got {call_graph}"
+        )
+        assert call_graph["helper"] == set(), (
+            f"@staticmethod helper(instance) must not treat 'instance' as class receiver, got {call_graph}"
+        )
+        assert call_graph["builtin_helper"] == set(), (
+            f"@builtins.staticmethod builtin_helper(instance) must not treat 'instance' as class receiver, "
+            f"got {call_graph}"
+        )
+
+        expanded_members = _expand_modified_members_transitively(
+            directly_modified={"value"},
+            internal_calls=call_graph,
+        )
+        assert expanded_members == {"value", "read"}, (
+            f"modifying @property value must propagate to read(instance) only, not staticmethods: {expanded_members}"
+        )
+
+    def test_read_pinned_repo_file_disk_symlinked_dir_and_escape(self, tmp_path: Path) -> None:
+        """Disk pinned reads reject symlinked intermediate dirs and repo escapes while confirming missing regular paths."""
+        repo_root = tmp_path / "repo"
+        repo_root.mkdir()
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        outside_init = outside_dir / "__init__.py"
+        outside_init.write_text(data="OUTSIDE_SENTINEL = True\n", encoding="utf-8")
+
+        symlinked_package = repo_root / "evil_pkg"
+        symlinked_package.symlink_to(outside_dir)
+
+        symlinked_result = _read_pinned_repo_file_with_status(
+            file_path=symlinked_package / "__init__.py",
+            repo_root=repo_root,
+        )
+        assert symlinked_result == (None, False), (
+            f"symlinked intermediate package dir pointing outside repo must fail closed, got {symlinked_result!r}"
+        )
+
+        escaped_result = _read_pinned_repo_file_with_status(
+            file_path=repo_root / ".." / "outside" / "__init__.py",
+            repo_root=repo_root,
+        )
+        assert escaped_result == (None, False), f"path escaping repo_root must fail closed, got {escaped_result!r}"
+
+        real_dir = repo_root / "real_dir"
+        real_dir.mkdir()
+        (real_dir / "target.py").write_text(data="INSIDE_SENTINEL = True\n", encoding="utf-8")
+        in_repo_symlink = repo_root / "link_in_repo"
+        in_repo_symlink.symlink_to(real_dir)
+        dotdot_symlink_result = _read_pinned_repo_file_with_status(
+            file_path=repo_root / "nonexistent" / ".." / "link_in_repo" / "target.py",
+            repo_root=repo_root,
+        )
+        assert dotdot_symlink_result == (None, False), (
+            f"path with '..' across an in-repo symlink must fail closed, got {dotdot_symlink_result!r}"
+        )
+
+        missing_result = _read_pinned_repo_file_with_status(
+            file_path=repo_root / "missing_pkg" / "__init__.py",
+            repo_root=repo_root,
+        )
+        assert missing_result == (None, True), (
+            f"confirmed missing regular path inside repo_root must return (None, True), got {missing_result!r}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("module_source", "expected_depends"),
+        argvalues=[
+            pytest.param(
+                "pytest_configure = make_hook()\ndel pytest_configure.tmp_attr\n",
+                True,
+                id="del-attr-keeps-opaque-hook",
+            ),
+            pytest.param(
+                "pytest_configure = make_hook()\ndel pytest_configure[0]\n",
+                True,
+                id="del-subscript-keeps-opaque-hook",
+            ),
+            pytest.param(
+                "del holder[(pytest_configure := make_hook())]\n",
+                True,
+                id="del-walrus-records-opaque-hook",
+            ),
+            pytest.param(
+                "pytest_configure = make_hook()\ndel pytest_configure\n",
+                False,
+                id="direct-del-clears-opaque-hook",
+            ),
+            pytest.param(
+                "pytest_configure = make_hook()\ndel pytest_configure, holder[(pytest_configure := make_other_hook())]\n",
+                True,
+                id="del-then-walrus-rebinds-opaque-hook",
+            ),
+        ],
+    )
+    def test_scope_entry_delete_attr_subscript_and_walrus_hook_edge_cases(
+        self,
+        module_source: str,
+        expected_depends: bool,
+    ) -> None:
+        """Attribute/subscript deletes keep opaque hooks, del walrus records them, and direct del clears them."""
+        module_tree = ast.parse(module_source)
+        result = _scope_entry_depends_on_items(
+            ancestor_trees=[],
+            local_trees=[module_tree],
+            modified_fixtures=set(),
+            modified_functions={"unrelated"},
+        )
+        assert result is expected_depends, (
+            f"expected _scope_entry_depends_on_items={expected_depends} for {module_source!r}, got {result}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="module_source",
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    import ext_hook as configure
+                    if flag:
+                        def configure(config):
+                            pass
+                    pytest_configure = configure
+                """),
+                id="conditional-def-after-import-alias",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    def clean_hook(config):
+                        pass
+                    if flag:
+                        import ext_hook as hook_alias
+                    else:
+                        hook_alias = clean_hook
+                    pytest_configure = hook_alias
+                """),
+                id="conditional-import-vs-clean-alias",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    from external import BaseHook
+                    class MyHook(BaseHook):
+                        pass
+                    pytest_configure = MyHook
+                """),
+                id="classdef-with-external-base-hook-alias",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @external_wrap
+                    class MyHook:
+                        pass
+                    pytest_configure = MyHook
+                """),
+                id="decorated-classdef-hook-alias",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @external_wrap
+                    def configure(config):
+                        pass
+                    pytest_configure = configure
+                """),
+                id="decorated-funcdef-hook-alias",
+            ),
+        ],
+    )
+    def test_scope_entry_conditional_import_def_and_class_base_hook_aliases_fail_closed(
+        self,
+        module_source: str,
+    ) -> None:
+        """Conditional def/alias after import, external-base classes, and decorated defs/classes must fail closed."""
+        module_tree = ast.parse(module_source)
+        result = _scope_entry_depends_on_items(
+            ancestor_trees=[],
+            local_trees=[module_tree],
+            modified_fixtures=set(),
+            modified_functions={"unrelated"},
+        )
+        assert result is True, (
+            f"opaque conditional import/def, external-base class, or decorated hook alias must fail closed for "
+            f"{module_source!r}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("module_source", "expected_depends"),
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    @external_wrap
+                    def pytest_configure(config):
+                        pass
+                """),
+                True,
+                id="decorated-pytest-hook-non-hookimpl-fails-closed",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @pytest.hookimpl
+                    def pytest_configure(config):
+                        pass
+                """),
+                False,
+                id="hookimpl-decorated-pytest-hook-stays-narrow",
+            ),
+            pytest.param(
+                "pytest_configure: (pytest_configure := make_hook())\n",
+                True,
+                id="valueless-annassign-walrus-hook-fails-closed",
+            ),
+            pytest.param(
+                "pytest_configure: Callable\n",
+                False,
+                id="plain-valueless-annassign-hook-stays-narrow",
+            ),
+        ],
+    )
+    def test_scope_entry_decorated_hook_and_valueless_annassign_edge_cases(
+        self,
+        module_source: str,
+        expected_depends: bool,
+    ) -> None:
+        """Non-hookimpl hook decorators and walrus annotations fail closed while @pytest.hookimpl and plain annotations stay narrow."""
+        module_tree = ast.parse(source=module_source)
+        result = _scope_entry_depends_on_items(
+            ancestor_trees=[],
+            local_trees=[module_tree],
+            modified_fixtures=set(),
+            modified_functions={"unrelated"},
+        )
+        assert result is expected_depends, (
+            f"expected _scope_entry_depends_on_items={expected_depends} for {module_source!r}, got {result}"
         )

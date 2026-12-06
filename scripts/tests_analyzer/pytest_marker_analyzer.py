@@ -1364,12 +1364,13 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
 
     Checks each ``from module import name`` entry to see whether ``module.name``
     resolves to an in-repo submodule path (``from pkg import submod``) and adds
-    any such submodule path to ``opaque_deps`` while also keeping ``name`` under
-    ``module``'s resolved path in ``symbol_imports`` (because Python checks the
-    package's attribute in ``pkg/__init__.py`` before loading a submodule of the
-    same name). Enforces ``Path``-level disjointness between ``symbol_imports``
-    and ``opaque_deps`` by removing any path present in ``opaque_deps`` from
-    ``symbol_imports``.
+    both the submodule path AND the parent package path (``pkg/__init__.py``)
+    to ``opaque_deps`` because Python executes ``pkg/__init__.py`` as the
+    package initializer whenever it loads ``pkg/submod.py`` or
+    ``pkg/submod/__init__.py`` (so any edit in ``pkg/__init__.py`` can affect
+    the submodule and its callers). Enforces ``Path``-level disjointness
+    between ``symbol_imports`` and ``opaque_deps`` by removing any path present
+    in ``opaque_deps`` from ``symbol_imports``.
 
     Args:
         visitor: ImportVisitor that has already visited an AST tree.
@@ -1382,21 +1383,25 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
           excluding any path present in ``opaque_deps``).
         - opaque_deps is the set of resolved file paths imported opaquely
           (bare ``import``, ``from module import *``, or submodule
-          ``from pkg import submod`` imports).
+          ``from pkg import submod`` imports and their parent packages).
     """
     symbol_imports: dict[Path, set[str]] = {}
     opaque_deps: set[Path] = set()
 
     for module, symbols in visitor.symbol_imports.items():
+        has_submodule_import = False
         for symbol_name in symbols:
             submodule_path = _resolve_module_to_path(module=f"{module}.{symbol_name}", repo_root=repo_root)
             if submodule_path is not None:
                 opaque_deps.add(submodule_path)
+                has_submodule_import = True
         if module in visitor.opaque_imports or not symbols:
             continue
         resolved_path = _resolve_module_to_path(module=module, repo_root=repo_root)
         if resolved_path is not None:
-            if resolved_path in symbol_imports:
+            if has_submodule_import:
+                opaque_deps.add(resolved_path)
+            elif resolved_path in symbol_imports:
                 symbol_imports[resolved_path].update(symbols)
             else:
                 symbol_imports[resolved_path] = set(symbols)
@@ -2066,6 +2071,15 @@ def _fetch_old_file_source(
         try:
             with urllib.request.urlopen(request, timeout=GITHUB_API_TIMEOUT_SECONDS) as response:
                 data = json.loads(response.read().decode())
+                if not isinstance(data, dict) or data.get("type") != "file":
+                    logger.warning(
+                        msg="Non-file entry from GitHub Contents API for base file",
+                        extra={
+                            "file": relative_path,
+                            "entry_type": data.get("type") if isinstance(data, dict) else type(data).__name__,
+                        },
+                    )
+                    return None
                 if data.get("encoding") == "base64":
                     old_source = base64.b64decode(data["content"]).decode("utf-8")
                 else:
@@ -2100,6 +2114,16 @@ def _fetch_old_file_source(
                 logger.warning(
                     msg="git show failed for base file",
                     extra={"file": relative_path, "returncode": result.returncode, "stderr": result.stderr.strip()},
+                )
+                return None
+            if not _is_git_regular_file_entry(
+                repo_root=repo_root,
+                ref=old_revision,
+                relative_path=relative_path,
+            ):
+                logger.warning(
+                    msg="Base git path is not a regular file (e.g. symlink) — falling back conservatively",
+                    extra={"file": relative_path, "ref": old_revision},
                 )
                 return None
             old_source = result.stdout
@@ -2697,8 +2721,11 @@ def _get_diff_content(
 ) -> str | None:
     """Retrieve unified diff content for a file.
 
-    Uses a pre-fetched cache when available, falls back to the GitHub API
-    when ``github_pr_info`` is provided, or local ``git diff`` otherwise.
+    Uses a pre-fetched snapshot cache exclusively when supplied (returning
+    ``None`` on cache misses instead of querying the live PR endpoint or local
+    git so a missing large/binary snapshot patch cannot mix revisions).  Falls
+    back to the GitHub API when ``pr_diffs_cache is None`` and
+    ``github_pr_info`` is provided, or local ``git diff`` otherwise.
 
     Args:
         file_path: Absolute path to the file.
@@ -2707,25 +2734,24 @@ def _get_diff_content(
         github_pr_info: Optional dict with ``repo``, ``pr_number``, and
             ``token`` keys for GitHub API access.
         pr_diffs_cache: Optional pre-fetched mapping of relative file paths
-            to their unified diff content.
+            to their unified diff content.  When non-``None``, acts as the sole
+            diff source for this call.
         pr_head_ref: Optional PR head commit SHA used to verify GitHub API
             patch refs when falling back to ``get_pr_file_diff``.
         local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
-        Diff content string, or ``None`` if retrieval fails.
+        Diff content string, or ``None`` if retrieval fails or the file has no
+        patch in the supplied snapshot cache.
     """
-    # Try cache first
+    # When a prefetched PR snapshot was provided, never fall through to live PR
+    # endpoints or local git on a cache miss (e.g. omitted large/binary patch).
     if pr_diffs_cache is not None:
         try:
             relative_path = str(file_path.relative_to(other=repo_root))
         except ValueError:
             relative_path = str(file_path)
-        cached = pr_diffs_cache.get(relative_path)
-        if cached is not None:
-            return cached
-        # File not in cache — may not have changed or cache incomplete
-        # Fall through to other methods
+        return pr_diffs_cache.get(relative_path)
 
     if github_pr_info:
         repo = github_pr_info["repo"]
@@ -2826,6 +2852,10 @@ def _fetch_file_at_ref_with_status(
 ) -> tuple[str | None, bool]:
     """Fetch file content from GitHub at a specific git ref with 404 status.
 
+    Rejects non-file GitHub Contents API entries (such as ``"symlink"``,
+    ``"dir"``, or ``"submodule"``) by returning ``(None, False)`` so symlink
+    target paths are never decoded and parsed as Python source.
+
     Args:
         file_path: Absolute path to the file.
         repo_root: Repository root path.
@@ -2835,8 +2865,8 @@ def _fetch_file_at_ref_with_status(
 
     Returns:
         Tuple ``(content, is_not_found)`` where ``content`` is the decoded file
-        string or ``None`` on error, and ``is_not_found`` is ``True`` only when
-        GitHub returned HTTP 404.
+        string or ``None`` on error/non-file entry, and ``is_not_found`` is
+        ``True`` only when GitHub returned HTTP 404.
     """
     relative_path = _format_repo_relative_path(file_path=file_path, repo_root=repo_root)
 
@@ -2854,6 +2884,15 @@ def _fetch_file_at_ref_with_status(
         request = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(request, timeout=GITHUB_API_TIMEOUT_SECONDS) as response:
             data = json.loads(response.read().decode())
+            if not isinstance(data, dict) or data.get("type") != "file":
+                logger.info(
+                    msg="Non-file entry from GitHub Contents API",
+                    extra={
+                        "file": relative_path,
+                        "entry_type": data.get("type") if isinstance(data, dict) else type(data).__name__,
+                    },
+                )
+                return None, False
             if data.get("encoding") == "base64":
                 return base64.b64decode(data["content"]).decode("utf-8"), False
             logger.info(
@@ -2986,6 +3025,16 @@ def _read_new_file_source(
         logger.warning(
             msg="git show failed for HEAD file version",
             extra={"file": relative_path, "ref": target_ref, "stderr": stderr.strip()},
+        )
+        return None
+    if not _is_git_regular_file_entry(
+        repo_root=repo_root,
+        ref=target_ref,
+        relative_path=relative_path,
+    ):
+        logger.warning(
+            msg="HEAD git path is not a regular file (e.g. symlink) — falling back conservatively",
+            extra={"file": relative_path, "ref": target_ref},
         )
         return None
     return stdout
@@ -3182,6 +3231,51 @@ def _git_commit_exists(repo_root: Path, ref: str) -> bool:
     return bool(succeeded)
 
 
+def _is_git_regular_file_entry(repo_root: Path, ref: str, relative_path: str) -> bool:
+    """Return whether ``relative_path`` at ``ref`` is a regular git file blob.
+
+    Inspects ``git ls-tree <ref> -- <relative_path>`` so committed symlinks
+    (mode ``120000``), trees (``040000``), and gitlinks (``160000``) are never
+    treated as Python source files.
+
+    Args:
+        repo_root: Repository root path.
+        ref: Git ref or commit SHA.
+        relative_path: POSIX path relative to ``repo_root``.
+
+    Returns:
+        ``True`` only when git confirms a single regular-file blob entry
+        (mode ``100644`` or ``100755`` with object type ``blob``).
+    """
+    try:
+        succeeded, stdout, stderr = run_command(
+            command=["git", "ls-tree", ref, "--", relative_path],
+            verify_stderr=False,
+            timeout=10,
+            check=False,
+            log_errors=False,
+            cwd=repo_root,
+            encoding="utf-8",
+        )
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            msg="Error running git ls-tree for pinned path type check — failing closed",
+            extra={"file": relative_path, "ref": ref, "error": str(exc)},
+        )
+        return False
+    if not succeeded:
+        logger.info(
+            msg="git ls-tree failed for pinned path type check — failing closed",
+            extra={"file": relative_path, "ref": ref, "stderr": stderr.strip()},
+        )
+        return False
+    entries = [entry for entry in stdout.splitlines() if entry.strip()]
+    if len(entries) != 1:
+        return False
+    header_fields = entries[0].partition("\t")[0].split()
+    return len(header_fields) >= 2 and header_fields[0] in {"100644", "100755"} and header_fields[1] == "blob"
+
+
 def _file_uses_runtime_docstrings(
     file_path: Path,
     cache: dict[Path, bool],
@@ -3311,6 +3405,17 @@ def _file_uses_runtime_docstrings(
                 logger.warning(
                     msg="git show failed for runtime docstring check — failing closed",
                     extra={"file": relative_path, "ref": target_ref, "stderr": stderr.strip()},
+                )
+                cache[resolved_path] = True
+                return True
+            if not _is_git_regular_file_entry(
+                repo_root=repo_root,
+                ref=target_ref,
+                relative_path=relative_path,
+            ):
+                logger.warning(
+                    msg="Git path is not a regular file for runtime docstring check — failing closed",
+                    extra={"file": relative_path, "ref": target_ref},
                 )
                 cache[resolved_path] = True
                 return True
@@ -6445,22 +6550,20 @@ def _discover_static_pytest_plugin_paths(
     Parses ``conftest_path`` and any statically referenced in-repo
     ``pytest_plugins`` modules recursively, matching Python's package-over-module
     precedence (``<pkg>/__init__.py`` before ``<pkg>.py``) and enforcing both
-    lexical and resolved containment inside ``repo_root``.  Declared in-repo
-    targets whose top-level package directory exists in ``repo_root`` are still
-    recorded when the target ``.py`` file is missing on disk so deleted plugins
-    remain associated with their declaring ``conftest.py``.  Any remaining
-    statically declared module names that do not resolve on disk (such as a
-    deleted top-level single-segment plugin or an external plugin) are recorded
-    in ``unresolved_modules_out`` when provided so callers can match them
-    against removed repository paths without treating external plugins as
-    repository files.
+    lexical and resolved containment inside ``repo_root``.  Whenever neither
+    ``<module>/__init__.py`` nor ``<module>.py`` exists on disk (whether a
+    deleted dotted plugin whose directory still contains non-Python files, a
+    deleted single-segment plugin, or an external plugin), records the module
+    name in ``unresolved_modules_out`` when provided so callers can match both
+    candidate paths (``<module>.py`` and ``<module>/__init__.py``) against
+    changed or renamed repository paths without guessing a single layout.
 
     Args:
         conftest_path: Path to a ``conftest.py`` file.
         repo_root: Repository root path.
         unresolved_modules_out: Optional set populated in place with static
-            valid-identifier ``pytest_plugins`` module names that could not be
-            resolved to an existing in-repo file or package directory.
+            valid-identifier ``pytest_plugins`` module names where neither
+            ``<module>/__init__.py`` nor ``<module>.py`` exists on disk.
 
     Returns:
         Set of resolved in-repo ``pytest_plugins`` module file paths.
@@ -6495,15 +6598,10 @@ def _discover_static_pytest_plugin_paths(
         module_base = resolved_root.joinpath(*module_parts)
         package_candidate = module_base / "__init__.py"
         module_candidate = module_base.with_suffix(".py")
-        exists_on_disk = False
         if package_candidate.is_file():
             candidate_path = package_candidate
-            exists_on_disk = True
         elif module_candidate.is_file():
             candidate_path = module_candidate
-            exists_on_disk = True
-        elif len(module_parts) >= 2 and (resolved_root / module_parts[0]).is_dir():
-            candidate_path = package_candidate if module_base.is_dir() else module_candidate
         else:
             if unresolved_modules_out is not None:
                 unresolved_modules_out.add(module_name)
@@ -6515,8 +6613,6 @@ def _discover_static_pytest_plugin_paths(
         if not resolved_candidate.is_relative_to(resolved_root):
             continue
         discovered_paths.add(resolved_candidate)
-        if not exists_on_disk:
-            continue
         try:
             plugin_source = resolved_candidate.read_text(encoding="utf-8")
             plugin_tree = ast.parse(source=plugin_source, filename=str(resolved_candidate))
@@ -8325,6 +8421,18 @@ def _scan_deleted_conftest_diff(diff_content: str) -> tuple[bool, set[int], set[
     return is_file_removed, deleted_old_lines, deleted_from_imports
 
 
+def _is_pytest_hook_name(name: str) -> bool:
+    """Return whether ``name`` is a pytest hook binding name.
+
+    Args:
+        name: Module-scope identifier to inspect.
+
+    Returns:
+        ``True`` for ``pytest_*`` hook names excluding ``pytest_plugins``.
+    """
+    return name.startswith("pytest_") and name != "pytest_plugins"
+
+
 def _pytest_hooks_changed(
     old_tree: ast.Module | None,
     new_tree: ast.Module | None,
@@ -8352,11 +8460,7 @@ def _pytest_hooks_changed(
 
     def collect_hooks(tree: ast.Module) -> dict[str, list[tuple[str, str]]]:
         bindings = _collect_top_level_bindings(tree=tree, strip_docstrings=strip_docstrings)
-        return {
-            name: entries
-            for name, entries in bindings.items()
-            if name.startswith("pytest_") and name != "pytest_plugins"
-        }
+        return {name: entries for name, entries in bindings.items() if _is_pytest_hook_name(name=name)}
 
     if old_tree is None and new_tree is None:
         return False
@@ -9402,6 +9506,16 @@ def _is_fixture_decorator_standalone(decorator: ast.AST) -> bool:
     return False
 
 
+def _is_pytest_hookimpl_decorator(decorator: ast.AST) -> bool:
+    """Check if an AST decorator node represents ``@pytest.hookimpl`` or ``@hookimpl``."""
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        return target.id == "hookimpl"
+    if isinstance(target, ast.Attribute):
+        return isinstance(target.value, ast.Name) and target.value.id == "pytest" and target.attr == "hookimpl"
+    return False
+
+
 def _is_autouse_fixture_decorator(decorator: ast.AST) -> bool:
     """Return whether a decorator configures an autouse ``@pytest.fixture``.
 
@@ -9617,7 +9731,11 @@ def _read_pinned_repo_file_with_status(
     Uses local ``git show <pr_head_ref>:<rel>`` in verified ``--checkout`` PR
     mode (avoiding GitHub API calls), GitHub API in remote PR mode, local
     ``git show <local_head_ref>:<rel>`` in local git mode, and direct disk read
-    in non-git mode.  Before classifying a ``git show`` failure matching
+    in non-git mode.  Verifies across all three backends that the target is a
+    regular file (rejecting committed git symlinks via ``git ls-tree``,
+    non-``"file"`` GitHub Contents API entries, and disk symlinks) by returning
+    ``(None, False)`` so symlink target text is never parsed as Python source.
+    Before classifying a ``git show`` failure matching
     ``_is_git_missing_path_error`` as absent, verifies via
     ``_git_commit_exists`` that the target commit exists locally; if not,
     fails closed by returning ``(None, False)``.
@@ -9700,7 +9818,18 @@ def _read_pinned_repo_file_with_status(
             result = (None, False)
         else:
             if succeeded:
-                result = (stdout, False)
+                if _is_git_regular_file_entry(
+                    repo_root=repo_root,
+                    ref=git_ref,
+                    relative_path=relative_path,
+                ):
+                    result = (stdout, False)
+                else:
+                    logger.warning(
+                        msg="Pinned git path is not a regular file (e.g. symlink) — treating parent fixture scope as opaque",
+                        extra={"file": relative_path, "ref": git_ref},
+                    )
+                    result = (None, False)
             elif _is_git_missing_path_error(stderr=stderr):
                 if commit_exists_cache is not None and git_ref in commit_exists_cache:
                     commit_exists = commit_exists_cache[git_ref]
@@ -9723,17 +9852,55 @@ def _read_pinned_repo_file_with_status(
                 )
                 result = (None, False)
     else:
-        if not file_path.is_file():
-            result = (None, True)
-        else:
-            try:
-                result = (file_path.read_text(encoding="utf-8"), False)
-            except (OSError, UnicodeDecodeError) as exc:
+        try:
+            resolved_root = repo_root.resolve()
+            resolved_file = file_path.resolve()
+            abs_repo_root = repo_root if repo_root.is_absolute() else Path.cwd() / repo_root
+            abs_file_path = file_path if file_path.is_absolute() else Path.cwd() / file_path
+            norm_repo_root = Path(os.path.normpath(abs_repo_root))
+            relative_parts: tuple[str, ...] | None = None
+            for candidate_root in (abs_repo_root, norm_repo_root, resolved_root):
+                if abs_file_path.is_relative_to(candidate_root):
+                    relative_parts = abs_file_path.relative_to(candidate_root).parts
+                    break
+
+            if not resolved_file.is_relative_to(resolved_root) or relative_parts is None or ".." in relative_parts:
                 logger.warning(
-                    msg="Failed to read pinned repo file — treating parent fixture scope as opaque",
-                    extra={"file": str(file_path), "error": str(exc)},
+                    msg="Pinned repo file escapes repository root — treating parent fixture scope as opaque",
+                    extra={"file": str(file_path), "repo_root": str(repo_root)},
                 )
                 result = (None, False)
+            else:
+                has_symlink = file_path.is_symlink()
+                if not has_symlink:
+                    current_path = resolved_root
+                    for part in relative_parts:
+                        current_path = current_path / part
+                        if current_path.is_symlink():
+                            has_symlink = True
+                            break
+                if has_symlink:
+                    logger.warning(
+                        msg="Pinned repo file or ancestor directory is a symlink — treating parent fixture scope as opaque",
+                        extra={"file": str(file_path)},
+                    )
+                    result = (None, False)
+                elif not resolved_file.exists():
+                    result = (None, True)
+                elif not resolved_file.is_file():
+                    logger.warning(
+                        msg="Pinned repo file is not a regular file — treating parent fixture scope as opaque",
+                        extra={"file": str(file_path)},
+                    )
+                    result = (None, False)
+                else:
+                    result = (resolved_file.read_text(encoding="utf-8"), False)
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning(
+                msg="Failed to read pinned repo file — treating parent fixture scope as opaque",
+                extra={"file": str(file_path), "error": str(exc)},
+            )
+            result = (None, False)
 
     if file_cache is not None:
         file_cache[cache_entry] = result
@@ -10342,6 +10509,16 @@ def _scope_entry_depends_on_items(
     non-builtin fixture node absent from ``defined_fixtures`` while
     ``has_opaque_scope`` is ``True``, fails closed.
 
+    Module-scope ``pytest_*`` hook bindings (excluding ``pytest_plugins``)
+    start dependency traversal whether defined as ``def pytest_*`` or
+    assigned/aliased via ``ast.Assign`` / valued ``ast.AnnAssign`` (e.g.,
+    ``pytest_configure = configure``).  Clean aliases to locally defined
+    functions/classes/aliases traverse through their RHS references into the
+    bound target; opaque or unresolvable ``pytest_*`` hook bindings (such as
+    factory calls, imported hooks, attributes, lambdas, unpacking/header
+    bindings, or aliases to unresolved/opaque names) fail closed unless
+    unconditionally overwritten or deleted later in the same module.
+
     Args:
         ancestor_trees: Parsed ancestor ``conftest.py`` and statically resolved
             in-repo ``pytest_plugins`` module ASTs; ``None`` entries are
@@ -10394,8 +10571,11 @@ def _scope_entry_depends_on_items(
         top_level_stmt_ids = {id(stmt) for stmt in tree.body}
         tree_func_to_registered_fixture: dict[str, str] = {}
         tree_defined_fixture_attrs: dict[str, str] = {}
+        tree_clean_local_defs: set[str] = set()
         tree_opaque_assigns: set[str] = set()
         tree_opaque_imports: set[str] = set()
+        tree_non_local_names: set[str] = set()
+        tree_opaque_hooks: set[str] = set()
         for item in _iter_module_scope_statements(body=tree.body):
             if not isinstance(item, ast.stmt):
                 header_bound_names, header_exprs = item
@@ -10413,6 +10593,7 @@ def _scope_entry_depends_on_items(
                     for bound_name in header_bound_names:
                         tree_func_to_registered_fixture.pop(bound_name, None)
                         tree_defined_fixture_attrs.pop(bound_name, None)
+                        tree_clean_local_defs.discard(bound_name)
                         tree_opaque_assigns.add(bound_name)
                         local_node: ScopeGraphNode = ("local", tree_index, bound_name)
                         local_edges = edges.setdefault(local_node, set())
@@ -10421,6 +10602,9 @@ def _scope_entry_depends_on_items(
                         edges.setdefault(("fixture", bound_name), set()).add(local_node)
                         if header_has_dynamic_gfv:
                             dynamic_gfv_nodes.add(local_node)
+                        if _is_pytest_hook_name(name=bound_name):
+                            entry_nodes.add(local_node)
+                            tree_opaque_hooks.add(bound_name)
                 if header_exprs and (header_gfv_names or header_has_dynamic_gfv):
                     header_node: ScopeGraphNode = ("local", tree_index, f"<header:{id(header_exprs[0])}>")
                     entry_nodes.add(header_node)
@@ -10440,7 +10624,7 @@ def _scope_entry_depends_on_items(
                 is_autouse = any(
                     _is_autouse_fixture_decorator(decorator=decorator) for decorator in stmt.decorator_list
                 )
-                is_hook = stmt.name.startswith("pytest_")
+                is_hook = _is_pytest_hook_name(name=stmt.name)
                 literal_gfv_names, has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
 
                 local_node = ("local", tree_index, stmt.name)
@@ -10449,11 +10633,24 @@ def _scope_entry_depends_on_items(
                     ("local", tree_index, ref) for ref in _collect_function_symbol_references(func_node=stmt)
                 )
                 local_edges.update(("fixture", fixture_name) for fixture_name in literal_gfv_names)
+                has_non_hookimpl_decorator = any(
+                    not _is_pytest_hookimpl_decorator(decorator=decorator) for decorator in stmt.decorator_list
+                )
+                if has_non_hookimpl_decorator:
+                    tree_clean_local_defs.discard(stmt.name)
+                    if is_hook:
+                        tree_opaque_hooks.add(stmt.name)
+                elif is_unconditional:
+                    tree_clean_local_defs.add(stmt.name)
+                    tree_opaque_hooks.discard(stmt.name)
 
                 for extra_bound in bound_names - {stmt.name, "*"}:
                     tree_func_to_registered_fixture.pop(extra_bound, None)
                     tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_clean_local_defs.discard(extra_bound)
                     tree_opaque_assigns.add(extra_bound)
+                    if _is_pytest_hook_name(name=extra_bound):
+                        tree_opaque_hooks.add(extra_bound)
 
                 if registered_name is not None:
                     if not has_dynamic_name:
@@ -10489,10 +10686,17 @@ def _scope_entry_depends_on_items(
             elif isinstance(stmt, ast.ClassDef):
                 tree_func_to_registered_fixture.pop(stmt.name, None)
                 tree_defined_fixture_attrs.pop(stmt.name, None)
+                if stmt.bases or stmt.keywords or stmt.decorator_list:
+                    tree_clean_local_defs.discard(stmt.name)
+                elif is_unconditional:
+                    tree_clean_local_defs.add(stmt.name)
                 for extra_bound in bound_names - {stmt.name, "*"}:
                     tree_func_to_registered_fixture.pop(extra_bound, None)
                     tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_clean_local_defs.discard(extra_bound)
                     tree_opaque_assigns.add(extra_bound)
+                    if _is_pytest_hook_name(name=extra_bound):
+                        tree_opaque_hooks.add(extra_bound)
                 call_visitor = FunctionCallVisitor()
                 call_visitor.visit(node=stmt)
                 class_gfv_names, class_has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
@@ -10505,6 +10709,9 @@ def _scope_entry_depends_on_items(
                 local_edges.update(("fixture", fixture_name) for fixture_name in class_gfv_names)
                 if class_has_dynamic_gfv:
                     dynamic_gfv_nodes.add(local_node)
+                if _is_pytest_hook_name(name=stmt.name):
+                    entry_nodes.add(local_node)
+                    tree_opaque_hooks.add(stmt.name)
             elif isinstance(stmt, ast.Assign) and all(isinstance(target, ast.Name) for target in stmt.targets):
                 call_visitor = FunctionCallVisitor()
                 call_visitor.visit(node=stmt.value)
@@ -10515,6 +10722,15 @@ def _scope_entry_depends_on_items(
                 )
                 rhs_is_opaque_assign = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_assigns
                 rhs_is_opaque_import = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_imports
+                rhs_is_non_local = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_non_local_names
+                rhs_is_clean_local_alias = (
+                    isinstance(stmt.value, ast.Name)
+                    and stmt.value.id in tree_clean_local_defs
+                    and not rhs_is_opaque_assign
+                    and not rhs_is_opaque_import
+                    and not rhs_is_non_local
+                    and stmt.value.id not in tree_opaque_hooks
+                )
                 plain_target_names: set[str] = set()
                 for target in stmt.targets:
                     if isinstance(target, ast.Name):
@@ -10535,14 +10751,31 @@ def _scope_entry_depends_on_items(
                                 tree_opaque_assigns.add(target.id)
                             if rhs_is_opaque_import:
                                 tree_opaque_imports.add(target.id)
+                            if rhs_is_non_local:
+                                tree_non_local_names.add(target.id)
                         else:
                             tree_opaque_assigns.add(target.id)
+                        if rhs_is_clean_local_alias:
+                            if is_unconditional:
+                                tree_clean_local_defs.add(target.id)
+                        else:
+                            tree_clean_local_defs.discard(target.id)
+                        if _is_pytest_hook_name(name=target.id):
+                            entry_nodes.add(local_node)
+                            if rhs_is_clean_local_alias:
+                                if is_unconditional:
+                                    tree_opaque_hooks.discard(target.id)
+                            else:
+                                tree_opaque_hooks.add(target.id)
                         if assign_has_dynamic_gfv:
                             dynamic_gfv_nodes.add(local_node)
                 for extra_bound in bound_names - plain_target_names - {"*"}:
                     tree_func_to_registered_fixture.pop(extra_bound, None)
                     tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_clean_local_defs.discard(extra_bound)
                     tree_opaque_assigns.add(extra_bound)
+                    if _is_pytest_hook_name(name=extra_bound):
+                        tree_opaque_hooks.add(extra_bound)
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
                 call_visitor = FunctionCallVisitor()
                 call_visitor.visit(node=stmt.annotation)
@@ -10565,6 +10798,15 @@ def _scope_entry_depends_on_items(
                     )
                     rhs_is_opaque_assign = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_assigns
                     rhs_is_opaque_import = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_opaque_imports
+                    rhs_is_non_local = isinstance(stmt.value, ast.Name) and stmt.value.id in tree_non_local_names
+                    rhs_is_clean_local_alias = (
+                        isinstance(stmt.value, ast.Name)
+                        and stmt.value.id in tree_clean_local_defs
+                        and not rhs_is_opaque_assign
+                        and not rhs_is_opaque_import
+                        and not rhs_is_non_local
+                        and stmt.value.id not in tree_opaque_hooks
+                    )
                     tree_func_to_registered_fixture.pop(stmt.target.id, None)
                     tree_defined_fixture_attrs.pop(stmt.target.id, None)
                     if isinstance(stmt.value, ast.Name):
@@ -10576,25 +10818,52 @@ def _scope_entry_depends_on_items(
                             tree_opaque_assigns.add(stmt.target.id)
                         if rhs_is_opaque_import:
                             tree_opaque_imports.add(stmt.target.id)
+                        if rhs_is_non_local:
+                            tree_non_local_names.add(stmt.target.id)
                     else:
                         tree_opaque_assigns.add(stmt.target.id)
+                    if rhs_is_clean_local_alias:
+                        if is_unconditional:
+                            tree_clean_local_defs.add(stmt.target.id)
+                    else:
+                        tree_clean_local_defs.discard(stmt.target.id)
+                    if _is_pytest_hook_name(name=stmt.target.id):
+                        entry_nodes.add(local_node)
+                        if rhs_is_clean_local_alias:
+                            if is_unconditional:
+                                tree_opaque_hooks.discard(stmt.target.id)
+                        else:
+                            tree_opaque_hooks.add(stmt.target.id)
                 if ann_has_dynamic_gfv:
                     dynamic_gfv_nodes.add(local_node)
-                for extra_bound in bound_names - {stmt.target.id, "*"}:
+                extra_bound_names = (
+                    bound_names - {stmt.target.id, "*"}
+                    if stmt.value is not None
+                    else _walrus_bound_names_in_expr(expr=stmt.annotation)
+                )
+                for extra_bound in extra_bound_names:
                     tree_func_to_registered_fixture.pop(extra_bound, None)
                     tree_defined_fixture_attrs.pop(extra_bound, None)
+                    tree_clean_local_defs.discard(extra_bound)
                     tree_opaque_assigns.add(extra_bound)
+                    if _is_pytest_hook_name(name=extra_bound):
+                        tree_opaque_hooks.add(extra_bound)
             elif isinstance(stmt, ast.ImportFrom):
                 if any(alias.name == "*" for alias in stmt.names):
                     has_opaque_scope = True
                     tree_defined_fixture_attrs.clear()
                     tree_func_to_registered_fixture.clear()
+                    tree_clean_local_defs.clear()
                 else:
                     for alias in stmt.names:
                         orig_name = alias.name
                         alias_name = alias.asname or orig_name
                         tree_func_to_registered_fixture.pop(alias_name, None)
                         tree_defined_fixture_attrs.pop(alias_name, None)
+                        tree_clean_local_defs.discard(alias_name)
+                        tree_non_local_names.add(alias_name)
+                        if _is_pytest_hook_name(name=alias_name):
+                            tree_opaque_hooks.add(alias_name)
                         registered_name = (
                             effective_resolved_plugins[stmt.module].get(orig_name)
                             if stmt.level == 0 and stmt.module in effective_resolved_plugins
@@ -10605,10 +10874,54 @@ def _scope_entry_depends_on_items(
                                 edges.setdefault(("fixture", alias_name), set()).add(("fixture", registered_name))
                         else:
                             tree_opaque_imports.add(alias_name)
-            elif isinstance(stmt, (ast.Import, ast.Delete)):
+            elif isinstance(stmt, ast.Import):
                 for bound_name in bound_names:
                     tree_func_to_registered_fixture.pop(bound_name, None)
                     tree_defined_fixture_attrs.pop(bound_name, None)
+                    tree_clean_local_defs.discard(bound_name)
+                    tree_opaque_imports.add(bound_name)
+                    tree_non_local_names.add(bound_name)
+                    if _is_pytest_hook_name(name=bound_name):
+                        tree_opaque_hooks.add(bound_name)
+            elif isinstance(stmt, ast.Delete):
+                direct_deleted_names: set[str] = set()
+                opaque_delete_names: set[str] = set()
+                delete_targets: list[ast.expr] = list(stmt.targets)
+                while delete_targets:
+                    delete_target = delete_targets.pop()
+                    if isinstance(delete_target, ast.Name):
+                        direct_deleted_names.add(delete_target.id)
+                    elif isinstance(delete_target, (ast.Tuple, ast.List)):
+                        delete_targets.extend(delete_target.elts)
+                    else:
+                        opaque_delete_names.update(_target_names(target=delete_target))
+                        opaque_delete_names.update(_walrus_bound_names_in_expr(expr=delete_target))
+                for bound_name in direct_deleted_names - opaque_delete_names:
+                    tree_func_to_registered_fixture.pop(bound_name, None)
+                    tree_defined_fixture_attrs.pop(bound_name, None)
+                    tree_clean_local_defs.discard(bound_name)
+                    if is_unconditional:
+                        tree_opaque_hooks.discard(bound_name)
+                if opaque_delete_names:
+                    call_visitor = FunctionCallVisitor()
+                    call_visitor.visit(node=stmt)
+                    stmt_gfv_names, stmt_has_dynamic_gfv = _collect_getfixturevalue_requests(node=stmt)
+                    stmt_local_refs = call_visitor.function_calls | call_visitor.referenced_symbols
+                    for bound_name in opaque_delete_names:
+                        tree_func_to_registered_fixture.pop(bound_name, None)
+                        tree_defined_fixture_attrs.pop(bound_name, None)
+                        tree_clean_local_defs.discard(bound_name)
+                        tree_opaque_assigns.add(bound_name)
+                        local_node = ("local", tree_index, bound_name)
+                        local_edges = edges.setdefault(local_node, set())
+                        local_edges.update(("local", tree_index, ref) for ref in stmt_local_refs)
+                        local_edges.update(("fixture", fixture_name) for fixture_name in stmt_gfv_names)
+                        edges.setdefault(("fixture", bound_name), set()).add(local_node)
+                        if stmt_has_dynamic_gfv:
+                            dynamic_gfv_nodes.add(local_node)
+                        if _is_pytest_hook_name(name=bound_name):
+                            entry_nodes.add(local_node)
+                            tree_opaque_hooks.add(bound_name)
             else:
                 non_star_bound_names = bound_names - {"*"}
                 if non_star_bound_names:
@@ -10619,6 +10932,7 @@ def _scope_entry_depends_on_items(
                     for bound_name in non_star_bound_names:
                         tree_func_to_registered_fixture.pop(bound_name, None)
                         tree_defined_fixture_attrs.pop(bound_name, None)
+                        tree_clean_local_defs.discard(bound_name)
                         tree_opaque_assigns.add(bound_name)
                         local_node = ("local", tree_index, bound_name)
                         local_edges = edges.setdefault(local_node, set())
@@ -10627,6 +10941,11 @@ def _scope_entry_depends_on_items(
                         edges.setdefault(("fixture", bound_name), set()).add(local_node)
                         if stmt_has_dynamic_gfv:
                             dynamic_gfv_nodes.add(local_node)
+                        if _is_pytest_hook_name(name=bound_name):
+                            entry_nodes.add(local_node)
+                            tree_opaque_hooks.add(bound_name)
+        if tree_opaque_hooks:
+            return True
         defined_fixtures.update(tree_defined_fixture_attrs.values())
         opaque_assigned_fixtures.update(tree_opaque_assigns)
         opaque_imported_fixtures.update(tree_opaque_imports)
@@ -10721,10 +11040,13 @@ def _get_modified_function_names(
         base_branch: Base branch name for local diffs.
         repo_root: Repository root path.
         github_pr_info: Optional GitHub PR info for API calls.
-        pr_diffs_cache: Optional pre-fetched diff cache.
+        pr_diffs_cache: Optional pre-fetched diff snapshot cache.  When
+            non-``None``, acts as the sole diff source (returning ``None`` on a
+            cache miss instead of querying ``get_pr_file_diff`` or local git).
         is_checkout: Whether local git diff fallback is allowed in PR mode when
-            the GitHub API patch is empty/unavailable.  A ``contents_url`` ref
-            mismatch (``get_pr_file_diff`` returning ``None``) returns ``None``
+            ``pr_diffs_cache is None`` and the GitHub API patch is
+            empty/unavailable.  A ``contents_url`` ref mismatch
+            (``get_pr_file_diff`` returning ``None``) returns ``None``
             immediately without falling back to local ``git diff``.
         new_source: Optional new-revision source for AST line mapping.
         old_source: Optional base-revision source for AST line mapping.
@@ -10735,27 +11057,30 @@ def _get_modified_function_names(
         local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
 
     Returns:
-        Set of modified function names, or ``None`` if diff retrieval failed or
-        a PR head ref mismatch was detected.  An empty set means the diff was
-        successfully obtained but no functions were in the changed lines (e.g.,
-        only module-level import changes).
+        Set of modified function names, or ``None`` if diff retrieval failed,
+        the file is missing from ``pr_diffs_cache``, or a PR head ref mismatch
+        was detected.  An empty set means the diff was successfully obtained
+        but no functions were in the changed lines (e.g., only module-level
+        import changes).
     """
-    # Try pre-fetched cache first
+    # When a prefetched PR snapshot was provided, never fall through to live PR
+    # endpoints or local git on a cache miss (e.g. omitted large/binary patch).
     if pr_diffs_cache is not None:
         try:
-            relative_path = str(file_path.relative_to(repo_root))
+            relative_path = str(file_path.relative_to(other=repo_root))
         except ValueError:
             relative_path = str(file_path)
         cached = pr_diffs_cache.get(relative_path)
-        if cached is not None:
-            return _parse_diff_for_functions(
-                diff_content=cached,
-                new_source=new_source,
-                old_source=old_source,
-                new_tree=new_tree,
-                old_tree=old_tree,
-                file_path=file_path,
-            )
+        if cached is None:
+            return None
+        return _parse_diff_for_functions(
+            diff_content=cached,
+            new_source=new_source,
+            old_source=old_source,
+            new_tree=new_tree,
+            old_tree=old_tree,
+            file_path=file_path,
+        )
 
     # Use GitHub API if available
     if github_pr_info:
@@ -11018,14 +11343,37 @@ def _parse_diff_for_functions(
     return modified
 
 
+def _is_staticmethod_decorator(decorator: ast.expr) -> bool:
+    """Return whether ``decorator`` represents ``@staticmethod`` or ``@builtins.staticmethod``.
+
+    Args:
+        decorator: Decorator AST expression on a class method.
+
+    Returns:
+        ``True`` if the decorator is ``staticmethod`` or ``builtins.staticmethod``.
+    """
+    if isinstance(decorator, ast.Name):
+        return decorator.id == "staticmethod"
+    if isinstance(decorator, ast.Attribute):
+        return (
+            isinstance(decorator.value, ast.Name)
+            and decorator.value.id == "builtins"
+            and decorator.attr == "staticmethod"
+        )
+    return False
+
+
 def _build_intra_class_call_graph(class_node: ast.ClassDef) -> dict[str, set[str]]:
     """Build intra-class dependency graph of member calls and attribute accesses.
 
-    Tracks ``self.method()`` calls as well as ``self.<attr>`` (and ``cls.<attr>``
-    / ``<ClassName>.<attr>``) attribute reads and writes/deletes targeting
-    declared class members (such as ``@property`` getters/setters/deleters or
-    class attributes) so modifying a property or helper propagates to methods
-    that depend on it.
+    Tracks calls and attribute accesses through each method's actual first
+    positional parameter (for non-``@staticmethod`` methods, handling custom
+    receiver names such as ``instance`` or ``klass`` as well as ``self`` and
+    ``cls``) and through ``<ClassName>.<attr>``.  Attribute reads and
+    writes/deletes targeting declared class members (such as ``@property``
+    getters/setters/deleters or class attributes) are recorded so modifying a
+    property or helper propagates to methods that depend on it, while
+    ``@staticmethod`` parameters are not treated as instance/class receivers.
 
     Args:
         class_node: AST ClassDef node.
@@ -11044,11 +11392,16 @@ def _build_intra_class_call_graph(class_node: ast.ClassDef) -> dict[str, set[str
         elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
             declared_members.add(child.target.id)
 
-    receiver_names = {"self", "cls", class_node.name}
     call_graph: dict[str, set[str]] = {}
     for node in ast.iter_child_nodes(class_node):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
+        receiver_names: set[str] = {class_node.name}
+        is_staticmethod = any(_is_staticmethod_decorator(decorator=decorator) for decorator in node.decorator_list)
+        if not is_staticmethod:
+            positional_args = [*node.args.posonlyargs, *node.args.args]
+            if positional_args:
+                receiver_names.add(positional_args[0].arg)
         callees: set[str] = set()
         for child in ast.walk(node):
             if (
