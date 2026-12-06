@@ -24,7 +24,6 @@ from tests.network.libs.localnet import (
 
 
 @pytest.mark.usefixtures("nncp_localnet", "baseline_connectivity_localnet")
-@pytest.mark.polarion("CNV-15948")
 def test_running_vm_vlan_change(
     subtests,
     under_test_vm_localnet,
@@ -32,6 +31,9 @@ def test_running_vm_vlan_change(
     cudn_nad_ref_vlan_b,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Polarion: CNV-15948
+
     Test that a running VM can change the VLAN of its secondary localnet network, without rebooting.
     The VM should establish TCP connectivity on the new VLAN.
 

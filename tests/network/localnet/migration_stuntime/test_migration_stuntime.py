@@ -54,9 +54,11 @@ class TestMigrationStuntime:
             - ipv6 [Markers: ipv6]
     """
 
-    @pytest.mark.polarion("CNV-15258")
     def test_client_migrates_off_server_node(self, admin_client, ip_family, localnet_stuntime_client_vm, active_ping):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72773 # <skip-jira-utils-check>
+        Polarion: CNV-15258
+
         Test that measured stuntime does not exceed the global threshold when the client
         VM migrates from the node hosting the server VM into a different node.
 
@@ -84,11 +86,13 @@ class TestMigrationStuntime:
             f"Stuntime {measured_stuntime}s exceeds threshold ({STUNTIME_THRESHOLD_SECONDS}s)"
         )
 
-    @pytest.mark.polarion("CNV-15259")
     def test_client_migrates_between_non_server_nodes(
         self, admin_client, ip_family, localnet_stuntime_client_vm, active_ping
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72773 # <skip-jira-utils-check>
+        Polarion: CNV-15259
+
         Test that measured stuntime does not exceed the global threshold when the client VM migrates between nodes
         while the client and server VMs remain on different nodes.
 
@@ -115,9 +119,11 @@ class TestMigrationStuntime:
             f"Stuntime {measured_stuntime}s exceeds threshold ({STUNTIME_THRESHOLD_SECONDS}s)"
         )
 
-    @pytest.mark.polarion("CNV-15260")
     def test_client_migrates_to_server_node(self, admin_client, ip_family, localnet_stuntime_client_vm, active_ping):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72773 # <skip-jira-utils-check>
+        Polarion: CNV-15260
+
         Test that measured stuntime does not exceed the global threshold when the client VM migrates
         from a node other than the node hosting the server VM onto the node hosting the server VM.
 
@@ -145,9 +151,11 @@ class TestMigrationStuntime:
             f"Stuntime {measured_stuntime}s exceeds threshold ({STUNTIME_THRESHOLD_SECONDS}s)"
         )
 
-    @pytest.mark.polarion("CNV-15261")
     def test_server_migrates_off_client_node(self, admin_client, ip_family, localnet_stuntime_server_vm, active_ping):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72773 # <skip-jira-utils-check>
+        Polarion: CNV-15261
+
         Test that measured stuntime does not exceed the global threshold when the server
         VM migrates from the node hosting the client VM into a different node.
 
@@ -175,11 +183,13 @@ class TestMigrationStuntime:
             f"Stuntime {measured_stuntime}s exceeds threshold ({STUNTIME_THRESHOLD_SECONDS}s)"
         )
 
-    @pytest.mark.polarion("CNV-15262")
     def test_server_migrates_between_non_client_nodes(
         self, admin_client, ip_family, localnet_stuntime_server_vm, active_ping
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72773 # <skip-jira-utils-check>
+        Polarion: CNV-15262
+
         Test that measured stuntime does not exceed the global threshold when the server VM migrates between nodes
         while the client and server VMs remain on different nodes.
 
@@ -207,9 +217,11 @@ class TestMigrationStuntime:
             f"Stuntime {measured_stuntime}s exceeds threshold ({STUNTIME_THRESHOLD_SECONDS}s)"
         )
 
-    @pytest.mark.polarion("CNV-15263")
     def test_server_migrates_to_client_node(self, admin_client, ip_family, localnet_stuntime_server_vm, active_ping):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72773 # <skip-jira-utils-check>
+        Polarion: CNV-15263
+
         Test that measured stuntime does not exceed the global threshold when the server VM migrates from a node
         other than the node hosting the client VM onto the node hosting the client VM.
 
