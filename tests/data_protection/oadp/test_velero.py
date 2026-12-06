@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 from ocp_resources.datavolume import DataVolume
 
@@ -12,6 +14,8 @@ from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_10SEC, TIMEOUT_15
 from utilities.oadp import check_file_in_running_vm
 from utilities.storage import verify_file_in_windows_vm
 from utilities.virt import process_and_create_vm, running_vm, wait_for_running_vm
+
+LOGGER = logging.getLogger(__name__)
 
 pytestmark = pytest.mark.usefixtures("skip_if_no_storage_class_for_snapshot")
 
@@ -208,3 +212,14 @@ def test_vm_backup_and_restore_rhel_vm_template(
         running_vm(vm=virtual_machine, check_ssh_connectivity=False)
     finally:
         virtual_machine.clean_up()
+
+    # CNV-103082: restored golden-image DV has no ownerRef to the VMT, so deleting the
+    # VMT does not delete the DV/PVC. Remove leftovers explicitly to avoid storage buildup.
+    rhel_virtual_machine_template.delete(wait=True)
+    if golden_image_data_volume.exists:
+        LOGGER.warning(
+            f"Golden-image DataVolume {golden_image_data_volume.name} remained after "
+            f"VirtualMachineTemplate {rhel_virtual_machine_template.name} delete "
+            f"(CNV-103082: ownership not preserved after restore); deleting manually"
+        )
+        golden_image_data_volume.delete(wait=True)
