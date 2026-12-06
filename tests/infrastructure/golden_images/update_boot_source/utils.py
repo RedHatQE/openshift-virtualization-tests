@@ -4,8 +4,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-import requests
-from bs4 import BeautifulSoup
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.template import Template
@@ -16,7 +14,6 @@ if TYPE_CHECKING:
     from ocp_resources.data_source import DataSource
     from ocp_resources.namespace import Namespace
 
-from packaging.version import Version
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler, retry
 
@@ -32,7 +29,6 @@ from utilities.constants.timeouts import (
     TIMEOUT_30SEC,
 )
 from utilities.exceptions import ResourceValueError
-from utilities.infra import generate_openshift_pull_secret_file
 from utilities.ssp import (
     get_data_import_crons,
     matrix_auto_boot_data_import_cron_prefixes,
@@ -43,7 +39,6 @@ from utilities.storage import (
     RESOURCE_MANAGED_BY_DATA_IMPORT_CRON_LABEL,
     construct_datavolume_source_dict,
 )
-from utilities.virt import get_oc_image_info
 
 LOGGER = logging.getLogger(__name__)
 
@@ -114,76 +109,6 @@ def get_all_dic_volume_names(client: DynamicClient, namespace: str) -> list[str]
         ]
 
     return _fetch_volume_names(PersistentVolumeClaim) + _fetch_volume_names(VolumeSnapshot)
-
-
-def get_all_release_versions_from_docs(major_ver_num: int) -> list[int]:
-    """
-    Parse the documentation index page to get all release notes versions.
-
-    Fetches the Red Hat Enterprise Linux documentation index page for the specified
-    major version and extracts all available minor release version numbers from
-    the release notes links.
-
-    Args:
-        major_ver_num: Major version number (e.g., 8, 9, 10).
-
-    Returns:
-        Sorted list of minor version numbers (e.g., [0, 1, 2, 3, 4, 5, 6, 7]).
-
-    Raises:
-        requests.RequestException: If the HTTP request to the documentation page fails.
-    """
-    url = f"https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/{major_ver_num}/"
-    # docs.redhat.com returns 403 unless the User-Agent starts with "curl/"
-    response = requests.get(
-        url=url,
-        timeout=TIMEOUT_30SEC,
-        headers={"User-Agent": "curl/openshift-virtualization-tests"},
-    )
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    versions = []
-    pattern = re.compile(
-        rf"/en/documentation/red_hat_enterprise_linux/{major_ver_num}/"
-        rf"(?:html/{major_ver_num}\.|whats_new-red_hat_enterprise_linux_{major_ver_num}_)"
-        rf"(\d+)_release_notes"
-    )
-
-    for link in soup.find_all("a", href=True):
-        match = pattern.search(string=link.get("href", ""))
-        if match:
-            versions.append(int(match.group(1)))
-    versions = sorted(set(versions))
-    return versions
-
-
-def get_image_version(image: str) -> str | None:
-    """
-    Extract the major.minor version from an image's version label.
-
-    Retrieves image information and extracts the version label, returning
-    only the major and minor version components (e.g., "8.9" from "8.9.0").
-
-    Args:
-        image: Image reference string.
-
-    Returns:
-        Version string in "major.minor" format (e.g., "8.9"), or None if:
-        - The image information cannot be retrieved
-        - The version label is not present in the image metadata
-    """
-    image_info = get_oc_image_info(
-        image=image,
-        pull_secret=generate_openshift_pull_secret_file(),
-    )
-    full_version = image_info.get("config", {}).get("config", {}).get("Labels", {}).get("version")
-    try:
-        version = Version(version=full_version)
-        return f"{version.major}.{version.minor}"
-    except ValueError, AttributeError, TypeError:
-        LOGGER.warning(f"No RHEL version was found from: {image}")
-        return None
 
 
 def wait_for_existing_auto_update_data_import_crons(admin_client: DynamicClient, namespace: Namespace) -> None:

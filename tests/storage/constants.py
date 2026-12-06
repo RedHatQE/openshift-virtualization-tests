@@ -31,3 +31,11 @@ NO_STORAGE_CLASS_FAILURE_MESSAGE = (
     f"--tc={STORAGE_CLASS_A}:<storage_class_name> "
     f"--tc={STORAGE_CLASS_B}:<storage_class_name>"
 )
+
+DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION = "cdi.kubevirt.io/storage.import.imageStreamDockerRef"
+
+RHEL8_STR = "rhel8"
+RHEL8_IMAGE_STREAM = f"{RHEL8_STR}-image-stream"
+# Login Red Hat Registry using the Customer Portal credentials,
+# and get the rhel8 digest from oc image info registry.redhat.io/rhel8/rhel-guest-image:8.4.0-423
+RHEL8_DIGEST = "947541648d7f12fd56d2224d55ce708d369f76ffeb4938c8846b287197f30970"

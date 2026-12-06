@@ -12,8 +12,10 @@ import requests
 from ocp_resources.cluster_role import ClusterRole
 from ocp_resources.config_map import ConfigMap
 from ocp_resources.daemon_set import DaemonSet
+from ocp_resources.data_import_cron import DataImportCron
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.hostpath_provisioner import HostPathProvisioner
+from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.resource import Resource
 from ocp_resources.role_binding import RoleBinding
 from ocp_resources.route import Route
@@ -21,11 +23,16 @@ from ocp_resources.service import Service
 from ocp_resources.storage_class import StorageClass
 from ocp_resources.storage_profile import StorageProfile
 from ocp_resources.upload_token_request import UploadTokenRequest
+from ocp_resources.volume_snapshot import VolumeSnapshot
 from pyhelper_utils.shell import run_ssh_commands
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
-from tests.storage.constants import BLANK_DV_SIZE, NO_STORAGE_CLASS_FAILURE_MESSAGE
+from tests.storage.constants import (
+    BLANK_DV_SIZE,
+    DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION,
+    NO_STORAGE_CLASS_FAILURE_MESSAGE,
+)
 from utilities import console
 from utilities.constants import Images
 from utilities.constants.cluster import LS_COMMAND
@@ -33,6 +40,7 @@ from utilities.constants.components import CDI_UPLOADPROXY
 from utilities.constants.timeouts import (
     TIMEOUT_1MIN,
     TIMEOUT_2MIN,
+    TIMEOUT_3MIN,
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
     TIMEOUT_20SEC,
@@ -48,6 +56,8 @@ from utilities.storage import (
     construct_datavolume_source_dict,
     create_dv,
     get_containers_for_pods_with_pvc,
+    wait_for_succeeded_dv,
+    wait_for_volume_snapshot_ready_to_use,
 )
 from utilities.virt import (
     VirtualMachineForTests,
@@ -602,3 +612,99 @@ def mount_hotplug_volume(vm: VirtualMachineForTests, device: str, mount_path: st
         wait_timeout=TIMEOUT_2MIN,
         sleep=TIMEOUT_5SEC,
     )
+
+
+def wait_for_data_import_cron_imported_digest(data_import_cron: DataImportCron, expected_digest: str) -> None:
+    """
+    Wait until a DataImportCron completes an import of the expected image digest.
+
+    Polls until the digest recorded by the DataImportCron (in the
+    ``cdi.kubevirt.io/storage.import.imageStreamDockerRef`` annotation) matches
+    ``expected_digest``, and the DataImportCron's UpToDate condition confirms the
+    import of that digest completed successfully.
+
+    Args:
+        data_import_cron: The DataImportCron to verify.
+        expected_digest: The sha256 digest (hex, without the ``sha256:`` prefix) the
+            DataImportCron is expected to import.
+
+    Raises:
+        TimeoutExpiredError: If the DataImportCron does not complete an import of the
+            expected digest within the timeout.
+    """
+
+    def _imported_expected_digest() -> bool:
+        cron_instance = data_import_cron.instance
+        if cron_instance.status is None:
+            return False
+        if not any(
+            condition["type"] == DataImportCron.Condition.UP_TO_DATE and condition["status"] == "True"
+            for condition in cron_instance.status.conditions
+        ):
+            return False
+        image_ref = cron_instance.metadata.annotations[DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION]
+        return image_ref.endswith(f"@sha256:{expected_digest}")
+
+    try:
+        for sample in TimeoutSampler(
+            wait_timeout=TIMEOUT_5MIN,
+            sleep=TIMEOUT_5SEC,
+            func=_imported_expected_digest,
+        ):
+            if sample:
+                return
+    except TimeoutExpiredError:
+        LOGGER.error(f"DataImportCron {data_import_cron.name} did not complete an import of digest {expected_digest}")
+        raise
+
+
+def wait_for_succeeded_imported_object(
+    namespace: str,
+    name: str,
+    storage_with_import_cron_source_snapshot: bool,
+    client: DynamicClient,
+) -> None:
+    """
+    Wait until the DataImportCron imported object (DataVolume/PVC or VolumeSnapshot) succeeds.
+
+    Args:
+        namespace: Namespace where the imported object was created by the DataImportCron.
+        name: Name of the imported object.
+        storage_with_import_cron_source_snapshot: True if the DataImportCron source format is
+            a VolumeSnapshot, False if it is a DataVolume/PVC.
+        client: Client for the imported object lookups.
+    """
+    if storage_with_import_cron_source_snapshot:
+        wait_for_volume_snapshot_ready_to_use(namespace=namespace, name=name, client=client)
+    else:
+        wait_for_succeeded_dv(namespace=namespace, dv_name=name, client=client)
+
+
+def assert_first_imported_object_was_deleted(namespace: str, name: str, client: DynamicClient) -> None:
+    """
+    Verify that the first object imported by the DataImportCron was garbage-collected (deleted).
+
+    Args:
+        namespace: Namespace where the imported object was created by the DataImportCron.
+        name: Name of the imported object.
+        client: Client for the imported object lookups.
+
+    Raises:
+        TimeoutExpiredError: If the object still exists when the timeout expires, meaning
+            garbage collection did not delete it.
+    """
+    samples = TimeoutSampler(
+        wait_timeout=TIMEOUT_3MIN,
+        sleep=TIMEOUT_5SEC,
+        func=lambda: (
+            PersistentVolumeClaim(namespace=namespace, name=name, client=client).exists
+            or VolumeSnapshot(namespace=namespace, name=name, client=client).exists
+        ),
+    )
+    try:
+        for sample in samples:
+            if not sample:
+                return
+    except TimeoutExpiredError:
+        LOGGER.error(f"Garbage collection failed, first object '{name}' was not deleted")
+        raise
