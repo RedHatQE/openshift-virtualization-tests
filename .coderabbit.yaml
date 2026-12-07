@@ -190,25 +190,29 @@ reviews:
         outstanding migration debt and flag any extension, copy, or new occurrence.
 
         ## Error contract for resource lookups
-        Each helper that reads a resource MUST expose one documented absence
-        contract naming the resource: a contextual exception, or — when absence
-        is a normal outcome — a documented optional return (e.g.
-        `find_pod(...) -> Pod | None`). Flag as MEDIUM a helper that mixes error
-        styles for the same lookup (e.g. a hand-rolled `ValueError` for one
-        missing field plus an undocumented `KeyError`, `IndexError`, or client
-        `NotFoundError` for another), that both raises and returns `None` for
-        absence, or whose docstring `Raises:` section lists implementation-detail
-        exceptions instead of the contextual exception it raises. Wrapper signals
-        are inputs to that contract, not the contract itself: `.instance` raises
-        `kubernetes.dynamic.exceptions.NotFoundError`, `.exists` catches it and
-        returns `None` without raising, and the wrapper's existence check raises
-        `ResourceNotFoundError` when `ensure_exists=True` was passed (at
-        construction time, so a resource can still disappear later).
-        `ResourceNotFoundError` also comes from other paths — kubernetes API
-        discovery for an unknown kind, and helpers such as
-        `VirtualMachineInstance.get_virt_launcher_pod()` for a missing dependent
-        object. Require the helper to map whichever signal it uses onto its
-        documented contract.
+        - Do NOT catch and re-wrap exceptions already raised with context by
+          `openshift-python-wrapper` (`.instance` ->
+          `kubernetes.dynamic.exceptions.NotFoundError`, `ensure_exists=True`
+          at `__init__` and helpers such as
+          `VirtualMachineInstance.get_virt_launcher_pod()` ->
+          `kubernetes.dynamic.exceptions.ResourceNotFoundError`, unknown-kind
+          discovery -> `ResourceNotFoundError` for fixed `api_version` or
+          `NotImplementedError` for `api_group`-only) or any underlying source.
+          Flag redundant catch-and-re-wrap as MEDIUM; catching for recovery,
+          cleanup, retries, or an intentional optional contract remains valid.
+        - Optional helpers (`-> T | None`) must never both raise and return
+          `None` for the same absence condition (flag as MEDIUM): use `.exists`
+          (catches `NotFoundError` only, returns `ResourceInstance | None`) for
+          named handles, `Resource.get(...)` for selector queries, or check
+          parent `.exists` before narrowly catching a dependent-resource
+          `ResourceNotFoundError`.
+        - For optional/conditionally populated fields on a fetched resource or
+          dict (`AttributeError`/`TypeError` on `ResourceField`, `KeyError`/
+          `IndexError` on dicts/lists), validate and — unless returning `None`
+          under an intentional optional contract — raise one consistent
+          contextual exception (flag mixed styles as MEDIUM). Do NOT demand
+          defensive checks on schema-guaranteed fields.
+        - Do NOT ask to modify untouched shared helpers outside the PR's scope.
 
         ## Approval Policy
         You may approve the PR when ALL of the following are true:
@@ -661,6 +665,20 @@ knowledge_base:
           traceability links on modification, and justify deletion.
           Historical labels and inherited links remain valid for legacy retention.
         - Partial coverage without justification blocks merge.
+
+    # Link to openshift-python-wrapper so CodeRabbit inspects actual ocp_resources behavior
+    - repository: "RedHatQE/openshift-python-wrapper"
+      instructions: |
+        Provides `ocp_resources` for OpenShift/Kubernetes and KubeVirt
+        resources. Inspect actual implementations here before flagging wrapper
+        API usage or exception handling.
+
+        Version skew: this linked repo reflects `main`, while a PR uses the
+        exact version pinned in the PR's `uv.lock` (inherited from its target
+        branch when unchanged; `pyproject.toml` holds only the constraint,
+        including on `cnv-4.x`/`cnv-5.0`). Cross-check `uv.lock` before
+        flagging missing classes, signatures, deprecations, or
+        runtime/exception behavior.
 
   # Enable code guidelines enforcement from AGENTS.md (single source of truth)
   code_guidelines:

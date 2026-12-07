@@ -10,11 +10,12 @@ from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.namespace import Namespace
 from ocp_resources.resource_claim_template import ResourceClaimTemplate
 
+from libs.net.ip import filter_link_local_addresses
 from libs.net.traffic_generator import active_tcp_connections
-from libs.net.vmspec import wait_for_ifaces_status
+from libs.net.vmspec import lookup_iface_status
 from libs.vm.oper import run_vms
+from tests.network.libs.connectivity import poll_tcp_connectivity
 from tests.network.ovs_dpdk.libovsdpdk import (
-    GUEST_OVS_DPDK_IFACE_NAME,
     OVS_DPDK_INTERFACE_NAME,
     OVS_DPDK_RESOURCE_CLAIM_TEMPLATE_NAME,
     REF_VM_HOST_ADDRESS,
@@ -24,6 +25,7 @@ from tests.network.ovs_dpdk.libovsdpdk import (
     ovs_dpdk_hco_cnv_integration_patch,
     ovs_dpdk_resource_claim_template_spec,
     ovs_dpdk_vm,
+    wait_for_ovs_dpdk_ifaces_status,
 )
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.infra import create_ns, generate_namespace_name
@@ -119,16 +121,7 @@ def under_test_ref_running_vms(
     ovs_dpdk_under_test_vm: BaseVirtualMachine,
 ) -> tuple[BaseVirtualMachine, BaseVirtualMachine]:
     run_vms(vms=(ovs_dpdk_under_test_vm, ovs_dpdk_ref_vm))
-    for vm in (ovs_dpdk_under_test_vm, ovs_dpdk_ref_vm):
-        cloud_init_addresses = vm.cloud_init_network_data.ethernets[GUEST_OVS_DPDK_IFACE_NAME].addresses or []
-        wait_for_ifaces_status(
-            vm=vm,
-            ip_addresses_by_spec_net_name={
-                OVS_DPDK_INTERFACE_NAME: [
-                    str(ipaddress.ip_interface(address=address).ip) for address in cloud_init_addresses
-                ],
-            },
-        )
+    wait_for_ovs_dpdk_ifaces_status(vms=(ovs_dpdk_under_test_vm, ovs_dpdk_ref_vm))
     return ovs_dpdk_under_test_vm, ovs_dpdk_ref_vm
 
 
@@ -180,4 +173,30 @@ def ovs_dpdk_under_test_migrated_vm(
     """
     under_test_vm = under_test_ref_running_vms[0]
     migrate_vm_and_verify(vm=under_test_vm, client=admin_client)
+    return under_test_vm
+
+
+@pytest.fixture(scope="module")
+def ovs_dpdk_baseline_connectivity(
+    under_test_ref_running_vms: tuple[BaseVirtualMachine, BaseVirtualMachine],
+) -> None:
+    client_vm, server_vm = under_test_ref_running_vms
+    ref_iface = lookup_iface_status(vm=server_vm, iface_name=OVS_DPDK_INTERFACE_NAME)
+    for server_ip in filter_link_local_addresses(ip_addresses=ref_iface.ipAddresses):
+        poll_tcp_connectivity(
+            client_vm=client_vm,
+            server_vm=server_vm,
+            server_ip=str(server_ip),
+        )
+
+
+@pytest.fixture(scope="module")
+def ovs_dpdk_under_test_vm_after_restart(
+    under_test_ref_running_vms: tuple[BaseVirtualMachine, BaseVirtualMachine],
+    ovs_dpdk_baseline_connectivity: None,
+) -> BaseVirtualMachine:
+    under_test_vm = under_test_ref_running_vms[0]
+    under_test_vm.restart(wait=True)
+    under_test_vm.wait_for_agent_connected()
+    wait_for_ovs_dpdk_ifaces_status(vms=(under_test_vm,))
     return under_test_vm

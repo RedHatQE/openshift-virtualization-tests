@@ -1,5 +1,9 @@
 import logging
 
+import pytest
+
+from utilities.constants.pytest import QUARANTINED
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -15,6 +19,11 @@ class TestDataImportCronPvcSource:
             condition=imported_data_source.Condition.READY, status=imported_data_source.Condition.Status.TRUE
         )
 
+    @pytest.mark.polarion("CNV-11858")
+    @pytest.mark.xfail(
+        reason=f"{QUARANTINED}: Intermittent Btrfs checksum errors on the imported boot disk, CNV-102937",
+        run=False,
+    )
     def test_data_import_cron_vm_from_import_pvc(
         self, namespace, data_import_cron_with_pvc_source, vm_for_data_source_import
     ):
