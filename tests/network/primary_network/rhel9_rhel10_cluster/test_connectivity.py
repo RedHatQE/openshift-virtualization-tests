@@ -28,7 +28,6 @@ class TestConnectivity:
         - Ping from the client VM to the server VM succeeds
     """
 
-    @pytest.mark.polarion("CNV-15950")
     def test_primary_connectivity_reestablished_after_server_migration_to_rhcos10(
         self,
         subtests,
@@ -37,6 +36,9 @@ class TestConnectivity:
         primary_server_vm,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-77027 # <skip-jira-utils-check>
+        Polarion: CNV-15950
+
         Test that network connectivity over the primary network can be re-established after
         the server VM migrates from an RHCOS 9 node to an RHCOS 10 node.
 
@@ -63,7 +65,6 @@ class TestConnectivity:
                     timeout=20,
                 )
 
-    @pytest.mark.polarion("CNV-15967")
     def test_primary_connectivity_reestablished_after_server_migration_to_rhcos9(
         self,
         subtests,
@@ -72,6 +73,9 @@ class TestConnectivity:
         primary_server_vm,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-77027 # <skip-jira-utils-check>
+        Polarion: CNV-15967
+
         Test that network connectivity over the primary network can be re-established after
         the server VM migrates from an RHCOS 10 node to an RHCOS 9 node.
 
