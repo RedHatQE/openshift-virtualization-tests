@@ -167,7 +167,8 @@ Indicators:
   `kube-apiserver` HTTP 500 errors triggered by valid CNV operations (e.g., webhook or
   apiserver failure during a CNV rollout or placement change) — file against the
   OpenShift control plane unless a CNV webhook or APIService caused the 500 (contrast
-  with unrelated brief, self-healing cluster/API blips under `INFRASTRUCTURE`)
+  with independent external or cluster outages and unrelated brief, self-healing
+  cluster/API blips under `INFRASTRUCTURE`)
 
 `PRODUCT BUG` vs. `CODE ISSUE` boundary:
 
@@ -211,8 +212,10 @@ Guidance:
   scheduling or convergence delays across unrelated workloads, or concurrent unrelated
   API server latency/5xx spikes — not merely the failing VM's own slow boot). Brief
   HTTP 500 errors directly causally linked to a valid CNV operation remain `PRODUCT BUG`
-  (see `PRODUCT BUG` above). Record optional test hardening as a note in `details`; do
-  not flip the classification to `CODE ISSUE`.
+  (see `PRODUCT BUG` above), whereas HTTP 500 errors on valid CNV requests caused by an
+  independent external or cluster outage classify as `INFRASTRUCTURE` by primary
+  trigger. Record optional test hardening as a note in `details`; do not flip the
+  classification to `CODE ISSUE`.
 - Quarantined tests (`@pytest.mark.jira(..., run=False)`) are not product defects
   unless the failure mode is different from the quarantined issue.
 
@@ -745,7 +748,8 @@ incomplete and may be rejected.
 
 **Before classifying any failure as `PRODUCT BUG`, you MUST verify that the product
 code actually has the defect you're claiming when the relevant product or operator
-source is available in the workspace.**
+source is available in the workspace and the failing code path can be pinpointed
+(otherwise follow the unavailable-source fallback below).**
 
 Required steps before declaring PRODUCT BUG:
 
@@ -762,20 +766,23 @@ Required steps before declaring PRODUCT BUG:
    (otherwise follow the unavailable-source fallback below).
 3. **Trace the error to product code.** When the relevant source is available in the
    workspace, follow the error path from the test failure into the product/operator
-   source and show the specific product code that is malfunctioning; otherwise follow
-   the unavailable-source fallback below.
+   source and, when the failing code path can be pinpointed, show the specific
+   malfunctioning product code; if the source is unavailable or the exact code path
+   cannot be pinpointed, follow the unavailable-source fallback below.
 4. **Provide code-level evidence.** When product/operator source is available in the
-   workspace, your `archive_evidence` and `evidence` fields must reference specific
-   product source files, functions, or code paths — not just error messages from the
-   test side; otherwise cite direct artifact/cluster evidence and follow the
-   unavailable-source fallback below.
+   workspace and the failing code path can be pinpointed, your `archive_evidence` and
+   `evidence` fields must reference specific product source files, functions, or code
+   paths — not just error messages from the test side; if the source is unavailable or
+   the exact code path cannot be pinpointed, cite direct artifact/cluster evidence and
+   follow the unavailable-source fallback below.
 
 **Unavailable-source fallback:** If the relevant product or operator source code is not
 in the workspace (e.g., OpenShift control plane, ODF/OCS, or external operators) or the
 exact code path cannot be pinpointed, do not default to `CODE ISSUE`. Decide from
 artifact and cluster evidence between `INFRASTRUCTURE` (environmental or transient
 failure), `CODE ISSUE` (only with concrete evidence of a test bug), or `PRODUCT BUG`
-with `medium` or `low` confidence, documenting the source gap in `missing_information`.
+with `medium` or `low` confidence, documenting the missing source or unresolved code
+path in `missing_information`.
 
 ### Show Your Work: Product Code Investigation
 
