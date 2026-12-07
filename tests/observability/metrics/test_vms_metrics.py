@@ -509,7 +509,6 @@ class TestVmVnicInfo:
             metric_name=f"kubevirt_vmi_vnic_info{{name='{windows_vm_for_test.name}'}}",
         )
 
-    @pytest.mark.vlan
     @pytest.mark.parametrize(
         "query",
         [

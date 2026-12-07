@@ -10,7 +10,6 @@ from tests.network.utils import assert_no_ping
 from utilities.network import assert_ping_successful
 
 
-@pytest.mark.vlan
 class TestConnectivityLinuxBridge:
     @pytest.mark.gating
     @pytest.mark.post_upgrade
@@ -35,6 +34,7 @@ class TestConnectivityLinuxBridge:
     @pytest.mark.post_upgrade
     @pytest.mark.polarion("CNV-11123")
     @pytest.mark.ipv4
+    @pytest.mark.vlan
     @pytest.mark.s390x
     def test_positive_vlan_linux_bridge(
         self,
@@ -53,6 +53,7 @@ class TestConnectivityLinuxBridge:
 
     @pytest.mark.polarion("CNV-11131")
     @pytest.mark.ipv4
+    @pytest.mark.vlan
     @pytest.mark.s390x
     def test_negative_vlan_linux_bridge(
         self,
