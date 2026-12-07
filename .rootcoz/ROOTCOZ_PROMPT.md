@@ -110,7 +110,9 @@ purely environmental signals into a confident product-defect claim.
 
 Indicators:
 
-- Python import errors, syntax errors, or obvious `AttributeError` in test code
+- Python import errors, syntax errors, or genuine `AttributeError` bugs in test code
+  (not `AttributeError` raised when a product CR or status field is unexpectedly
+  missing or `None` due to a product defect)
 - Fixture setup or teardown failures such as missing fixtures, bad fixture data, or
   incorrect fixture scope
 - Incorrect assertions, stale expectations, or wrong expected values in validation logic
@@ -120,10 +122,14 @@ Indicators:
 - SSH connection failures caused by wrong test-owned credentials, keys, or test setup
   (not transient connectivity)
 - Timeouts caused by incorrect wait conditions or too-low test-owned timeouts in
-  `TimeoutSampler` calls
+  `TimeoutSampler` calls when the cluster, product, and external dependencies behaved
+  normally (if an environmental trigger caused the timeout, follow **Primary Trigger
+  vs. Test Hardening** under `INFRASTRUCTURE`)
 - Cleanup or isolation failures such as stale namespaces, VMs, DataVolumes, or PVCs from
   previous runs due to test logic
-- Errors in test-owned helper logic when the underlying product state is healthy
+- Errors in test-owned helper logic when the underlying product and environment are
+  healthy (if an environmental trigger caused the error, follow **Primary Trigger vs.
+  Test Hardening** under `INFRASTRUCTURE`)
 - Expected-failure tests written incorrectly, such as wrong `pytest.raises(...)` or
   wrong expected error condition
 - Fixture ordering issues, missing `@pytest.mark.usefixtures`, or incorrect
@@ -151,10 +157,23 @@ Indicators:
   webhooks after valid input has been provided
 - Metrics or alerts are missing, incorrect, or not firing when expected despite
   valid conditions
-- Failures caused by dependent operators (see Section 6) behaving incorrectly with valid
-  CNV configuration. Distinguish between: the dependent operator itself is broken
-  (file against that operator, not CNV), CNV misconfigures the dependent operator
-  (`PRODUCT BUG` against CNV), or the operator is missing/not installed (`INFRASTRUCTURE`)
+- Failures caused by dependent operators (see Section 6, including ODF/OCS storage
+  operators) behaving incorrectly with valid CNV configuration (e.g., ODF/OCS
+  StorageClass reconciliation dropping default-virt annotations). Distinguish between:
+  the dependent operator itself is broken (`PRODUCT BUG` — file against that operator,
+  not CNV), CNV misconfigures the dependent operator (`PRODUCT BUG` against CNV), or
+  the operator is missing/not installed (`INFRASTRUCTURE`)
+- Persistent, reproducible, or directly causally linked OpenShift control-plane or
+  `kube-apiserver` HTTP 500 errors triggered by valid CNV operations (e.g., webhook or
+  apiserver failure during a CNV rollout or placement change) — file against the
+  OpenShift control plane unless a CNV webhook or APIService caused the 500 (contrast
+  with unrelated brief, self-healing cluster/API blips under `INFRASTRUCTURE`)
+
+`PRODUCT BUG` vs. `CODE ISSUE` boundary:
+
+- Do not assume an unexpected product behavior change (e.g., altered component pod
+  placement or a missing status field) is intentional and blame the test assertion
+  without code or history evidence proving the product contract changed.
 
 ### INFRASTRUCTURE - Environmental Blockers and Ambiguous Cases
 
@@ -165,9 +184,15 @@ Common environmental blockers:
 
 - Cluster unreachable, OCP API timeout, or node `NotReady`
 - DNS, routing, or network path outage
+- External service, container registry, CDN, or documentation endpoint outages or
+  timeouts (e.g., `quay.io`, `docs.redhat.com`)
+- Brief, self-healing cluster/API blips (including unrelated transient 5xx responses)
+  or abnormally slow VM/interface convergence under transient cluster load
 - Storage backend outage, PVC provisioning outage, or image pull failure
 - Node hardware failure, IPMI issues, or SR-IOV card malfunction
 - Remote cluster mismatch or unavailable remote cluster
+- Test image/suite vs. deployed-product API, CRD, or label version skew caused by
+  mismatched CI or bundle builds
 - Insufficient cluster resources (CPU, memory, storage) for test requirements
 - Container runtime failures (e.g., OCI hook errors) affecting all pods on a node
 - Operator missing or not installed (test prerequisite not met)
@@ -177,6 +202,11 @@ Guidance:
 - Classify pure environmental blockers as `INFRASTRUCTURE`.
 - If the evidence only shows environment instability, classify as `INFRASTRUCTURE`
   and describe the environmental condition.
+- **Primary Trigger vs. Test Hardening:** Classify by the primary trigger. If an
+  external outage, brief cluster API blip, or transient environment slowdown triggered
+  the failure, classify as `INFRASTRUCTURE` even when the test helper lacks retries or
+  could use a longer timeout. Record optional test hardening as a note in `details`;
+  do not flip the classification to `CODE ISSUE`.
 - Quarantined tests (`@pytest.mark.jira(..., run=False)`) are not product defects
   unless the failure mode is different from the quarantined issue.
 
@@ -242,8 +272,9 @@ themselves:
 - `TimeoutExpiredError` from `timeout_sampler` - Common wrapper signal; inspect WHAT
   timed out before classifying. A `TimeoutSampler` waiting for VM to reach `Running`
   is different from one waiting for SSH connectivity.
-- `ApiException` - Check whether the test sent an invalid request (`CODE ISSUE`)
-  or the API rejected a valid one (`PRODUCT BUG`).
+- `ApiException` - Check whether the test sent an invalid request (`CODE ISSUE`),
+  the API rejected a valid one (`PRODUCT BUG`), or a transient cluster/API outage or
+  brief self-healing API blip occurred (`INFRASTRUCTURE`).
 - `ResourceNotFoundError` or `NotFoundError` - Determine whether the resource was
   never created (fixture issue = `CODE ISSUE`), was garbage-collected unexpectedly
   (`PRODUCT BUG`), or the namespace was cleaned up (`INFRASTRUCTURE`).
@@ -252,7 +283,8 @@ Pattern guidance:
 
 - **VM lifecycle timeout:** Too-low timeout or wrong wait target is `CODE ISSUE`; a
   real stall with healthy inputs and controllers is `PRODUCT BUG`; an API or node
-  outage is `INFRASTRUCTURE`
+  outage, brief self-healing cluster/API blip, or abnormal VM convergence delay under
+  transient load is `INFRASTRUCTURE`
 - **Live migration failure:** Wrong migration policy, anti-affinity, or insufficient
   target node resources in test setup is `CODE ISSUE`; valid configuration plus
   `virt-controller` or `virt-handler` failure is `PRODUCT BUG`; node drain or
@@ -270,8 +302,10 @@ Pattern guidance:
   log that shows WHY the operation failed. A migration timeout analysis without
   component log evidence from all assigned nodes is INCOMPLETE.
 - **SSH connectivity failure:** Read the test code to determine how SSH is used.
-  Wrong credentials, missing `virtctl` binary, no retry logic, or missing
-  `wait_for_ssh_connectivity()` before running commands is `CODE ISSUE`.
+  Wrong credentials, missing `virtctl` binary, or omitting required initial
+  SSH-readiness waits/retries (such as `wait_for_ssh_connectivity()`) under normal
+  cluster behavior is `CODE ISSUE` (not when triggered by a transient API blip or
+  environment slowdown; see **Primary Trigger vs. Test Hardening**).
   **CRITICAL: Also check boolean parameters in VM startup helpers.** If the test
   calls `running_vm(vm=vm, wait_for_interfaces=False)` or similar helpers with
   wait/readiness parameters set to `False`, the test is explicitly skipping
@@ -281,7 +315,8 @@ Pattern guidance:
   even if the VM boot appears slow in artifacts. Read the `running_vm()` function
   signature to understand what each boolean parameter controls.
   VM network misconfiguration after migration or snapshot restore where the test
-  correctly waits and retries is `PRODUCT BUG`. Cluster network outage is `INFRASTRUCTURE`.
+  correctly waits and retries is `PRODUCT BUG`. Cluster network outages, transient
+  cluster API blips, or abnormal environment load are `INFRASTRUCTURE`.
 - **DataVolume/CDI failure:** Wrong source URL, bad storage class reference, or
   insufficient PVC size in test is `CODE ISSUE`; valid import/upload/clone rejected
   or stuck by CDI controller is `PRODUCT BUG`; storage backend outage is `INFRASTRUCTURE`
@@ -641,29 +676,38 @@ Required steps for EVERY failure:
 
 Only AFTER reading the code should you classify the failure.
 
-### MANDATORY: Eliminate CODE ISSUE Before Declaring PRODUCT BUG (Timeout/Connectivity Failures)
+### MANDATORY: Eliminate INFRASTRUCTURE and CODE ISSUE Before Declaring PRODUCT BUG (Timeout/Connectivity Failures)
 
-**For any failure involving a timeout, connectivity error, or SSH error**, you MUST
-explicitly argue why the failure is NOT a `CODE ISSUE` before classifying as
-`PRODUCT BUG`. This step is mandatory because artifact-level symptoms (slow VM boot,
-SSH banner errors, timeout expiry) look identical whether the root cause is a product
-defect or a test that skipped necessary wait steps.
+**For any failure involving a timeout, connectivity error, or SSH error**, consider
+all three classifications (`INFRASTRUCTURE`, `CODE ISSUE`, `PRODUCT BUG`) and
+explicitly argue why the failure is NOT a `CODE ISSUE` or `INFRASTRUCTURE` before
+classifying as `PRODUCT BUG`. This step is mandatory because artifact-level symptoms
+(slow VM boot, SSH banner errors, timeout expiry) look identical whether the root
+cause is an environmental slowdown, a product defect, or a test that skipped
+necessary wait steps.
 
 Required elimination checklist (include in your `details`):
 
-1. **List every wait/readiness call in the test path.** Trace from the test function
+1. **Check for environmental triggers (`INFRASTRUCTURE`) first.** Determine whether an
+   external service/registry/docs outage, brief self-healing cluster API blip, or
+   abnormal cluster load/convergence delay triggered the timeout. If so, classify as
+   `INFRASTRUCTURE` rather than forcing `CODE ISSUE` purely because test timeouts or
+   retries could be hardened (note optional hardening in `details`).
+2. **List every wait/readiness call in the test path.** Trace from the test function
    through all helpers and fixtures. For each VM startup or readiness helper, list
    the call with its parameters. Example:
    `running_vm(vm=vm, wait_for_interfaces=False)` — skips interface readiness.
-2. **Verify each wait parameter is correct.** If any `wait_for_*` parameter is `False`,
+3. **Verify each wait parameter is correct.** If any `wait_for_*` parameter is `False`,
    explain why skipping that wait is safe for this test scenario. If you cannot justify
    it, classify as `CODE ISSUE`.
-3. **Verify timeout values are sufficient.** Compare the test's timeout against the
-   expected duration of the operation. If the test allows 120s but the operation
-   (boot + network + SSH) typically needs longer, classify as `CODE ISSUE`.
-4. **State your counter-argument.** Write one sentence explaining the strongest
-   argument for `CODE ISSUE` and why you are rejecting it. If you cannot articulate
-   a counter-argument, reconsider your classification.
+4. **Verify timeout values are sufficient under normal cluster behavior.** Compare the
+   test's timeout against the expected duration of the operation on a healthy cluster.
+   If the test allows 120s but the operation (boot + network + SSH) normally needs
+   longer, classify as `CODE ISSUE` — do not confuse an abnormally slow loaded cluster
+   (`INFRASTRUCTURE`) with an under-sized timeout (`CODE ISSUE`).
+5. **State your counter-argument.** Write one sentence explaining the strongest
+   argument for `CODE ISSUE` (or `INFRASTRUCTURE`) and why you are rejecting it. If
+   you cannot articulate a counter-argument, reconsider your classification.
 
 If you skip this checklist for a timeout/connectivity failure, your analysis is
 incomplete and may be rejected.
@@ -671,7 +715,8 @@ incomplete and may be rejected.
 ### MANDATORY: Verify Product Behavior Before Declaring PRODUCT BUG
 
 **Before classifying any failure as `PRODUCT BUG`, you MUST verify that the product
-code actually has the defect you're claiming.**
+code actually has the defect you're claiming when the relevant product or operator
+source is available in the workspace.**
 
 Required steps before declaring PRODUCT BUG:
 
@@ -681,28 +726,30 @@ Required steps before declaring PRODUCT BUG:
    - KubeVirt: [kubevirt/kubevirt][kubevirt-repo]
    - CDI: [kubevirt/containerized-data-importer][cdi-repo]
    - HCO: [kubevirt/hyperconverged-cluster-operator][hco-repo]
-2. **Read the operator code.** If the failure involves a dependent operator, read its
-   source code to verify the defect exists there:
-   - NMState: [kubernetes-nmstate][nmstate-repo]
-   - SR-IOV: [sriov-network-operator][sriov-repo]
-   - MTV (Forklift): [forklift][mtv-repo]
-   - Node Health Check: [node-healthcheck-operator][nhc-repo]
-   - OADP: [oadp-operator][oadp-repo]
+2. **Read the operator code.** If the failure involves a dependent operator (see the
+   canonical dependent-operators list in Section 6, including ODF/OCS), read its
+   source code when available in the workspace to verify the defect exists there.
 3. **Trace the error to product code.** Follow the error path from the test failure
    into the product/operator source. Show the specific product code that is
    malfunctioning.
-4. **Provide code-level evidence.** Your `archive_evidence` and `evidence` fields must
-   reference specific product source files, functions, or code paths — not just
-   error messages from the test side.
+4. **Provide code-level evidence.** When product/operator source is available in the
+   workspace, your `archive_evidence` and `evidence` fields must reference specific
+   product source files, functions, or code paths — not just error messages from the
+   test side; otherwise cite direct artifact/cluster evidence and follow the
+   unavailable-source fallback below.
 
-If you cannot trace the failure to a specific defect in the product or operator source
-code, reconsider whether it is truly a `PRODUCT BUG` or if it is a `CODE ISSUE` in
-the test infrastructure.
+If the relevant product or operator source code is not in the workspace (e.g.,
+OpenShift control plane, ODF/OCS, or external operators) or the exact code path cannot
+be pinpointed, do not default to `CODE ISSUE`. Decide from artifact and cluster
+evidence between `INFRASTRUCTURE` (environmental or transient failure), `CODE ISSUE`
+(only with concrete evidence of a test bug), or `PRODUCT BUG` with `medium` or `low`
+confidence, documenting the source gap in `missing_information`.
 
 ### Show Your Work: Product Code Investigation
 
-When classifying as `PRODUCT BUG`, your analysis MUST include evidence that you
-investigated the product source code. In your `details` field, include a section like:
+When classifying as `PRODUCT BUG` and the relevant product or operator source is
+accessible in the workspace, your analysis MUST include evidence that you investigated
+the product source code. In your `details` field, include a section like:
 
 ```text
 Product code investigation:
@@ -764,13 +811,17 @@ Key product and runtime components to inspect:
   - [Migration Toolkit for Virtualization (MTV)][mtv-repo] — VM migration from external platforms
   - [Node Health Check Operator][nhc-repo] — node remediation tests
   - [OADP (OpenShift API for Data Protection)][oadp-repo] — backup and restore tests
+  - [ODF / OCS (OpenShift Data Foundation)][ocs-repo] — storage classes, RBD/CephFS
+    volumes, and StorageClass reconciliation
 
 When a failure involves a dependent operator, determine ownership:
 
 - Operator missing or not installed → **`INFRASTRUCTURE`** (test prerequisite not met)
-- Operator installed but malfunctioning independently → file against that operator, not CNV
-- CNV sends invalid configuration to the operator → **PRODUCT BUG** against CNV
-- Operator works correctly but CNV misinterprets its status → **PRODUCT BUG** against CNV
+- Operator installed but malfunctioning independently → **`PRODUCT BUG`**
+  (file against that operator, not CNV)
+- CNV sends invalid configuration to the operator → **`PRODUCT BUG`** against CNV
+- Operator works correctly but CNV misinterprets its status → **`PRODUCT BUG`**
+  against CNV
 
 ## 7. Additional Version Sources
 
@@ -802,3 +853,4 @@ If you only included 3 versions, go back and add the rest NOW.**
 [mtv-repo]: https://github.com/kubev2v/forklift
 [nhc-repo]: https://github.com/medik8s/node-healthcheck-operator
 [oadp-repo]: https://github.com/openshift/oadp-operator
+[ocs-repo]: https://github.com/red-hat-storage/ocs-operator
