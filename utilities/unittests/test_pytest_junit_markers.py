@@ -197,7 +197,7 @@ class TestRecordItemMarkersForDatadog:
 
     def test_preserves_existing_user_properties(self) -> None:
         """Existing item.user_properties entries are preserved untouched."""
-        existing_properties = [("polarion-testcase-id", "CNV-1234"), ("custom_key", "custom_value")]
+        existing_properties = [("polarion-testcase-id", "sample-case-id"), ("custom_key", "custom_value")]
         mock_item = MagicMock()
         mock_item.user_properties = list(existing_properties)
         mock_item.iter_markers.return_value = [SimpleNamespace(name="gating")]
@@ -462,7 +462,7 @@ class TestPytestJunitMarkersIntegration:
 
 
                 @pytest.mark.smoke
-                @pytest.mark.jira("CNV-12345")
+                @pytest.mark.jira("sample-ticket")
                 @pytest.mark.order(1)
                 @pytest.mark.usefixtures("sample_fixture")
                 @pytest.mark.parametrize("param_value", ["alpha"])
