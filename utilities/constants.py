@@ -25,6 +25,7 @@ from urllib3.exceptions import (
 # Images
 BASE_IMAGES_DIR = "cnv-tests"
 NON_EXISTS_IMAGE = "non-exists-image-test-cnao-alerts"
+ALPINE_VERSION = "3.20.1"
 
 
 class Images:
@@ -39,6 +40,13 @@ class Images:
         DIR = f"{BASE_IMAGES_DIR}/cirros-images"
         DEFAULT_DV_SIZE = "1Gi"
         DEFAULT_MEMORY_SIZE = "64M"
+
+    class Alpine:
+        QCOW2_IMG_VERSIONED = f"alpine-{ALPINE_VERSION}-x86_64-disk.qcow2"
+        RAW_IMG_XZ = f"alpine-{ALPINE_VERSION}-x86_64-disk.raw.xz"
+        DIR = f"{BASE_IMAGES_DIR}/alpine-images"
+        DEFAULT_DV_SIZE = "1Gi"
+        DEFAULT_MEMORY_SIZE = "128M"
 
     class Rhel:
         RHEL7_8_IMG = "rhel-78.qcow2"

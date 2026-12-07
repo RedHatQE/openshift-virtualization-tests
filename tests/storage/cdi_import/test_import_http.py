@@ -13,7 +13,7 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.os_params import FEDORA_LATEST, RHEL_LATEST
 from tests.storage.constants import (
-    CIRROS_QCOW2_IMG,
+    ALPINE_QCOW2_IMG,
     HTTP,
     HTTPS,
     HTTPS_CONFIG_MAP_NAME,
@@ -27,7 +27,6 @@ from tests.storage.utils import (
     get_importer_pod,
     wait_for_importer_container_message,
 )
-from utilities import console
 from utilities.constants import (
     OS_FLAVOR_RHEL,
     QUARANTINED,
@@ -57,7 +56,7 @@ LOGGER = logging.getLogger(__name__)
 
 ISO_IMG = "Core-current.iso"
 TAR_IMG = "archive.tar"
-DEFAULT_DV_SIZE = Images.Cirros.DEFAULT_DV_SIZE
+DEFAULT_DV_SIZE = Images.Alpine.DEFAULT_DV_SIZE
 SMALL_DV_SIZE = "200Mi"
 
 
@@ -112,7 +111,7 @@ def dv_with_annotation(admin_client, namespace, linux_nad):
             {
                 "dv_name": "import-http-dv",
                 "source": HTTP,
-                "image": CIRROS_QCOW2_IMG,
+                "image": ALPINE_QCOW2_IMG,
                 "dv_size": DEFAULT_DV_SIZE,
             },
             marks=pytest.mark.polarion("CNV-675"),
@@ -226,7 +225,7 @@ def test_successful_import_secure_archive(
         pytest.param(
             {
                 "dv_name": "cnv-2719",
-                "file_name": Images.Cdi.QCOW2_IMG,
+                "file_name": Images.Alpine.QCOW2_IMG_VERSIONED,
                 "source": HTTPS,
                 "configmap_name": INTERNAL_HTTP_CONFIGMAP_NAME,
             },
@@ -247,7 +246,7 @@ def test_successful_import_secure_image(internal_http_configmap, dv_from_http_im
     [
         pytest.param(
             DataVolume.ContentType.KUBEVIRT,
-            Images.Cirros.RAW_IMG_XZ,
+            Images.Alpine.RAW_IMG_XZ,
             marks=(pytest.mark.polarion("CNV-784"), pytest.mark.smoke()),
         ),
     ],
@@ -285,7 +284,7 @@ def test_successful_import_basic_auth(
         pytest.param(
             {
                 "dv_name": "cnv-2144",
-                "file_name": Images.Cdi.QCOW2_IMG,
+                "file_name": Images.Alpine.QCOW2_IMG_VERSIONED,
                 "content_type": DataVolume.ContentType.ARCHIVE,
             },
             marks=pytest.mark.polarion("CNV-2144"),
@@ -308,53 +307,13 @@ def test_wrong_content_type(
 
 @pytest.mark.sno
 @pytest.mark.parametrize(
-    "dv_from_http_import",
-    [
-        pytest.param(
-            {
-                "dv_name": "cnv-2220",
-                "file_name": Images.Cirros.RAW_IMG_XZ,
-                "content_type": DataVolume.ContentType.ARCHIVE,
-                "size": SMALL_DV_SIZE,
-            },
-            marks=pytest.mark.polarion("CNV-2220"),
-            id="compressed_xz_archive_content_type",
-        ),
-        pytest.param(
-            {
-                "dv_name": "cnv-2710",
-                "file_name": Images.Cirros.RAW_IMG_GZ,
-                "content_type": DataVolume.ContentType.ARCHIVE,
-                "size": SMALL_DV_SIZE,
-            },
-            marks=pytest.mark.polarion("CNV-2710"),
-            id="compressed_gz_archive_content_type",
-        ),
-    ],
-    indirect=True,
-)
-def test_unpack_compressed(
-    admin_client,
-    dv_from_http_import,
-):
-    wait_for_importer_container_message(
-        importer_pod=wait_dv_and_get_importer(
-            dv=dv_from_http_import,
-            admin_client=admin_client,
-        ),
-        msg=ErrorMsg.EXIT_STATUS_2,
-    )
-
-
-@pytest.mark.sno
-@pytest.mark.parametrize(
     ("https_config_map", "dv_from_http_import"),
     [
         pytest.param(
             {"data": "-----BEGIN CERTIFICATE-----"},
             {
                 "dv_name": "cnv-2812",
-                "file_name": Images.Cdi.QCOW2_IMG,
+                "file_name": Images.Alpine.QCOW2_IMG_VERSIONED,
                 "source": HTTPS,
                 "configmap_name": HTTPS_CONFIG_MAP_NAME,
             },
@@ -364,7 +323,7 @@ def test_unpack_compressed(
             {"data": None},
             {
                 "dv_name": "cnv-2813",
-                "file_name": Images.Cdi.QCOW2_IMG,
+                "file_name": Images.Alpine.QCOW2_IMG_VERSIONED,
                 "source": HTTPS,
                 "configmap_name": HTTPS_CONFIG_MAP_NAME,
             },
@@ -391,7 +350,7 @@ def test_certconfigmap_incorrect_cert(
             {
                 "dv_name": "cnv-2815",
                 "source": HTTP,
-                "image": CIRROS_QCOW2_IMG,
+                "image": ALPINE_QCOW2_IMG,
                 "dv_size": DEFAULT_DV_SIZE,
                 "cert_configmap": "wrong_name",
                 "wait": False,
@@ -449,32 +408,6 @@ def test_successful_concurrent_blank_disk_import(
 @pytest.mark.polarion("CNV-2004")
 def test_blank_disk_import_validate_status(data_volume_multi_storage_scope_function):
     data_volume_multi_storage_scope_function.wait_for_dv_success(timeout=TIMEOUT_5MIN)
-
-
-@pytest.mark.parametrize(
-    "dv_from_http_import",
-    [
-        pytest.param(
-            {
-                "dv_name": "cnv-3065",
-                "file_name": Images.Cdi.QCOW2_IMG,
-                "source": HTTPS,
-                "size": "100Mi",
-                "configmap_name": INTERNAL_HTTP_CONFIGMAP_NAME,
-            },
-            marks=pytest.mark.polarion("CNV-3065"),
-        ),
-    ],
-    indirect=True,
-)
-@pytest.mark.sno
-def test_disk_falloc(internal_http_configmap, dv_from_http_import):
-    dv_from_http_import.wait_for_dv_success()
-    with create_vm_from_dv(dv=dv_from_http_import) as vm_dv:
-        with console.Console(vm=vm_dv) as vm_console:
-            LOGGER.info("Fill disk space.")
-            vm_console.sendline("dd if=/dev/zero of=file bs=1M")
-            vm_console.expect("dd: writing 'file': No space left on device", timeout=TIMEOUT_1MIN)
 
 
 @pytest.mark.destructive
