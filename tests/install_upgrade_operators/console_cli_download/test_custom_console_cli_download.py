@@ -2,9 +2,9 @@ import pytest
 
 from tests.install_upgrade_operators.console_cli_download.utils import (
     CUSTOMIZED_VIRT_DL,
+    validate_custom_cli_downloads_urls_downloadable,
     validate_custom_cli_downloads_urls_updated,
 )
-from utilities.infra import download_and_extract_file_from_cluster
 
 pytestmark = pytest.mark.s390x
 
@@ -46,9 +46,7 @@ class TestCustomConsoleCliDownload:
         Jira: https://redhat.atlassian.net/browse/CNV-56711 # <skip-jira-utils-check>
         Polarion: CNV-12278
         """
-        invalid_urls = [
-            url
-            for url in all_virtctl_urls_scope_function
-            if not download_and_extract_file_from_cluster(tmpdir=tmpdir, url=url)
-        ]
-        assert not invalid_urls, f"Some urls are not valid, {invalid_urls}"
+        validate_custom_cli_downloads_urls_downloadable(
+            urls=all_virtctl_urls_scope_function,
+            tmpdir=tmpdir,
+        )
