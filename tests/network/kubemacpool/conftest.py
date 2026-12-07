@@ -1,9 +1,9 @@
 import pytest
 from ocp_resources.network_addons_config import NetworkAddonsConfig
 from ocp_resources.resource import ResourceEditor
-from utilities.constants.networking import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
 
 from libs.vm.oper import run_vm
+from utilities.constants import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.infra import create_ns, get_node_selector_dict, name_prefix
 from utilities.network import network_device, network_nad
