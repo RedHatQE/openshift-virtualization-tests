@@ -2,8 +2,6 @@
 Restricted namespace cloning
 """
 
-import re
-
 import pytest
 
 from tests.storage.constants import ADMIN_NAMESPACE_PARAM
@@ -29,8 +27,10 @@ from tests.storage.restricted_namespace_cloning.constants import (
 from tests.storage.restricted_namespace_cloning.utils import verify_snapshot_used_namespace_transfer
 from utilities.constants import Images
 from utilities.constants.images import OS_FLAVOR_FEDORA
-from utilities.storage import ErrorMsg
 from utilities.virt import VirtualMachineForTests
+
+# Matches upstream kubevirt e2e VirtualMachineFailure message after kubevirt#12628.
+INSUFFICIENT_CLONE_SOURCE_PERMISSIONS = "insufficient permissions in clone source namespace"
 
 pytestmark = [
     pytest.mark.usefixtures("fail_when_no_unprivileged_client_available"),
@@ -60,9 +60,11 @@ def create_vm_negative(
         memory_guest=Images.Fedora.DEFAULT_MEMORY_SIZE,
         data_volume_template=get_dv_template(data_volume_clone_settings=data_volume_clone_settings),
     ) as vm:
-        vm.wait_for_condition(condition="Failure", status="True")
-        failure = next(condition for condition in vm.instance.status.conditions if condition.type == "Failure")
-        assert re.search(ErrorMsg.CANNOT_CREATE_RESOURCE, failure.message), failure.message
+        vm.wait_for_condition(
+            condition="Failure",
+            status=vm.Condition.Status.TRUE,
+            message=INSUFFICIENT_CLONE_SOURCE_PERMISSIONS,
+        )
 
 
 @pytest.mark.sno
