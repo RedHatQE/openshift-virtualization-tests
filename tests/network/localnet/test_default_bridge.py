@@ -23,11 +23,10 @@ if TYPE_CHECKING:
     from libs.net.traffic_generator import TcpServer, VMTcpClient
     from libs.vm.vm import BaseVirtualMachine
 
-pytestmark = pytest.mark.vlan
-
 
 @pytest.mark.gating
 @pytest.mark.single_nic
+@pytest.mark.vlan
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet")
 @pytest.mark.polarion("CNV-11775")
@@ -44,6 +43,7 @@ def test_connectivity_over_migration_between_localnet_vms(
 
 
 @pytest.mark.single_nic
+@pytest.mark.vlan
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet")
 @pytest.mark.polarion("CNV-11925")
@@ -109,6 +109,7 @@ def test_vmi_reports_ip_on_secondary_interface_without_vlan(
 
 
 @pytest.mark.single_nic
+@pytest.mark.vlan
 @pytest.mark.incremental
 @pytest.mark.usefixtures("nncp_localnet")
 @pytest.mark.parametrize(

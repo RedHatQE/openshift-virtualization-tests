@@ -15,7 +15,6 @@ CUSTOM_ETH_PROTOCOL = "0x88B6"  # rfc5342 Local Experimental Ethertype. Used to 
 
 
 @pytest.mark.ipv4
-@pytest.mark.vlan
 @pytest.mark.s390x
 class TestL2Bridge:
     """
@@ -39,6 +38,7 @@ class TestL2Bridge:
             dst_ip=l2_bridge_running_vm_b.mpls_local_ip,
         )
 
+    @pytest.mark.vlan
     @pytest.mark.polarion("CNV-2282")
     def test_dhcp_broadcast(
         self,

@@ -95,7 +95,6 @@ class TestPingConnectivity:
                 assert_no_ping(src_vm=sriov_vm1, dst_ip=dst_ip)
 
 
-@pytest.mark.vlan
 class TestSriovInterfacePersistence:
     @pytest.mark.post_upgrade
     @pytest.mark.polarion("CNV-4768")
