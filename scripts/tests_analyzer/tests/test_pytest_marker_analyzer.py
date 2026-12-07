@@ -22,6 +22,8 @@ import pytest
 from pyhelper_utils.shell import run_command
 
 from scripts.tests_analyzer.pytest_marker_analyzer import (
+    _GIT_COMMIT_EXISTS_CACHE,
+    _GITHUB_TREE_ENTRIES_CACHE,
     _OLD_REVISION_CACHE,
     GITHUB_API_MAX_PER_PAGE,
     AnalyzerGitError,
@@ -34,6 +36,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     SymbolClassification,
     _added_file_safe_and_unsafe_lines,
     _analyze_intermediate_narrowing,
+    _analyze_intra_class_call_graph,
     _build_intra_class_call_graph,
     _build_line_to_symbol_map,
     _build_unambiguous_definition_nodes,
@@ -57,6 +60,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _extract_modified_items_from_conftest,
     _extract_modified_symbols,
     _extract_static_pytest_plugins,
+    _fetch_file_at_ref_with_status,
     _fetch_merge_base_sha,
     _fetch_old_file_source,
     _file_uses_runtime_docstrings,
@@ -67,6 +71,8 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _infer_file_status_from_diff,
     _is_bare_string_statement,
     _is_fixture_decorator_standalone,
+    _is_git_regular_file_entry,
+    _is_github_regular_file_entry,
     _is_safe_added_statement,
     _iter_diff_statements,
     _module_docstring_range,
@@ -90,6 +96,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
 )
 from scripts.tests_analyzer.tests.utils import (
     build_analyzer_in_git_repo,
+    build_json_response,
     build_pr_files_response,
     commit_repo_files,
     create_feature_commit,
@@ -109,10 +116,14 @@ Pathway = tuple[Path, MarkedTest, dict[Path, SymbolClassification | None]]
 
 @pytest.fixture(autouse=True)
 def isolated_revision_cache() -> Iterator[None]:
-    """Isolate cached merge-base revisions between tests."""
+    """Isolate cached merge-base revisions, GitHub tree entries, and commit checks between tests."""
     _OLD_REVISION_CACHE.clear()
+    _GITHUB_TREE_ENTRIES_CACHE.clear()
+    _GIT_COMMIT_EXISTS_CACHE.clear()
     yield
     _OLD_REVISION_CACHE.clear()
+    _GITHUB_TREE_ENTRIES_CACHE.clear()
+    _GIT_COMMIT_EXISTS_CACHE.clear()
 
 
 @pytest.fixture()
@@ -5013,13 +5024,16 @@ class TestFetchOldFileSourceRevision:
     def test_remote_mode_reads_the_merge_base(self, tmp_path: Path) -> None:
         """The pull-request patch is relative to the merge base, so the Contents API must use it."""
         file_path = tmp_path / "module.py"
-        file_path.write_text("def helper():\n    return True\n")
-        compare_response = self._json_response({"merge_base_commit": {"sha": "mergebasesha"}})
-        contents_response = self._json_response({
-            "type": "file",
-            "encoding": "base64",
-            "content": base64.b64encode(b"def helper():\n    return False\n").decode(),
-        })
+        file_path.write_text(data="def helper():\n    return True\n", encoding="utf-8")
+        compare_response = self._json_response(payload={"merge_base_commit": {"sha": "mergebasesha"}})
+        contents_response = self._json_response(
+            payload={
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(b"def helper():\n    return False\n").decode(),
+            }
+        )
+        tree_response = self._json_response(payload={"tree": [{"path": "module.py", "mode": "100644", "type": "blob"}]})
 
         with (
             patch(
@@ -5028,7 +5042,7 @@ class TestFetchOldFileSourceRevision:
             ),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
-                side_effect=[compare_response, contents_response],
+                side_effect=[compare_response, contents_response, tree_response],
             ) as urlopen_mock,
         ):
             content = _fetch_old_file_source(
@@ -5039,9 +5053,17 @@ class TestFetchOldFileSourceRevision:
             )
 
         assert content == "def helper():\n    return False\n", "the base content must be returned"
-        urls = [call.args[0].full_url for call in urlopen_mock.call_args_list]
+        urls = [
+            (call_entry.args[0] if call_entry.args else call_entry.kwargs["url"]).full_url
+            for call_entry in urlopen_mock.call_args_list
+        ]
         assert any("/compare/main...headsha" in url for url in urls), f"the merge base must be resolved: {urls}"
-        assert urls[-1].endswith("?ref=mergebasesha"), f"the file must be read at the merge base: {urls[-1]}"
+        assert any("/contents/module.py?ref=mergebasesha" in url for url in urls), (
+            f"the file must be read at the merge base: {urls}"
+        )
+        assert any("/git/trees/mergebasesha" in url for url in urls), (
+            f"the pinned merge-base git tree must be queried to verify blob mode: {urls}"
+        )
 
     def test_merge_base_is_resolved_once_per_run(self, tmp_path: Path) -> None:
         """The merge base is a property of the run, so it is resolved once."""
@@ -5591,8 +5613,8 @@ class TestRenamedFileHandling:
     """
 
     def test_extract_modified_symbols_renamed_file_returns_empty(self, tmp_path: Path) -> None:
-        """Renamed file with no content changes should return empty classification (no impact)."""
-        source = textwrap.dedent("""\
+        """Pure renames return empty classification; missing previous path or edited sources fail closed."""
+        base_source = textwrap.dedent("""\
             def helper_func():
                 return 42
 
@@ -5600,20 +5622,95 @@ class TestRenamedFileHandling:
                 def method(self):
                     pass
         """)
-        file_path = tmp_path / "ip.py"
-        file_path.write_text(source)
+        edited_source = base_source.replace("return 42", "return 99")
+        old_file_path = tmp_path / "old_ip.py"
+        new_file_path = tmp_path / "ip.py"
+        new_file_path.write_text(data=base_source, encoding="utf-8")
 
-        result = _extract_modified_symbols(
-            file_path=file_path,
-            base_branch="main",
-            repo_root=tmp_path,
-            github_pr_info=None,
-            file_status="renamed",
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=None,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=base_source,
+            ) as fetch_old_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=base_source,
+            ),
+        ):
+            pure_rename_result = _extract_modified_symbols(
+                file_path=new_file_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=old_file_path,
+            )
+
+        assert pure_rename_result == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+            f"Pure rename with identical base/head sources must return empty classification, got {pure_rename_result}"
+        )
+        assert fetch_old_mock.call_args.kwargs["file_path"] == old_file_path, (
+            f"Old source lookup must target previous_file_path, got {fetch_old_mock.call_args.kwargs}"
         )
 
-        assert result is not None, "Renamed file should return SymbolClassification, not None"
-        assert result.modified_symbols == set(), "Renamed file should have no modified symbols"
-        assert result.new_symbols == set(), "Renamed file with no content changes should have no new symbols"
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=None,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=base_source,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=base_source,
+            ),
+        ):
+            missing_previous_result = _extract_modified_symbols(
+                file_path=new_file_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=None,
+            )
+
+        assert missing_previous_result is None, (
+            f"Renamed file without previous_file_path must fail closed (None), got {missing_previous_result}"
+        )
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=None,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=base_source,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=edited_source,
+            ),
+        ):
+            edited_rename_result = _extract_modified_symbols(
+                file_path=new_file_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=old_file_path,
+            )
+
+        assert edited_rename_result is None, (
+            f"Large edited rename with omitted patch and differing sources must fail closed (None), "
+            f"got {edited_rename_result}"
+        )
 
     def test_extract_modified_items_from_conftest_renamed_returns_none_tuple(self, tmp_path: Path) -> None:
         """Renamed conftest.py should return (None, None) because moving changes directory scope."""
@@ -17914,7 +18011,10 @@ class TestCodeRabbitRound6Regressions:
         utils_file.write_text(data="def helper() -> int:\n    return 2\n", encoding="utf-8")
         test_file = tmp_path / "tests" / "test_sample.py"
         test_file.parent.mkdir(parents=True, exist_ok=True)
-        test_file.write_text(data="def test_helper() -> None:\n    assert True\n", encoding="utf-8")
+        test_file.write_text(
+            data="from utils import helper\n\n\ndef test_helper() -> None:\n    assert helper() == 2\n",
+            encoding="utf-8",
+        )
 
         analyzer = MarkerTestAnalyzer(
             marker_expression="smoke",
@@ -17935,6 +18035,17 @@ class TestCodeRabbitRound6Regressions:
         }
         stale_first_patch = "@@ -1,2 +1,2 @@\n def stale_unused() -> int:\n-    return 9\n+    return 10\n"
         retry_patch = "@@ -1,2 +1,2 @@\n def helper() -> int:\n-    return 1\n+    return 2\n"
+
+        base_contents_response = build_json_response(
+            payload={
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(b"def helper() -> int:\n    return 1\n").decode(),
+            }
+        )
+        base_tree_response = build_json_response(
+            payload={"tree": [{"path": "utils.py", "mode": "100644", "type": "blob", "sha": "utils-blob-sha"}]}
+        )
 
         with (
             patch(
@@ -17957,13 +18068,13 @@ class TestCodeRabbitRound6Regressions:
                 return_value="merge-base-new",
             ) as merge_base_mock,
             patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                side_effect=[base_contents_response, base_tree_response],
+            ) as urlopen_mock,
+            patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_file_at_ref_with_status",
-                side_effect=lambda **kwargs: (
-                    ("def helper() -> int:\n    return 1\n", False)
-                    if kwargs["ref"] == "merge-base-new"
-                    else ("def helper() -> int:\n    return 2\n", False)
-                ),
-            ),
+                return_value=("def helper() -> int:\n    return 2\n", False),
+            ) as fetch_at_ref_mock,
         ):
             impact = analyzer.analyze_impact(changed_files=[utils_file])
 
@@ -17992,8 +18103,36 @@ class TestCodeRabbitRound6Regressions:
             f"expected verified pr_head_ref='head-1' forwarded to _fetch_merge_base_sha, "
             f"got {merge_base_mock.call_args.kwargs}"
         )
+        requested_urls = [
+            (call_entry.args[0] if call_entry.args else call_entry.kwargs["url"]).full_url
+            for call_entry in urlopen_mock.call_args_list
+        ]
+        assert len(requested_urls) == 2, (
+            f"expected exactly 2 mocked GitHub API calls (base Contents + pinned Trees), got {requested_urls}"
+        )
+        assert requested_urls[0].endswith("/contents/utils.py?ref=merge-base-new"), (
+            f"expected base Contents request at mocked merge-base SHA, got {requested_urls[0]}"
+        )
+        assert requested_urls[1].endswith("/git/trees/merge-base-new"), (
+            f"expected Git Trees mode verification at mocked merge-base SHA, got {requested_urls[1]}"
+        )
+        assert fetch_at_ref_mock.call_args.kwargs["ref"] == "head-1", (
+            f"expected head source fetch at verified PR head SHA 'head-1', got {fetch_at_ref_mock.call_args.kwargs}"
+        )
         assert impact.should_run_tests is True, (
             f"modified helper() after PR retargeting retry must flag dependent test, got {impact}"
+        )
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert affected_node_ids == {node_id}, f"expected affected node IDs {{{node_id}}}, got {affected_node_ids}"
+        dependencies = impact.affected_tests[0]["dependencies"]
+        assert any("symbols: helper" in dep for dep in dependencies), (
+            f"expected narrowed symbol dependency match containing 'symbols: helper', got {dependencies}"
+        )
+        assert not any("PR head mismatch" in dep for dep in dependencies), (
+            f"conservative PR head mismatch fallback must not run after verified retry, got {dependencies}"
+        )
+        assert "utils.py" not in dependencies, (
+            f"file-level fallback must not run when symbol-level narrowing succeeds, got {dependencies}"
         )
 
     def test_pr_retargeting_persistent_base_sha_drift_fails_closed_for_all_tests(self, tmp_path: Path) -> None:
@@ -19621,4 +19760,2120 @@ class TestCodeRabbitRound7Regressions:
         )
         assert result is expected_depends, (
             f"expected _scope_entry_depends_on_items={expected_depends} for {module_source!r}, got {result}"
+        )
+
+
+class TestCodeRabbitRound8Regressions:
+    """Regression tests for CodeRabbit round-8 production fixes."""
+
+    def test_direct_opaque_import_of_package_init_not_cleared_by_conftest(self, git_repo: Path) -> None:
+        """Conftest importing an unrelated pkg symbol must not clear a test's direct opaque import of pkg/__init__.py."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    'def settings() -> str:\n    return "v1"\n\ndef unrelated() -> int:\n    return 1\n'
+                ),
+                "pkg/settings.py": "SUBMODULE_FLAG = True\n",
+                "tests/conftest.py": (
+                    "import pytest\n"
+                    "from pkg import unrelated\n\n"
+                    "@pytest.fixture()\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return unrelated()\n"
+                ),
+                "tests/test_pkg.py": (
+                    "import pytest\n"
+                    "from pkg import settings\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_pkg_settings() -> None:\n"
+                    '    assert settings() == "v1"\n'
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    'def settings() -> str:\n    return "v2"\n\ndef unrelated() -> int:\n    return 1\n'
+                ),
+            },
+            message="modify pkg settings",
+        )
+        pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
+        test_path = base_paths["tests/test_pkg.py"].resolve()
+        node_id = "tests/test_pkg.py::test_pkg_settings"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_pkg_settings",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        assert pkg_init_path in analyzer.marked_tests[node_id].direct_opaque_imports, (
+            f"expected pkg/__init__.py in direct_opaque_imports, got {analyzer.marked_tests[node_id].direct_opaque_imports}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying pkg/__init__.py::settings() must flag test with direct opaque import, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+        dependencies = impact.affected_tests[0]["dependencies"]
+        assert any("direct opaque import" in dep for dep in dependencies), (
+            f"expected 'direct opaque import' dependency reason, got {dependencies}"
+        )
+
+    def test_direct_opaque_import_additive_only_change_not_flagged(self, git_repo: Path) -> None:
+        """Clean additive-only symbol addition to pkg/__init__.py must not flag a test with direct opaque import."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    'def settings() -> str:\n    return "v1"\n\ndef unrelated() -> int:\n    return 1\n'
+                ),
+                "pkg/settings.py": "SUBMODULE_FLAG = True\n",
+                "tests/conftest.py": (
+                    "import pytest\n"
+                    "from pkg import unrelated\n\n"
+                    "@pytest.fixture()\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return unrelated()\n"
+                ),
+                "tests/test_pkg.py": (
+                    "import pytest\n"
+                    "from pkg import settings\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_pkg_settings() -> None:\n"
+                    '    assert settings() == "v1"\n'
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    'def settings() -> str:\n    return "v1"\n\n'
+                    "def unrelated() -> int:\n    return 1\n"
+                    "def new_unused() -> int:\n    return 99\n"
+                ),
+            },
+            message="add unused symbol to pkg init",
+        )
+        pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
+        test_path = base_paths["tests/test_pkg.py"].resolve()
+        node_id = "tests/test_pkg.py::test_pkg_settings"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_pkg_settings",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
+        assert impact.should_run_tests is False, (
+            f"clean additive-only change to pkg/__init__.py must not flag test, got {impact}"
+        )
+        assert impact.affected_tests == [], f"expected no affected tests, got {impact.affected_tests}"
+
+    @pytest.mark.parametrize(
+        argnames=("fetcher_kind", "tree_mode", "expect_success"),
+        argvalues=[
+            pytest.param("fetch-old-file-source", "120000", False, id="fetch-old-rejects-symlink-120000"),
+            pytest.param("fetch-old-file-source", "100644", True, id="fetch-old-accepts-regular-100644"),
+            pytest.param("fetch-file-at-ref-with-status", "120000", False, id="fetch-at-ref-rejects-symlink-120000"),
+            pytest.param("fetch-file-at-ref-with-status", "100644", True, id="fetch-at-ref-accepts-regular-100644"),
+        ],
+    )
+    def test_github_contents_file_checked_against_pinned_tree_mode(
+        self,
+        tmp_path: Path,
+        fetcher_kind: str,
+        tree_mode: str,
+        expect_success: bool,
+    ) -> None:
+        """GitHub Contents type='file' is rejected when pinned Git Trees mode is 120000 and accepted for 100644."""
+        file_path = tmp_path / "pkg" / "module.py"
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        expected_source = "def helper() -> int:\n    return 1\n"
+        file_path.write_text(data=expected_source, encoding="utf-8")
+
+        contents_response = build_json_response(
+            payload={
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(expected_source.encode()).decode(),
+            }
+        )
+        root_tree_response = build_json_response(
+            payload={"tree": [{"path": "pkg", "mode": "040000", "type": "tree", "sha": "pkg-tree-sha"}]}
+        )
+        pkg_tree_response = build_json_response(
+            payload={"tree": [{"path": "module.py", "mode": tree_mode, "type": "blob", "sha": "module-blob-sha"}]}
+        )
+
+        if fetcher_kind == "fetch-old-file-source":
+            pinned_ref = "mergebasesha"
+            with (
+                patch(
+                    target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_merge_base_sha",
+                    return_value=pinned_ref,
+                ),
+                patch(
+                    target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                    side_effect=[contents_response, root_tree_response, pkg_tree_response],
+                ) as urlopen_mock,
+            ):
+                fetched_old = _fetch_old_file_source(
+                    file_path=file_path,
+                    base_branch="main",
+                    repo_root=tmp_path,
+                    github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+                    pr_head_ref="headsha",
+                    pr_base_ref="basesha",
+                )
+            expected_old = expected_source if expect_success else None
+            assert fetched_old == expected_old, (
+                f"expected _fetch_old_file_source={expected_old!r} for tree mode {tree_mode}, got {fetched_old!r}"
+            )
+        else:
+            pinned_ref = "headsha"
+            with patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                side_effect=[contents_response, root_tree_response, pkg_tree_response],
+            ) as urlopen_mock:
+                fetched_at_ref = _fetch_file_at_ref_with_status(
+                    file_path=file_path,
+                    repo_root=tmp_path,
+                    repo="owner/repo",
+                    ref=pinned_ref,
+                    token="token",
+                )
+            expected_pair = (expected_source, False) if expect_success else (None, False)
+            assert fetched_at_ref == expected_pair, (
+                f"expected _fetch_file_at_ref_with_status={expected_pair!r} for tree mode {tree_mode}, "
+                f"got {fetched_at_ref!r}"
+            )
+
+        urls = [
+            (call_entry.args[0] if call_entry.args else call_entry.kwargs["url"]).full_url
+            for call_entry in urlopen_mock.call_args_list
+        ]
+        assert len(urls) == 3, f"expected Contents, root Git Trees, and pkg Git Trees API calls, got {urls}"
+        assert urls[0].endswith(f"/contents/pkg/module.py?ref={pinned_ref}"), (
+            f"expected Contents URL at pinned ref {pinned_ref}, got {urls[0]}"
+        )
+        assert urls[1].endswith(f"/git/trees/{pinned_ref}"), (
+            f"expected root Git Trees URL at pinned ref {pinned_ref}, got {urls[1]}"
+        )
+        assert urls[2].endswith("/git/trees/pkg-tree-sha"), (
+            f"expected child Git Trees URL for pkg tree SHA, got {urls[2]}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="is_edited_rename",
+        argvalues=[
+            pytest.param(False, id="pure-rename-no-patch"),
+            pytest.param(True, id="large-edited-rename-omitted-patch"),
+        ],
+    )
+    def test_renamed_file_without_patch_classification_and_impact(
+        self,
+        tmp_path: Path,
+        is_edited_rename: bool,
+    ) -> None:
+        """Pure renames return empty classification; large edited renames without patch fail closed and flag tests."""
+        old_source = "def helper() -> int:\n    return 1\n"
+        new_source = "def helper() -> int:\n    return 2\n" if is_edited_rename else old_source
+
+        old_module_path = tmp_path / "libs" / "old_mod.py"
+        new_module_path = tmp_path / "libs" / "new_mod.py"
+        new_module_path.parent.mkdir(parents=True, exist_ok=True)
+        new_module_path.write_text(data=new_source, encoding="utf-8")
+
+        test_path = tmp_path / "tests" / "test_renamed.py"
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_path.write_text(
+            data="import pytest\nfrom libs.new_mod import helper\n\n@pytest.mark.smoke\ndef test_helper() -> None:\n    assert helper() > 0\n",
+            encoding="utf-8",
+        )
+
+        # Direct classification check on _extract_modified_symbols
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=None,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=old_source,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=new_source,
+            ),
+        ):
+            classification = _extract_modified_symbols(
+                file_path=new_module_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=old_module_path,
+            )
+
+        if is_edited_rename:
+            assert classification is None, (
+                f"large edited rename with omitted patch must return None (fail closed), got {classification}"
+            )
+        else:
+            assert classification == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+                f"pure rename with identical base/head sources must return empty classification, got {classification}"
+            )
+
+        # End-to-end MarkerTestAnalyzer.analyze_impact in PR mode with omitted patch
+        pr_files_response = build_pr_files_response(
+            files_payload=[
+                {
+                    "filename": "libs/new_mod.py",
+                    "previous_filename": "libs/old_mod.py",
+                    "status": "renamed",
+                    "contents_url": "https://api.github.com/repos/owner/repo/contents/libs/new_mod.py?ref=head-sha",
+                }
+            ]
+        )
+        old_contents_response = build_json_response(
+            payload={
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(old_source.encode()).decode(),
+            }
+        )
+        old_root_tree_response = build_json_response(
+            payload={"tree": [{"path": "libs", "mode": "040000", "type": "tree", "sha": "old-libs-tree-sha"}]}
+        )
+        old_libs_tree_response = build_json_response(
+            payload={"tree": [{"path": "old_mod.py", "mode": "100644", "type": "blob", "sha": "old-mod-blob-sha"}]}
+        )
+        new_contents_response = build_json_response(
+            payload={
+                "type": "file",
+                "encoding": "base64",
+                "content": base64.b64encode(new_source.encode()).decode(),
+            }
+        )
+        new_root_tree_response = build_json_response(
+            payload={"tree": [{"path": "libs", "mode": "040000", "type": "tree", "sha": "new-libs-tree-sha"}]}
+        )
+        new_libs_tree_response = build_json_response(
+            payload={"tree": [{"path": "new_mod.py", "mode": "100644", "type": "blob", "sha": "new-mod-blob-sha"}]}
+        )
+
+        node_id = "tests/test_renamed.py::test_helper"
+        analyzer = MarkerTestAnalyzer(
+            marker_expression="smoke",
+            repo_root=tmp_path,
+            base_branch="main",
+            github_pr_info={"repo": "owner/repo", "pr_number": 7, "token": "token"},
+        )
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path.resolve(),
+                test_name="test_helper",
+                node_id=node_id,
+                dependencies={new_module_path.resolve()},
+                fixtures=set(),
+                symbol_imports={new_module_path.resolve(): {"helper"}},
+            )
+        }
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                return_value=("head-sha", "base-sha"),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_merge_base_sha",
+                return_value="merge-base-sha",
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                side_effect=[
+                    pr_files_response,
+                    old_contents_response,
+                    old_root_tree_response,
+                    old_libs_tree_response,
+                    new_contents_response,
+                    new_root_tree_response,
+                    new_libs_tree_response,
+                ],
+            ) as urlopen_mock,
+        ):
+            impact = analyzer.analyze_impact(changed_files=[new_module_path])
+
+        assert urlopen_mock.call_count == 7, (
+            f"expected 7 GitHub API calls (PR files + old/new Contents and 2-level Git Trees walks), "
+            f"got {urlopen_mock.call_count}"
+        )
+
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        if is_edited_rename:
+            assert impact.should_run_tests is True, (
+                f"large edited rename without patch must conservatively flag dependent test, got {impact}"
+            )
+            assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+        else:
+            assert impact.should_run_tests is False, (
+                f"pure rename with identical base/head sources must not flag test, got {impact}"
+            )
+            assert affected_node_ids == set(), f"expected no affected tests for pure rename, got {affected_node_ids}"
+
+    def test_staticmethod_forwarded_self_keeps_caller_in_modified_members_and_flags_test(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Forwarding self to a @staticmethod propagates @property edits to the caller and flags tests."""
+        base_reader_source = textwrap.dedent("""\
+            class Reader:
+                @property
+                def value(self) -> int:
+                    return 1
+
+                @staticmethod
+                def read_value(instance) -> int:
+                    return instance.value
+
+                def read(self) -> int:
+                    return self.read_value(self)
+
+                def unrelated(self) -> int:
+                    return 0
+        """)
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "reader.py": base_reader_source,
+                "tests/test_reader.py": (
+                    "import pytest\n"
+                    "from reader import Reader\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_read() -> None:\n"
+                    "    assert Reader().read() == 2\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+        reader_path = feature_paths["reader.py"].resolve()
+        test_path = base_paths["tests/test_reader.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=reader_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified property, got None"
+        assert "Reader" in classification.modified_members, (
+            f"expected member-level narrowing for Reader, got {classification.modified_members}"
+        )
+        assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
+            f"modifying @property value must propagate through staticmethod read_value to read, "
+            f"got {classification.modified_members}"
+        )
+        assert "unrelated" not in classification.modified_members["Reader"], (
+            f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
+        )
+
+        node_id = "tests/test_reader.py::test_read"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_read",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[reader_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying @property value read via forwarded @staticmethod must flag Reader().read() test, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames="staticmethod_def",
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read(self) -> int:
+                        return self.value
+                """),
+                id="staticmethod-param-named-self",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read(reader: Reader) -> int:
+                        return reader.value
+                """),
+                id="staticmethod-class-annotated-param",
+            ),
+        ],
+    )
+    def test_staticmethod_self_or_class_annotated_param_tracks_modified_property(
+        self,
+        git_repo: Path,
+        staticmethod_def: str,
+    ) -> None:
+        """@staticmethod with param named 'self' or annotated as class keeps 'read' in modified_members['Reader']."""
+        indented_method = textwrap.indent(text=staticmethod_def, prefix="    ")
+        base_reader_source = (
+            "from __future__ import annotations\n\n\n"
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            f"{indented_method}\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+        commit_repo_files(repo_path=git_repo, files={"reader.py": base_reader_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["reader.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified property, got None"
+        assert "Reader" in classification.modified_members, (
+            f"expected Reader in modified_members, got {classification.modified_members}"
+        )
+        assert {"value", "read"} <= classification.modified_members["Reader"], (
+            f"modifying @property value must keep staticmethod 'read' in modified_members['Reader'], "
+            f"got {classification.modified_members}"
+        )
+        assert "unrelated" not in classification.modified_members["Reader"], (
+            f"unrelated method must stay excluded, got {classification.modified_members}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="forwarding_body",
+        argvalues=[
+            pytest.param(
+                "        args = (self,)\n        return Reader.read_value(*args)\n",
+                id="starred-args-unpacking",
+            ),
+            pytest.param(
+                "        fn = Reader.read_value\n        return fn(self)\n",
+                id="first-class-staticmethod-reference",
+            ),
+        ],
+    )
+    def test_unresolvable_staticmethod_forwarding_falls_back_to_whole_class(
+        self,
+        git_repo: Path,
+        forwarding_body: str,
+    ) -> None:
+        """Unresolvable staticmethod forwarding sets has_unresolved_staticmethod_forwarding and drops member narrowing."""
+        base_reader_source = (
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            "    @staticmethod\n"
+            "    def read_value(instance) -> int:\n"
+            "        return instance.value\n\n"
+            "    def read(self) -> int:\n"
+            f"{forwarding_body}\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+
+        parsed_tree = ast.parse(source=updated_reader_source)
+        class_node = parsed_tree.body[0]
+        assert isinstance(class_node, ast.ClassDef), f"expected ClassDef, got {type(class_node).__name__}"
+        _, has_unresolved_forwarding = _analyze_intra_class_call_graph(class_node=class_node)
+        assert has_unresolved_forwarding is True, (
+            f"expected has_unresolved_staticmethod_forwarding=True for {forwarding_body!r}"
+        )
+
+        symbol_map = _build_line_to_symbol_map(source=updated_reader_source)
+        assert symbol_map.class_members["Reader"].has_unresolved_staticmethod_forwarding is True, (
+            "expected SymbolMap ClassMemberInfo to record has_unresolved_staticmethod_forwarding=True"
+        )
+
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "reader.py": base_reader_source,
+                "tests/test_reader.py": (
+                    "import pytest\n"
+                    "from reader import Reader\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_unrelated_method() -> None:\n"
+                    "    assert Reader().unrelated() == 0\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+        reader_path = feature_paths["reader.py"].resolve()
+        test_path = base_paths["tests/test_reader.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=reader_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified class, got None"
+        assert "Reader" in classification.modified_symbols, (
+            f"expected Reader in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert "Reader" not in classification.modified_members, (
+            f"unresolvable staticmethod forwarding must drop member narrowing for Reader, "
+            f"got {classification.modified_members}"
+        )
+
+        node_id = "tests/test_reader.py::test_unrelated_method"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_unrelated_method",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[reader_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"dropping member narrowing for Reader must conservatively flag Reader().unrelated() test, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("tree_payloads", "expected_regular", "expected_suffixes"),
+        argvalues=[
+            pytest.param(
+                [
+                    {"tree": [{"path": "tests", "mode": "040000", "type": "tree", "sha": "tree-tests"}]},
+                    {"tree": [{"path": "pkg", "mode": "040000", "type": "tree", "sha": "tree-pkg"}]},
+                    {"tree": [{"path": "module.py", "mode": "100644", "type": "blob", "sha": "blob-mod"}]},
+                ],
+                True,
+                ["/git/trees/pinned-sha", "/git/trees/tree-tests", "/git/trees/tree-pkg"],
+                id="multi-level-regular-file-100644",
+            ),
+            pytest.param(
+                [
+                    {"tree": [{"path": "tests", "mode": "040000", "type": "tree", "sha": "tree-tests"}]},
+                    {"tree": [{"path": "pkg", "mode": "040000", "type": "tree", "sha": "tree-pkg"}]},
+                    {"tree": [{"path": "module.py", "mode": "120000", "type": "blob", "sha": "blob-symlink"}]},
+                ],
+                False,
+                ["/git/trees/pinned-sha", "/git/trees/tree-tests", "/git/trees/tree-pkg"],
+                id="multi-level-leaf-symlink-120000",
+            ),
+            pytest.param(
+                [
+                    {"tree": [{"path": "tests", "mode": "040000", "type": "tree", "sha": "tree-tests"}]},
+                    {"tree": [{"path": "pkg", "mode": "120000", "type": "blob", "sha": "blob-dir-symlink"}]},
+                ],
+                False,
+                ["/git/trees/pinned-sha", "/git/trees/tree-tests"],
+                id="directory-symlink-on-pkg-rejected",
+            ),
+            pytest.param(
+                [
+                    {"tree": [{"path": "tests", "mode": "040000", "type": "tree", "sha": "tree-tests"}]},
+                    {
+                        "truncated": True,
+                        "tree": [{"path": "pkg", "mode": "040000", "type": "tree", "sha": "tree-pkg"}],
+                    },
+                ],
+                False,
+                ["/git/trees/pinned-sha", "/git/trees/tree-tests"],
+                id="truncated-tree-rejected",
+            ),
+        ],
+    )
+    def test_github_tree_walk_multi_level_symlinks_and_truncated_trees(
+        self,
+        tree_payloads: list[dict[str, object]],
+        expected_regular: bool,
+        expected_suffixes: list[str],
+    ) -> None:
+        """Multi-level Git Trees SHA walk validates every directory segment, leaf mode, and truncated flag."""
+        responses = [build_json_response(payload=payload) for payload in tree_payloads]
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+            side_effect=responses,
+        ) as urlopen_mock:
+            is_regular = _is_github_regular_file_entry(
+                repo="owner/repo",
+                ref="pinned-sha",
+                relative_path="tests/pkg/module.py",
+                token="token",
+            )
+
+        assert is_regular is expected_regular, (
+            f"expected _is_github_regular_file_entry={expected_regular}, got {is_regular}"
+        )
+        requested_urls = [
+            (call_entry.args[0] if call_entry.args else call_entry.kwargs["url"]).full_url
+            for call_entry in urlopen_mock.call_args_list
+        ]
+        assert len(requested_urls) == len(expected_suffixes), (
+            f"expected {len(expected_suffixes)} Git Trees requests ({expected_suffixes}), got {requested_urls}"
+        )
+        for requested_url, expected_suffix in zip(requested_urls, expected_suffixes, strict=True):
+            assert requested_url.endswith(expected_suffix), (
+                f"expected Git Trees URL ending with {expected_suffix!r}, got {requested_url!r}"
+            )
+
+    def test_github_tree_check_mutable_ref_main_does_not_delegate_to_local_git(self, git_repo: Path) -> None:
+        """Mutable ref 'main' must query GitHub Git Trees API instead of delegating to local git."""
+        commit_repo_files(
+            repo_path=git_repo,
+            files={"tests/pkg/module.py": "def helper() -> int:\n    return 1\n"},
+            message="commit regular file on local main",
+        )
+        tree_responses = [
+            build_json_response(
+                payload={"tree": [{"path": "tests", "mode": "040000", "type": "tree", "sha": "tree-tests"}]}
+            ),
+            build_json_response(
+                payload={"tree": [{"path": "pkg", "mode": "040000", "type": "tree", "sha": "tree-pkg"}]}
+            ),
+            build_json_response(
+                payload={"tree": [{"path": "module.py", "mode": "120000", "type": "blob", "sha": "blob-symlink"}]}
+            ),
+        ]
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._is_git_regular_file_entry",
+                wraps=_is_git_regular_file_entry,
+            ) as local_git_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                side_effect=tree_responses,
+            ) as urlopen_mock,
+        ):
+            is_regular = _is_github_regular_file_entry(
+                repo="owner/repo",
+                ref="main",
+                relative_path="tests/pkg/module.py",
+                token="token",
+                repo_root=git_repo,
+            )
+
+        assert local_git_mock.call_count == 0, (
+            f"mutable ref 'main' must never delegate to local _is_git_regular_file_entry, "
+            f"got {local_git_mock.call_count} call(s)"
+        )
+        assert is_regular is False, (
+            "remote GitHub 120000 symlink on ref 'main' must be rejected despite local regular file on 'main'"
+        )
+        requested_urls = [
+            (call_entry.args[0] if call_entry.args else call_entry.kwargs["url"]).full_url
+            for call_entry in urlopen_mock.call_args_list
+        ]
+        assert requested_urls[0].endswith("/git/trees/main"), (
+            f"expected GitHub Git Trees walk starting at ref 'main', got {requested_urls}"
+        )
+
+    def test_transitive_non_conftest_dependency_not_cleared_by_unrelated_conftest(self, git_repo: Path) -> None:
+        """Unrelated conftest import from pkg must not clear test's transitive dependency via helpers -> pkg."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    'def settings() -> str:\n    return "v1"\n\ndef unrelated() -> int:\n    return 1\n'
+                ),
+                "helpers.py": "from pkg import settings\n\n\ndef run_settings() -> str:\n    return settings()\n",
+                "tests/conftest.py": (
+                    "import pytest\n"
+                    "from pkg import unrelated\n\n"
+                    "@pytest.fixture()\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return unrelated()\n"
+                ),
+                "tests/test_pkg.py": (
+                    "import pytest\n"
+                    "from helpers import run_settings\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_transitive_settings() -> None:\n"
+                    '    assert run_settings() == "v1"\n'
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    'def settings() -> str:\n    return "v2"\n\ndef unrelated() -> int:\n    return 1\n'
+                ),
+            },
+            message="modify pkg settings",
+        )
+        pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
+        test_path = base_paths["tests/test_pkg.py"].resolve()
+        node_id = "tests/test_pkg.py::test_transitive_settings"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_transitive_settings",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        assert pkg_init_path in analyzer.marked_tests[node_id].test_file_dependencies, (
+            f"expected pkg/__init__.py in test_file_dependencies, "
+            f"got {analyzer.marked_tests[node_id].test_file_dependencies}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying pkg/__init__.py::settings() must flag tests/test_pkg.py via helpers.py, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    def test_direct_star_import_flags_additive_only_new_symbol(self, git_repo: Path) -> None:
+        """Marked test doing 'from mod import *' must flag when mod.py adds a new symbol."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "mod.py": "def existing() -> int:\n    return 1\n",
+                "tests/test_star.py": (
+                    "import pytest\n"
+                    "from mod import *\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_star_consumer() -> None:\n"
+                    "    assert existing() == 1\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "mod.py": "def existing() -> int:\n    return 1\ndef added_fn() -> int:\n    return 2\n",
+            },
+            message="add added_fn to mod",
+        )
+        mod_path = feature_paths["mod.py"].resolve()
+        test_path = base_paths["tests/test_star.py"].resolve()
+        node_id = "tests/test_star.py::test_star_consumer"
+
+        classification = _extract_modified_symbols(
+            file_path=mod_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for additive edit to mod.py, got None"
+        assert classification.modified_symbols == set(), (
+            f"expected additive-only edit with no modified_symbols, got {classification.modified_symbols}"
+        )
+        assert classification.has_unattributed_changes is False, (
+            f"expected clean additive-only edit without unattributed changes, got {classification}"
+        )
+        assert classification.new_symbols == {"added_fn"}, (
+            f"expected new_symbols={{'added_fn'}}, got {classification.new_symbols}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_star_consumer",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        assert mod_path in analyzer.marked_tests[node_id].direct_star_imports, (
+            f"expected mod.py in direct_star_imports, got {analyzer.marked_tests[node_id].direct_star_imports}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[mod_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"adding a new symbol to star-imported mod.py must flag test, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+        dependencies = impact.affected_tests[0]["dependencies"]
+        assert any("direct opaque import" in dep for dep in dependencies), (
+            f"expected 'direct opaque import' dependency reason, got {dependencies}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("added_symbol_name", "expected_affected"),
+        argvalues=[
+            pytest.param("settings", True, id="new-symbol-shadows-imported-submodule"),
+            pytest.param("other_fn", False, id="unrelated-new-symbol-does-not-shadow"),
+        ],
+    )
+    def test_direct_package_submodule_import_flags_only_shadowing_new_symbol(
+        self,
+        git_repo: Path,
+        added_symbol_name: str,
+        expected_affected: bool,
+    ) -> None:
+        """Adding 'settings' to pkg/__init__.py flags 'from pkg import settings', while 'other_fn' stays unflagged."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "def existing() -> int:\n    return 1\n",
+                "pkg/settings.py": "FLAG = True\n",
+                "tests/test_pkg_submod.py": (
+                    "import pytest\n"
+                    "from pkg import settings\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_pkg_submodule() -> None:\n"
+                    "    assert settings.FLAG is True\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": (
+                    f"def existing() -> int:\n    return 1\ndef {added_symbol_name}() -> int:\n    return 2\n"
+                ),
+            },
+            message=f"add {added_symbol_name} to pkg/__init__.py",
+        )
+        pkg_init_path = feature_paths["pkg/__init__.py"].resolve()
+        test_path = base_paths["tests/test_pkg_submod.py"].resolve()
+        node_id = "tests/test_pkg_submod.py::test_pkg_submodule"
+
+        classification = _extract_modified_symbols(
+            file_path=pkg_init_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for additive edit to pkg/__init__.py"
+        assert classification.modified_symbols == set(), (
+            f"expected no modified_symbols for additive edit, got {classification.modified_symbols}"
+        )
+        assert classification.has_unattributed_changes is False, (
+            f"expected clean additive-only edit without unattributed changes, got {classification}"
+        )
+        assert classification.new_symbols == {added_symbol_name}, (
+            f"expected new_symbols={{{added_symbol_name!r}}}, got {classification.new_symbols}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_pkg_submodule",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        assert analyzer.marked_tests[node_id].direct_package_submodule_imports.get(pkg_init_path) == {"settings"}, (
+            f"expected pkg/__init__.py submodule import 'settings', "
+            f"got {analyzer.marked_tests[node_id].direct_package_submodule_imports}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[pkg_init_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is expected_affected, (
+            f"expected should_run_tests={expected_affected} when adding {added_symbol_name!r} to pkg/__init__.py, "
+            f"got {impact}"
+        )
+        expected_ids = {node_id} if expected_affected else set()
+        assert affected_node_ids == expected_ids, (
+            f"expected affected_node_ids={expected_ids} for added symbol {added_symbol_name!r}, got {affected_node_ids}"
+        )
+
+    def test_direct_opaque_import_of_conftest_flags_modified_helper(self, git_repo: Path) -> None:
+        """Marked test doing 'import tests.conftest' flags when a non-fixture helper in tests/conftest.py changes."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "tests/conftest.py": (
+                    "import pytest\n\n\n"
+                    "def build_payload() -> int:\n"
+                    "    return 1\n\n\n"
+                    "@pytest.fixture()\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return 10\n"
+                ),
+                "tests/test_conftest_opaque.py": (
+                    "import pytest\n"
+                    "import tests.conftest\n\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_uses_conftest_helper() -> None:\n"
+                    "    assert tests.conftest.build_payload() == 1\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "tests/conftest.py": (
+                    "import pytest\n\n\n"
+                    "def build_payload() -> int:\n"
+                    "    return 2\n\n\n"
+                    "@pytest.fixture()\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return 10\n"
+                ),
+            },
+            message="modify non-fixture helper in tests/conftest.py",
+        )
+        conftest_path = feature_paths["tests/conftest.py"].resolve()
+        test_path = base_paths["tests/test_conftest_opaque.py"].resolve()
+        node_id = "tests/test_conftest_opaque.py::test_uses_conftest_helper"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_uses_conftest_helper",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        assert conftest_path in analyzer.marked_tests[node_id].direct_opaque_imports, (
+            f"expected tests/conftest.py in direct_opaque_imports, "
+            f"got {analyzer.marked_tests[node_id].direct_opaque_imports}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[conftest_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying non-fixture helper in opaquely imported tests/conftest.py must flag test, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+        dependencies = impact.affected_tests[0]["dependencies"]
+        assert any("direct opaque import" in dep for dep in dependencies), (
+            f"expected 'direct opaque import' dependency reason, got {dependencies}"
+        )
+
+    def test_renamed_file_deletion_only_hunk_classifies_deleted_symbol(self, tmp_path: Path) -> None:
+        """Renamed file with a deletion-only hunk must classify the deleted function instead of returning empty."""
+        old_source = "def keep() -> int:\n    return 1\n\n\ndef removed_helper() -> int:\n    return 2\n"
+        new_source = "def keep() -> int:\n    return 1\n"
+        deletion_only_diff = (
+            "@@ -1,6 +1,2 @@\n def keep() -> int:\n     return 1\n-\n-\n-def removed_helper() -> int:\n-    return 2\n"
+        )
+        old_file_path = tmp_path / "libs" / "old_mod.py"
+        new_file_path = tmp_path / "libs" / "new_mod.py"
+        new_file_path.parent.mkdir(parents=True, exist_ok=True)
+        new_file_path.write_text(data=new_source, encoding="utf-8")
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=deletion_only_diff,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=old_source,
+            ) as fetch_old_mock,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=new_source,
+            ),
+        ):
+            classification = _extract_modified_symbols(
+                file_path=new_file_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=old_file_path,
+            )
+
+        assert fetch_old_mock.call_args is not None, "expected _fetch_old_file_source to be called for previous path"
+        assert fetch_old_mock.call_args.kwargs["file_path"] == old_file_path, (
+            f"expected old source lookup against previous_file_path={old_file_path}, "
+            f"got {fetch_old_mock.call_args.kwargs}"
+        )
+        assert classification is not None, "expected SymbolClassification for deletion-only hunk on renamed file"
+        assert "removed_helper" in classification.modified_symbols, (
+            f"expected deleted function 'removed_helper' in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert "keep" not in classification.modified_symbols, (
+            f"unchanged function 'keep' must not be in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert classification.new_symbols == set(), (
+            f"expected empty new_symbols for pure deletion, got {classification.new_symbols}"
+        )
+
+    def test_renamed_file_without_previous_file_path_returns_none_from_old_source(self, git_repo: Path) -> None:
+        """Renamed file with previous_file_path=None must return None from get_old_source without reading dest."""
+        unrelated_prior_dest = "def unrelated_prior() -> int:\n    return 99\n"
+        new_dest_source = "def keep() -> int:\n    return 1\n"
+        commit_repo_files(
+            repo_path=git_repo,
+            files={"libs/dest.py": unrelated_prior_dest},
+            message="base with unrelated file at destination path",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"libs/dest.py": new_dest_source},
+            message="replace dest path via rename",
+        )
+        dest_path = feature_paths["libs/dest.py"].resolve()
+        deletion_only_diff = (
+            "@@ -1,5 +1,2 @@\n def keep() -> int:\n     return 1\n-\n-def dropped_fn() -> int:\n-    return 2\n"
+        )
+        sources_cache: dict[str, str | None] = {}
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=deletion_only_diff,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                wraps=_fetch_old_file_source,
+            ) as fetch_old_mock,
+        ):
+            classification = _extract_modified_symbols(
+                file_path=dest_path,
+                base_branch="main",
+                repo_root=git_repo,
+                github_pr_info=None,
+                sources_cache=sources_cache,
+                file_status="renamed",
+                previous_file_path=None,
+            )
+
+        assert fetch_old_mock.call_count == 0, (
+            f"renamed file without previous_file_path must not call _fetch_old_file_source on dest path, "
+            f"got {fetch_old_mock.call_count} call(s)"
+        )
+        assert "old" in sources_cache, (
+            f"expected get_old_source() to populate sources_cache['old'], got {sources_cache}"
+        )
+        assert sources_cache["old"] is None, (
+            f"expected get_old_source() to return None instead of reading unrelated dest file, got {sources_cache['old']!r}"
+        )
+        assert classification is not None, "expected SymbolClassification for deletion-only diff"
+        assert "unrelated_prior" not in classification.modified_symbols, (
+            f"unrelated prior file symbol at dest path must not leak into classification, got {classification}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="staticmethod_def",
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read(reader: Reader[int]) -> int:
+                        return reader.value
+                """),
+                id="generic-subscript-annotation",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read(reader: "Reader[T]") -> int:
+                        return reader.value
+                """),
+                id="string-generic-subscript-annotation",
+            ),
+        ],
+    )
+    def test_staticmethod_generic_subscript_annotations_track_modified_property(
+        self,
+        git_repo: Path,
+        staticmethod_def: str,
+    ) -> None:
+        """Generic class subscript annotations on @staticmethod parameters track @property edits."""
+        indented_method = textwrap.indent(text=staticmethod_def, prefix="    ")
+        base_reader_source = (
+            "from __future__ import annotations\n\n\n"
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            f"{indented_method}\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+        commit_repo_files(repo_path=git_repo, files={"reader.py": base_reader_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["reader.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified property, got None"
+        assert "Reader" in classification.modified_members, (
+            f"expected member-level narrowing for Reader, got {classification.modified_members}"
+        )
+        assert {"value", "read"} <= classification.modified_members["Reader"], (
+            f"generic class subscript annotation must keep 'read' in modified_members['Reader'], "
+            f"got {classification.modified_members}"
+        )
+        assert "unrelated" not in classification.modified_members["Reader"], (
+            f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="read_body",
+        argvalues=[
+            pytest.param("        return Reader().read_value(self)\n", id="instantiated-receiver-call"),
+            pytest.param("        return type(self).read_value(self)\n", id="type-self-receiver-call"),
+            pytest.param("        return super().read_value(self)\n", id="super-receiver-call"),
+            pytest.param(
+                "        target = self\n        return self.read_value(target)\n",
+                id="local-receiver-alias",
+            ),
+            pytest.param(
+                "        return self.read_value(self.clone())\n",
+                id="receiver-containing-method-call-arg",
+            ),
+        ],
+    )
+    def test_staticmethod_receiver_forwarding_variants_keep_read_impacted(
+        self,
+        git_repo: Path,
+        read_body: str,
+    ) -> None:
+        """Non-Name receiver calls, local receiver aliases, and receiver-containing args keep read impacted."""
+        base_reader_source = (
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            "    def clone(self):\n"
+            "        return self\n\n"
+            "    @staticmethod\n"
+            "    def read_value(instance) -> int:\n"
+            "        return instance.value\n\n"
+            "    def read(self) -> int:\n"
+            f"{read_body}\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "reader.py": base_reader_source,
+                "tests/test_reader.py": (
+                    "import pytest\n"
+                    "from reader import Reader\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_read() -> None:\n"
+                    "    assert Reader().read() == 2\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+        reader_path = feature_paths["reader.py"].resolve()
+        test_path = base_paths["tests/test_reader.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=reader_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified property, got None"
+        assert "Reader" in classification.modified_symbols, (
+            f"expected Reader in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert "Reader" in classification.modified_members, (
+            f"expected resolved member narrowing for Reader on {read_body!r}, got {classification.modified_members}"
+        )
+        assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
+            f"expected read_value and read impacted in modified_members['Reader'], got {classification.modified_members}"
+        )
+
+        node_id = "tests/test_reader.py::test_read"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_read",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[reader_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying @property value must flag Reader().read() test for {read_body!r}, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames="methods_block",
+        argvalues=[
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read_value(*readers: Reader) -> int:
+                        return readers[0].value
+
+                    def read(self) -> int:
+                        return self.read_value(self)
+                """),
+                id="vararg-class-annotation",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read_value(**readers: Reader) -> int:
+                        return readers["primary"].value
+
+                    def read(self) -> int:
+                        return self.read_value(primary=self)
+                """),
+                id="kwarg-class-annotation",
+            ),
+            pytest.param(
+                textwrap.dedent("""\
+                    @staticmethod
+                    def read_value(instance) -> int:
+                        return instance.value
+
+                    def read(self, fn=read_value) -> int:
+                        return fn(self)
+                """),
+                id="method-default-bare-name-reference",
+            ),
+        ],
+    )
+    def test_staticmethod_vararg_kwarg_and_default_ref_fallback_to_whole_class(
+        self,
+        git_repo: Path,
+        methods_block: str,
+    ) -> None:
+        """Vararg/kwarg class annotations and method-default staticmethod refs fall back to whole-class impact."""
+        indented_methods = textwrap.indent(text=methods_block, prefix="    ")
+        base_reader_source = (
+            "from __future__ import annotations\n\n\n"
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            f"{indented_methods}\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+
+        parsed_tree = ast.parse(source=updated_reader_source)
+        class_node = parsed_tree.body[1]
+        assert isinstance(class_node, ast.ClassDef), f"expected ClassDef, got {type(class_node).__name__}"
+        _, has_unresolved_forwarding = _analyze_intra_class_call_graph(class_node=class_node)
+        assert has_unresolved_forwarding is True, (
+            f"expected has_unresolved_staticmethod_forwarding=True for {methods_block!r}"
+        )
+
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "reader.py": base_reader_source,
+                "tests/test_reader.py": (
+                    "import pytest\n"
+                    "from reader import Reader\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_read() -> None:\n"
+                    "    assert Reader().read() == 2\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+        reader_path = feature_paths["reader.py"].resolve()
+        test_path = base_paths["tests/test_reader.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=reader_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified class, got None"
+        assert "Reader" in classification.modified_symbols, (
+            f"expected Reader in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert "Reader" not in classification.modified_members, (
+            f"whole-class fallback must omit Reader from modified_members, got {classification.modified_members}"
+        )
+
+        node_id = "tests/test_reader.py::test_read"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_read",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[reader_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, f"whole-class fallback must keep Reader().read() impacted, got {impact}"
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=(
+            "base_files",
+            "changed_rel_path",
+            "updated_content",
+            "added_symbol_name",
+            "is_star_case",
+            "expected_affected",
+        ),
+        argvalues=[
+            pytest.param(
+                {
+                    "pkg/__init__.py": "def existing() -> int:\n    return 1\n",
+                    "pkg/settings.py": "FLAG = True\n",
+                    "helpers.py": "from pkg import settings\n\n\ndef run_it() -> bool:\n    return settings.FLAG\n",
+                },
+                "pkg/__init__.py",
+                "def existing() -> int:\n    return 1\ndef settings() -> int:\n    return 2\n",
+                "settings",
+                False,
+                True,
+                id="transitive-pkg-submodule-shadowing-flagged",
+            ),
+            pytest.param(
+                {
+                    "pkg/__init__.py": "def existing() -> int:\n    return 1\n",
+                    "pkg/settings.py": "FLAG = True\n",
+                    "helpers.py": "from pkg import settings\n\n\ndef run_it() -> bool:\n    return settings.FLAG\n",
+                },
+                "pkg/__init__.py",
+                "def existing() -> int:\n    return 1\ndef other_fn() -> int:\n    return 2\n",
+                "other_fn",
+                False,
+                False,
+                id="transitive-pkg-submodule-unrelated-addition-unflagged",
+            ),
+            pytest.param(
+                {
+                    "leaf.py": "def existing() -> int:\n    return 1\n",
+                    "helpers.py": "from leaf import *\n\n\ndef run_it() -> int:\n    return existing()\n",
+                },
+                "leaf.py",
+                "def existing() -> int:\n    return 1\ndef added_fn() -> int:\n    return 2\n",
+                "added_fn",
+                True,
+                True,
+                id="transitive-star-import-new-symbol-flagged",
+            ),
+        ],
+    )
+    def test_transitive_star_and_package_submodule_additive_shadowing(
+        self,
+        git_repo: Path,
+        base_files: dict[str, str],
+        changed_rel_path: str,
+        updated_content: str,
+        added_symbol_name: str,
+        is_star_case: bool,
+        expected_affected: bool,
+    ) -> None:
+        """Transitive star imports and shadowing package-submodule additions flag test_file_dependencies."""
+        all_base_files = {
+            **base_files,
+            "tests/test_trans.py": (
+                "import pytest\n"
+                "from helpers import run_it\n\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_trans() -> None:\n"
+                "    assert run_it()\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=all_base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={changed_rel_path: updated_content},
+            message=f"add {added_symbol_name} to {changed_rel_path}",
+        )
+        changed_path = feature_paths[changed_rel_path].resolve()
+        test_path = base_paths["tests/test_trans.py"].resolve()
+        node_id = "tests/test_trans.py::test_trans"
+
+        classification = _extract_modified_symbols(
+            file_path=changed_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, f"expected SymbolClassification for additive edit to {changed_rel_path}"
+        assert classification.modified_symbols == set(), (
+            f"expected additive-only edit without modified_symbols, got {classification.modified_symbols}"
+        )
+        assert classification.has_unattributed_changes is False, (
+            f"expected clean additive-only edit without unattributed changes, got {classification}"
+        )
+        assert classification.new_symbols == {added_symbol_name}, (
+            f"expected new_symbols={{{added_symbol_name!r}}}, got {classification.new_symbols}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_trans",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        assert changed_path in marked_test.test_file_dependencies, (
+            f"expected {changed_rel_path} in test_file_dependencies, got {marked_test.test_file_dependencies}"
+        )
+        if is_star_case:
+            assert changed_path in marked_test.transitive_star_imports, (
+                f"expected {changed_rel_path} in transitive_star_imports, got {marked_test.transitive_star_imports}"
+            )
+        else:
+            assert marked_test.transitive_package_submodule_imports.get(changed_path) == {"settings"}, (
+                f"expected transitive package-submodule import 'settings' for {changed_rel_path}, "
+                f"got {marked_test.transitive_package_submodule_imports}"
+            )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is expected_affected, (
+            f"expected should_run_tests={expected_affected} when adding {added_symbol_name!r} to {changed_rel_path}, "
+            f"got {impact}"
+        )
+        expected_ids = {node_id} if expected_affected else set()
+        assert affected_node_ids == expected_ids, (
+            f"expected affected_node_ids={expected_ids} for {added_symbol_name!r}, got {affected_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=(
+            "base_files",
+            "updated_conftest",
+            "expect_empty_conftest_items",
+            "expected_reason_fragment",
+        ),
+        argvalues=[
+            pytest.param(
+                {
+                    "other/__init__.py": "",
+                    "other/conftest.py": (
+                        "import pytest\n\n\n"
+                        "def helper_value() -> int:\n"
+                        "    return 1\n\n\n"
+                        "@pytest.fixture()\n"
+                        "def other_fixture() -> int:\n"
+                        "    return 10\n"
+                    ),
+                    "helpers.py": (
+                        "from other.conftest import helper_value\n\n\ndef compute() -> int:\n    return helper_value()\n"
+                    ),
+                    "tests/test_a.py": (
+                        "import pytest\n"
+                        "from helpers import compute\n\n\n"
+                        "@pytest.mark.smoke\n"
+                        "def test_conftest_case() -> None:\n"
+                        "    assert compute() == 1\n"
+                    ),
+                },
+                (
+                    "import pytest\n\n\n"
+                    "def helper_value() -> int:\n"
+                    "    return 2\n\n\n"
+                    "@pytest.fixture()\n"
+                    "def other_fixture() -> int:\n"
+                    "    return 10\n"
+                ),
+                False,
+                "transitive import",
+                id="transitive-non-fixture-conftest-helper-edit",
+            ),
+            pytest.param(
+                {
+                    "other/__init__.py": "",
+                    "other/conftest.py": (
+                        "import pytest\n\n\n"
+                        "def existing_helper() -> int:\n"
+                        "    return 1\n\n\n"
+                        "@pytest.fixture()\n"
+                        "def other_fixture() -> int:\n"
+                        "    return 10\n"
+                    ),
+                    "tests/test_a.py": (
+                        "import pytest\n"
+                        "from other.conftest import *\n\n\n"
+                        "@pytest.mark.smoke\n"
+                        "def test_conftest_case() -> None:\n"
+                        "    assert existing_helper() == 1\n"
+                    ),
+                },
+                (
+                    "import pytest\n\n\n"
+                    "def existing_helper() -> int:\n"
+                    "    return 1\n\n\n"
+                    "def added_helper() -> int:\n"
+                    "    return 2\n\n\n"
+                    "@pytest.fixture()\n"
+                    "def other_fixture() -> int:\n"
+                    "    return 10\n"
+                ),
+                True,
+                "star/opaque import",
+                id="direct-star-import-conftest-purely-new-symbol",
+            ),
+        ],
+    )
+    def test_conftest_transitive_helper_edit_and_direct_star_additive_symbol(
+        self,
+        git_repo: Path,
+        base_files: dict[str, str],
+        updated_conftest: str,
+        expect_empty_conftest_items: bool,
+        expected_reason_fragment: str,
+    ) -> None:
+        """Transitive non-fixture edits and direct star-import additive edits on conftest.py flag dependent tests."""
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"other/conftest.py": updated_conftest},
+            message="update other/conftest.py",
+        )
+        conftest_path = feature_paths["other/conftest.py"].resolve()
+        test_path = base_paths["tests/test_a.py"].resolve()
+        node_id = "tests/test_a.py::test_conftest_case"
+
+        modified_fixtures, modified_functions = _extract_modified_items_from_conftest(
+            changed_file=conftest_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        if expect_empty_conftest_items:
+            assert (modified_fixtures, modified_functions) == (set(), set()), (
+                f"purely new non-fixture symbol in other/conftest.py should yield (set(), set()), "
+                f"got {(modified_fixtures, modified_functions)}"
+            )
+        else:
+            assert modified_fixtures == set(), f"expected no modified fixtures, got {modified_fixtures}"
+            assert modified_functions == {"helper_value"}, (
+                f"expected modified_functions={{'helper_value'}}, got {modified_functions}"
+            )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_conftest_case",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        assert marked_test.fixtures == set(), (
+            f"test_a.py must use no fixtures from other/conftest.py, got {marked_test.fixtures}"
+        )
+        if expect_empty_conftest_items:
+            assert conftest_path in marked_test.direct_star_imports, (
+                f"expected other/conftest.py in direct_star_imports, got {marked_test.direct_star_imports}"
+            )
+        else:
+            assert conftest_path in marked_test.test_file_dependencies, (
+                f"expected other/conftest.py in test_file_dependencies, got {marked_test.test_file_dependencies}"
+            )
+
+        impact = analyzer.analyze_impact(changed_files=[conftest_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"editing other/conftest.py must flag test_a.py ({expected_reason_fragment}), got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+        dependencies = impact.affected_tests[0]["dependencies"]
+        assert any(expected_reason_fragment in dependency for dependency in dependencies), (
+            f"expected {expected_reason_fragment!r} dependency reason, got {dependencies}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="read_body",
+        argvalues=[
+            pytest.param(
+                "        alias = type(self)\n        return alias.read_value(self)\n",
+                id="local-alias-type-self",
+            ),
+            pytest.param(
+                "        alias = super()\n        return alias.read_value(self)\n",
+                id="local-alias-super",
+            ),
+            pytest.param(
+                "        alias = self.clone()\n        return self.read_value(alias)\n",
+                id="local-alias-self-clone",
+            ),
+            pytest.param(
+                "        alias = other or self\n        return self.read_value(alias)\n",
+                id="local-alias-boolop-other-or-self",
+            ),
+            pytest.param(
+                "        alias = self if flag else Reader()\n        return self.read_value(alias)\n",
+                id="local-alias-conditional-ifexp",
+            ),
+        ],
+    )
+    def test_staticmethod_local_receiver_alias_expressions_keep_read_impacted(
+        self,
+        git_repo: Path,
+        read_body: str,
+    ) -> None:
+        """Local aliases of type(self), super(), self.clone(), and conditional expressions keep read impacted."""
+        base_reader_source = (
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            "    def clone(self):\n"
+            "        return self\n\n"
+            "    @staticmethod\n"
+            "    def read_value(instance) -> int:\n"
+            "        return instance.value\n\n"
+            "    def read(self, other=None, flag: bool = True) -> int:\n"
+            f"{read_body}\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        updated_reader_source = base_reader_source.replace("return 1", "return 2")
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "reader.py": base_reader_source,
+                "tests/test_reader.py": (
+                    "import pytest\n"
+                    "from reader import Reader\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_read() -> None:\n"
+                    "    assert Reader().read() == 2\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message="modify property value",
+        )
+        reader_path = feature_paths["reader.py"].resolve()
+        test_path = base_paths["tests/test_reader.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=reader_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified property, got None"
+        assert "Reader" in classification.modified_symbols, (
+            f"expected Reader in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert "Reader" in classification.modified_members, (
+            f"expected resolved member narrowing for Reader on {read_body!r}, got {classification.modified_members}"
+        )
+        assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
+            f"expected value, read_value, and read in modified_members['Reader'], got {classification.modified_members}"
+        )
+        assert "unrelated" not in classification.modified_members["Reader"], (
+            f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
+        )
+
+        node_id = "tests/test_reader.py::test_read"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_read",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[reader_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying @property value must flag Reader().read() test for {read_body!r}, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=(
+            "base_files",
+            "changed_rel_path",
+            "updated_content",
+            "added_symbol_name",
+            "expect_direct_opaque",
+        ),
+        argvalues=[
+            pytest.param(
+                {
+                    "pkg/__init__.py": "",
+                    "pkg/helpers.py": "def existing() -> int:\n    return 1\n",
+                    "helpers.py": "from pkg.helpers import *\n\n\ndef run_it() -> int:\n    return existing()\n",
+                    "tests/test_mixed.py": (
+                        "import pytest\n"
+                        "import pkg.helpers\n"
+                        "from helpers import run_it\n\n\n"
+                        "@pytest.mark.smoke\n"
+                        "def test_mixed() -> None:\n"
+                        "    assert pkg.helpers.existing() == 1 and run_it() == 1\n"
+                    ),
+                },
+                "pkg/helpers.py",
+                "def existing() -> int:\n    return 1\ndef added_fn() -> int:\n    return 2\n",
+                "added_fn",
+                True,
+                id="direct-opaque-plus-transitive-star",
+            ),
+            pytest.param(
+                {
+                    "pkg/__init__.py": "UNTOUCHED_CONST = 1\n",
+                    "pkg/submod.py": "FLAG = True\n",
+                    "helpers.py": "from pkg import submod\n\n\ndef run_it() -> bool:\n    return submod.FLAG\n",
+                    "tests/test_mixed.py": (
+                        "import pytest\n"
+                        "from pkg import UNTOUCHED_CONST\n"
+                        "from helpers import run_it\n\n\n"
+                        "@pytest.mark.smoke\n"
+                        "def test_mixed() -> None:\n"
+                        "    assert UNTOUCHED_CONST == 1 and run_it() is True\n"
+                    ),
+                },
+                "pkg/__init__.py",
+                "UNTOUCHED_CONST = 1\ndef submod() -> int:\n    return 2\n",
+                "submod",
+                False,
+                id="direct-symbol-plus-transitive-pkg-submod",
+            ),
+        ],
+    )
+    def test_mixed_direct_and_transitive_additive_shadowing_flags_test(
+        self,
+        git_repo: Path,
+        base_files: dict[str, str],
+        changed_rel_path: str,
+        updated_content: str,
+        added_symbol_name: str,
+        expect_direct_opaque: bool,
+    ) -> None:
+        """Mixed direct opaque/symbol imports with transitive star or package-submodule imports flag additive edits."""
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={changed_rel_path: updated_content},
+            message=f"add {added_symbol_name} to {changed_rel_path}",
+        )
+        changed_path = feature_paths[changed_rel_path].resolve()
+        test_path = base_paths["tests/test_mixed.py"].resolve()
+        node_id = "tests/test_mixed.py::test_mixed"
+
+        classification = _extract_modified_symbols(
+            file_path=changed_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, f"expected SymbolClassification for additive edit to {changed_rel_path}"
+        assert classification.modified_symbols == set(), (
+            f"expected additive-only edit without modified_symbols, got {classification.modified_symbols}"
+        )
+        assert classification.has_unattributed_changes is False, (
+            f"expected clean additive-only edit without unattributed changes, got {classification}"
+        )
+        assert classification.new_symbols == {added_symbol_name}, (
+            f"expected new_symbols={{{added_symbol_name!r}}}, got {classification.new_symbols}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_mixed",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        if expect_direct_opaque:
+            assert changed_path in marked_test.direct_opaque_imports, (
+                f"expected {changed_rel_path} in direct_opaque_imports, got {marked_test.direct_opaque_imports}"
+            )
+            assert changed_path not in marked_test.symbol_imports, (
+                f"expected {changed_rel_path} excluded from symbol_imports, got {marked_test.symbol_imports}"
+            )
+            assert changed_path in marked_test.transitive_star_imports, (
+                f"expected {changed_rel_path} in transitive_star_imports, got {marked_test.transitive_star_imports}"
+            )
+        else:
+            assert marked_test.symbol_imports.get(changed_path) == {"UNTOUCHED_CONST"}, (
+                f"expected symbol_imports[{changed_rel_path}]={{'UNTOUCHED_CONST'}}, got {marked_test.symbol_imports}"
+            )
+            assert changed_path not in marked_test.direct_opaque_imports, (
+                f"expected {changed_rel_path} excluded from direct_opaque_imports, "
+                f"got {marked_test.direct_opaque_imports}"
+            )
+            assert marked_test.transitive_package_submodule_imports.get(changed_path) == {"submod"}, (
+                f"expected transitive package-submodule import 'submod' for {changed_rel_path}, "
+                f"got {marked_test.transitive_package_submodule_imports}"
+            )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"additive shadowing edit to {changed_rel_path} must flag {node_id}, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("base_files", "changed_rel_path", "updated_content"),
+        argvalues=[
+            pytest.param(
+                {
+                    "mod.py": "UNMODIFIED = 1\n\n\ndef changed_fn() -> int:\n    return 1\n",
+                    "helpers.py": "from mod import changed_fn\n\n\ndef run_it() -> int:\n    return changed_fn()\n",
+                    "tests/test_mixed_dep.py": (
+                        "import pytest\n"
+                        "from mod import UNMODIFIED\n"
+                        "from helpers import run_it\n\n\n"
+                        "@pytest.mark.smoke\n"
+                        "def test_mixed_dep() -> None:\n"
+                        "    assert UNMODIFIED == 1 and run_it() == 1\n"
+                    ),
+                },
+                "mod.py",
+                "UNMODIFIED = 1\n\n\ndef changed_fn() -> int:\n    return 2\n",
+                id="regular-module",
+            ),
+            pytest.param(
+                {
+                    "other/__init__.py": "",
+                    "other/conftest.py": (
+                        "import pytest\n\n"
+                        "UNMODIFIED = 1\n\n\n"
+                        "def changed_fn() -> int:\n"
+                        "    return 1\n\n\n"
+                        "@pytest.fixture()\n"
+                        "def unused_fixture() -> int:\n"
+                        "    return 10\n"
+                    ),
+                    "helpers.py": (
+                        "from other.conftest import changed_fn\n\n\ndef run_it() -> int:\n    return changed_fn()\n"
+                    ),
+                    "tests/test_mixed_dep.py": (
+                        "import pytest\n"
+                        "from other.conftest import UNMODIFIED\n"
+                        "from helpers import run_it\n\n\n"
+                        "@pytest.mark.smoke\n"
+                        "def test_mixed_dep() -> None:\n"
+                        "    assert UNMODIFIED == 1 and run_it() == 1\n"
+                    ),
+                },
+                "other/conftest.py",
+                (
+                    "import pytest\n\n"
+                    "UNMODIFIED = 1\n\n\n"
+                    "def changed_fn() -> int:\n"
+                    "    return 2\n\n\n"
+                    "@pytest.fixture()\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return 10\n"
+                ),
+                id="conftest-module",
+            ),
+        ],
+    )
+    def test_unrelated_direct_symbol_import_with_transitive_modified_helper_flags_test(
+        self,
+        git_repo: Path,
+        base_files: dict[str, str],
+        changed_rel_path: str,
+        updated_content: str,
+    ) -> None:
+        """Unrelated direct symbol import combined with a transitive modified helper flags both regular and conftest modules."""
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={changed_rel_path: updated_content},
+            message=f"modify changed_fn in {changed_rel_path}",
+        )
+        changed_path = feature_paths[changed_rel_path].resolve()
+        test_path = base_paths["tests/test_mixed_dep.py"].resolve()
+        node_id = "tests/test_mixed_dep.py::test_mixed_dep"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_mixed_dep",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        assert marked_test.symbol_imports.get(changed_path) == {"UNMODIFIED"}, (
+            f"expected direct symbol_imports[{changed_rel_path}]={{'UNMODIFIED'}}, got {marked_test.symbol_imports}"
+        )
+        assert changed_path in marked_test.transitive_test_file_dependencies, (
+            f"expected {changed_rel_path} in transitive_test_file_dependencies, "
+            f"got {marked_test.transitive_test_file_dependencies}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, (
+            f"modifying transitively imported changed_fn in {changed_rel_path} must flag {node_id}, got {impact}"
+        )
+        assert affected_node_ids == {node_id}, f"expected {node_id} to be flagged, got {affected_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("old_return", "new_return", "expected_members", "excluded_members"),
+        argvalues=[
+            pytest.param(
+                "return 1\n",
+                "return 2\n",
+                {"value", "read"},
+                {"_helper", "call_helper", "unrelated"},
+                id="type-self-call-property",
+            ),
+            pytest.param(
+                "return 10\n",
+                "return 20\n",
+                {"_helper", "call_helper"},
+                {"value", "read", "unrelated"},
+                id="type-self-call-helper",
+            ),
+        ],
+    )
+    def test_direct_type_self_call_tracks_property_and_helper_in_modified_members(
+        self,
+        git_repo: Path,
+        old_return: str,
+        new_return: str,
+        expected_members: set[str],
+        excluded_members: set[str],
+    ) -> None:
+        """Direct type(self)().value and type(self)()._helper() without local aliases track callers in modified_members."""
+        base_reader_source = (
+            "class Reader:\n"
+            "    @property\n"
+            "    def value(self) -> int:\n"
+            "        return 1\n\n"
+            "    def _helper(self) -> int:\n"
+            "        return 10\n\n"
+            "    def read(self) -> int:\n"
+            "        return type(self)().value\n\n"
+            "    def call_helper(self) -> int:\n"
+            "        return type(self)()._helper()\n\n"
+            "    def unrelated(self) -> int:\n"
+            "        return 0\n"
+        )
+        parsed_tree = ast.parse(source=base_reader_source)
+        class_node = parsed_tree.body[0]
+        assert isinstance(class_node, ast.ClassDef), f"expected ClassDef, got {type(class_node).__name__}"
+        call_graph, has_unresolved_forwarding = _analyze_intra_class_call_graph(class_node=class_node)
+        assert has_unresolved_forwarding is False, (
+            f"direct type(self)() calls must not trigger unresolved forwarding, got {has_unresolved_forwarding}"
+        )
+        assert "value" in call_graph["read"], f"expected 'value' in call_graph['read'], got {call_graph}"
+        assert "_helper" in call_graph["call_helper"], (
+            f"expected '_helper' in call_graph['call_helper'], got {call_graph}"
+        )
+
+        updated_reader_source = base_reader_source.replace(old_return, new_return)
+        commit_repo_files(repo_path=git_repo, files={"reader.py": base_reader_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"reader.py": updated_reader_source},
+            message=f"update {old_return} to {new_return}",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["reader.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified Reader member, got None"
+        assert "Reader" in classification.modified_members, (
+            f"expected member-level narrowing for Reader, got {classification.modified_members}"
+        )
+        assert classification.modified_members["Reader"] == expected_members, (
+            f"expected modified_members['Reader']={expected_members}, got {classification.modified_members}"
+        )
+        assert excluded_members.isdisjoint(classification.modified_members["Reader"]), (
+            f"unrelated members {excluded_members} must stay excluded from {classification.modified_members}"
         )

@@ -794,6 +794,14 @@ class MarkedTest:
         node_id: Pytest node id for the test.
         dependencies: Set of resolved file paths that this test depends on via
             Python imports or in-scope ``conftest.py`` files.
+        test_file_dependencies: Set of resolved file paths reachable via
+            Python imports originating from ``file_path`` itself (kept
+            separate from conftest/plugin transitive closures so conftest
+            narrowing cannot clear the test's own transitive imports).
+        transitive_test_file_dependencies: Set of resolved file paths
+            discovered as imports of modules imported by ``file_path``
+            (depth >= 2 from ``file_path``, including paths also directly
+            imported by ``file_path`` when an intermediate module imports them).
         plugin_dependencies: Set of resolved in-repo ``pytest_plugins`` module
             file paths loaded by in-scope ``conftest.py`` files (kept separate
             from Python-import ``dependencies`` so plugin fixture loading is
@@ -803,15 +811,42 @@ class MarkedTest:
             symbol names imported from that file. Files present in
             ``dependencies`` but absent from ``symbol_imports`` are treated as
             opaque (file-level fallback).
+        direct_opaque_imports: Set of resolved file paths imported opaquely by
+            this test file itself (bare ``import``, ``from mod import *``, or
+            submodule imports such as ``from pkg import submod`` which also
+            mark ``pkg/__init__.py`` opaque). Kept separate from conftest
+            imports so a conftest-only check cannot clear the test's own
+            direct opaque import.
+        direct_star_imports: Set of resolved file paths imported via
+            ``from mod import *`` in this test file itself (additive-only edits
+            in these modules can shadow existing test globals).
+        direct_package_submodule_imports: Mapping of resolved package
+            ``__init__.py`` paths to the set of submodule names imported via
+            ``from pkg import submod`` in this test file itself (adding a
+            matching symbol in ``pkg/__init__.py`` shadows the submodule).
+        transitive_star_imports: Set of resolved file paths imported via
+            ``from mod import *`` in intermediate modules reachable from this
+            test file's own Python imports.
+        transitive_package_submodule_imports: Mapping of resolved package
+            ``__init__.py`` paths to submodule names imported via
+            ``from pkg import submod`` in intermediate modules reachable from
+            this test file's own Python imports.
     """
 
     file_path: Path
     test_name: str
     node_id: str
     dependencies: set[Path] = field(default_factory=set)
+    test_file_dependencies: set[Path] = field(default_factory=set)
+    transitive_test_file_dependencies: set[Path] = field(default_factory=set)
     plugin_dependencies: set[Path] = field(default_factory=set)
     fixtures: set[str] = field(default_factory=set)
     symbol_imports: dict[Path, set[str]] = field(default_factory=dict)
+    direct_opaque_imports: set[Path] = field(default_factory=set)
+    direct_star_imports: set[Path] = field(default_factory=set)
+    direct_package_submodule_imports: dict[Path, set[str]] = field(default_factory=dict)
+    transitive_star_imports: set[Path] = field(default_factory=set)
+    transitive_package_submodule_imports: dict[Path, set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -877,6 +912,7 @@ class ClassMemberInfo:
     class_name: str
     members: dict[str, tuple[int, int]]  # member_name -> (start_line, end_line)
     internal_calls: dict[str, set[str]]  # method -> {self.X() callees}
+    has_unresolved_staticmethod_forwarding: bool = False
 
 
 @dataclass
@@ -908,12 +944,14 @@ class ImportVisitor(ast.NodeVisitor):
             ``import module`` or ``from module import *``), which cannot be
             analyzed at the symbol level and must fall back to file-level
             dependency tracking.
+        star_imports: Modules imported via ``from module import *``.
     """
 
     def __init__(self) -> None:
         self.imports: set[str] = set()
         self.symbol_imports: dict[str, set[str]] = {}
         self.opaque_imports: set[str] = set()
+        self.star_imports: set[str] = set()
 
     def visit_Import(self, node: ast.Import) -> None:
         """Visit import statements (import x).
@@ -942,6 +980,7 @@ class ImportVisitor(ast.NodeVisitor):
         self.imports.add(node.module)
         if any(alias.name == "*" for alias in node.names):
             self.opaque_imports.add(node.module)
+            self.star_imports.add(node.module)
         else:
             if node.module not in self.symbol_imports:
                 self.symbol_imports[node.module] = set()
@@ -1417,6 +1456,45 @@ def _resolve_visitor_symbol_imports(visitor: ImportVisitor, repo_root: Path) -> 
     return symbol_imports, opaque_deps
 
 
+def _resolve_visitor_opaque_import_details(
+    visitor: ImportVisitor,
+    repo_root: Path,
+) -> tuple[set[Path], dict[Path, set[str]]]:
+    """Resolve star-import paths and package submodule imports from an ImportVisitor.
+
+    Args:
+        visitor: ImportVisitor that has already visited an AST tree.
+        repo_root: Repository root path for module resolution.
+
+    Returns:
+        Tuple ``(star_imports, package_submodule_imports)`` where
+        ``star_imports`` holds resolved file paths imported via
+        ``from mod import *`` and ``package_submodule_imports`` maps each
+        resolved package ``__init__.py`` path to the submodule names imported
+        via ``from pkg import submod``.
+    """
+    star_imports: set[Path] = set()
+    package_submodule_imports: dict[Path, set[str]] = {}
+
+    for module in visitor.star_imports:
+        resolved_path = _resolve_module_to_path(module=module, repo_root=repo_root)
+        if resolved_path is not None:
+            star_imports.add(resolved_path)
+
+    for module, symbols in visitor.symbol_imports.items():
+        submodule_names: set[str] = set()
+        for symbol_name in symbols:
+            submodule_path = _resolve_module_to_path(module=f"{module}.{symbol_name}", repo_root=repo_root)
+            if submodule_path is not None:
+                submodule_names.add(symbol_name)
+        if submodule_names:
+            package_path = _resolve_module_to_path(module=module, repo_root=repo_root)
+            if package_path is not None:
+                package_submodule_imports.setdefault(package_path, set()).update(submodule_names)
+
+    return star_imports, package_submodule_imports
+
+
 def _pinned_read_cache_key(
     github_pr_info: dict[str, Any] | None = None,
     pr_head_ref: str | None = None,
@@ -1627,27 +1705,6 @@ def _extract_file_imports(
     return result
 
 
-def _extract_symbol_imports_from_file(file_path: Path, repo_root: Path) -> dict[Path, set[str]]:
-    """Extract symbol-level imports from a Python file and resolve to file paths.
-
-    Parses the file with ``ImportVisitor`` and resolves each module with
-    specific imported names to its file path.  Modules imported opaquely
-    (bare ``import`` or ``from x import *``) are intentionally excluded so
-    that their absence from the returned dict triggers file-level fallback
-    in the caller.
-
-    Args:
-        file_path: Path to the Python file to analyze.
-        repo_root: Repository root path for module resolution.
-
-    Returns:
-        Mapping of resolved file path to set of imported symbol names.
-        Only includes modules with explicit symbol imports (not opaque).
-    """
-    extracted_imports = _extract_file_imports(file_path=file_path, repo_root=repo_root)
-    return {} if extracted_imports is None else extracted_imports[0]
-
-
 def _symbol_start_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
     """Return the start line of a symbol, including its decorators.
 
@@ -1694,11 +1751,12 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     members[child.name] = (_symbol_start_line(node=child), child.end_lineno or child.lineno)
             # Build intra-class call graph
-            internal_calls = _build_intra_class_call_graph(class_node=node)
+            internal_calls, has_unresolved_staticmethod_forwarding = _analyze_intra_class_call_graph(class_node=node)
             class_members[node.name] = ClassMemberInfo(
                 class_name=node.name,
                 members=members,
                 internal_calls=internal_calls,
+                has_unresolved_staticmethod_forwarding=has_unresolved_staticmethod_forwarding,
             )
 
         elif isinstance(node, ast.Assign):
@@ -1724,6 +1782,10 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
 
 
 _OLD_REVISION_CACHE: dict[tuple[str, str, int, str, str, str], str | None] = {}
+_GITHUB_TREE_ENTRIES_CACHE: dict[tuple[str, str], dict[str, tuple[str, str, str]]] = {}
+_GITHUB_TREE_ENTRIES_LOCK = threading.Lock()
+_GIT_COMMIT_EXISTS_CACHE: dict[tuple[str, str], bool] = {}
+_GIT_COMMIT_EXISTS_LOCK = threading.Lock()
 
 
 def _repo_relative_path(file_path: Path, repo_root: Path) -> Path | None:
@@ -2078,6 +2140,18 @@ def _fetch_old_file_source(
                             "file": relative_path,
                             "entry_type": data.get("type") if isinstance(data, dict) else type(data).__name__,
                         },
+                    )
+                    return None
+                if not _is_github_regular_file_entry(
+                    repo=repo,
+                    ref=old_revision,
+                    relative_path=relative_path,
+                    token=token,
+                    repo_root=repo_root,
+                ):
+                    logger.warning(
+                        msg="Base GitHub path is not a regular file blob (e.g. symlink) — falling back conservatively",
+                        extra={"file": relative_path, "ref": old_revision},
                     )
                     return None
                 if data.get("encoding") == "base64":
@@ -2893,6 +2967,18 @@ def _fetch_file_at_ref_with_status(
                     },
                 )
                 return None, False
+            if not _is_github_regular_file_entry(
+                repo=repo,
+                ref=ref,
+                relative_path=relative_path,
+                token=token,
+                repo_root=repo_root,
+            ):
+                logger.info(
+                    msg="GitHub path at ref is not a regular file blob (e.g. symlink) — failing closed",
+                    extra={"file": relative_path, "ref": ref},
+                )
+                return None, False
             if data.get("encoding") == "base64":
                 return base64.b64decode(data["content"]).decode("utf-8"), False
             logger.info(
@@ -3274,6 +3360,191 @@ def _is_git_regular_file_entry(repo_root: Path, ref: str, relative_path: str) ->
         return False
     header_fields = entries[0].partition("\t")[0].split()
     return len(header_fields) >= 2 and header_fields[0] in {"100644", "100755"} and header_fields[1] == "blob"
+
+
+def _fetch_github_tree_entries(
+    repo: str,
+    tree_ref: str,
+    token: str | None,
+    relative_path: str,
+    ref: str,
+) -> dict[str, tuple[str, str, str]] | None:
+    """Fetch and cache a single GitHub Git Trees object by ref or tree SHA.
+
+    Fails closed (returning ``None``) on HTTP/network/JSON errors, invalid
+    payload shapes, or truncated tree responses.
+
+    Args:
+        repo: GitHub repository in ``owner/repo`` format.
+        tree_ref: Root commit/ref or child tree SHA to query.
+        token: Optional GitHub API token.
+        relative_path: Target POSIX file path (for diagnostic logging).
+        ref: Root pinned ref (for diagnostic logging).
+
+    Returns:
+        Mapping of entry name to ``(mode, entry_type, sha)``, or ``None`` on
+        any error or truncated response.
+    """
+    cache_key = (repo, tree_ref)
+    with _GITHUB_TREE_ENTRIES_LOCK:
+        cached_entries = _GITHUB_TREE_ENTRIES_CACHE.get(cache_key)
+    if cached_entries is not None:
+        return cached_entries
+
+    tree_spec = urllib.parse.quote(string=tree_ref, safe="")
+    url = f"https://api.github.com/repos/{repo}/git/trees/{tree_spec}"
+    headers = {
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "pytest-marker-analyzer",
+    }
+    if token:
+        headers["Authorization"] = f"token {token}"
+
+    request = urllib.request.Request(url=url, headers=headers)
+    try:
+        with urllib.request.urlopen(url=request, timeout=GITHUB_API_TIMEOUT_SECONDS) as response:
+            data = json.loads(response.read().decode())
+    except (
+        urllib.error.HTTPError,
+        urllib.error.URLError,
+        json.JSONDecodeError,
+        OSError,
+        UnicodeDecodeError,
+    ) as exc:
+        logger.warning(
+            msg="GitHub Git Trees API error verifying file mode — failing closed",
+            extra={"file": relative_path, "ref": ref, "tree_ref": tree_ref, "error": str(exc)},
+        )
+        return None
+
+    if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
+        logger.warning(
+            msg="Unexpected GitHub Git Trees API payload verifying file mode — failing closed",
+            extra={"file": relative_path, "ref": ref, "tree_ref": tree_ref},
+        )
+        return None
+
+    if data.get("truncated"):
+        logger.warning(
+            msg="Truncated GitHub Git Trees API response verifying file mode — failing closed",
+            extra={"file": relative_path, "ref": ref, "tree_ref": tree_ref},
+        )
+        return None
+
+    parsed_entries: dict[str, tuple[str, str, str]] = {}
+    for entry in data["tree"]:
+        if not isinstance(entry, dict):
+            continue
+        entry_path = entry.get("path")
+        entry_mode = entry.get("mode")
+        entry_type = entry.get("type")
+        entry_sha = entry.get("sha")
+        sha_str = entry_sha if isinstance(entry_sha, str) else ""
+        if isinstance(entry_path, str) and isinstance(entry_mode, str) and isinstance(entry_type, str):
+            parsed_entries[entry_path] = (entry_mode, entry_type, sha_str)
+
+    with _GITHUB_TREE_ENTRIES_LOCK:
+        _GITHUB_TREE_ENTRIES_CACHE[cache_key] = parsed_entries
+    return parsed_entries
+
+
+def _is_github_regular_file_entry(
+    repo: str,
+    ref: str,
+    relative_path: str,
+    token: str | None = None,
+    repo_root: Path | None = None,
+) -> bool:
+    """Return whether ``relative_path`` at ``ref`` is a regular file blob on GitHub.
+
+    GitHub's Contents API returns ``"type": "file"`` with the symlink target's
+    content for in-repo symlinks pointing to regular files.  This helper checks
+    every directory segment and the leaf git tree entry mode at the exact
+    pinned ``ref`` so file symlinks (``120000``), directory symlinks, trees
+    (``040000``), and gitlinks (``160000``) are rejected.
+
+    Checks ``_GITHUB_TREE_ENTRIES_CACHE`` for ``(repo, ref)`` before probing
+    local git.  When ``repo_root`` is provided, ``ref`` is a full 40- or
+    64-character hex commit SHA, and that commit exists locally (cached in
+    ``_GIT_COMMIT_EXISTS_CACHE``), delegates to ``_is_git_regular_file_entry``
+    with zero GitHub API calls.  Otherwise walks GitHub's documented Git Trees
+    API from root ``GET /repos/{repo}/git/trees/{ref}`` down each intermediate
+    tree SHA, caching each tree object per ``(repo, tree_ref)`` and failing
+    closed on truncated or invalid responses.
+
+    Args:
+        repo: GitHub repository in ``owner/repo`` format.
+        ref: Pinned git ref or commit SHA matching the Contents request.
+        relative_path: POSIX path relative to the repository root.
+        token: Optional GitHub API token.
+        repo_root: Optional local repository root path used for local git
+            verification when ``ref`` is a full commit SHA present locally.
+
+    Returns:
+        ``True`` only when every parent segment is a ``"040000"`` ``"tree"``
+        and the leaf tree entry for ``relative_path`` at ``ref`` has mode
+        ``"100644"`` or ``"100755"`` and type ``"blob"``; ``False`` on
+        symlinks, non-blobs, missing entries, invalid paths, truncated trees,
+        or API errors.
+    """
+    normalized_posix = relative_path.replace("\\", "/").lstrip("/")
+    parts = tuple(part for part in normalized_posix.split("/") if part and part != ".")
+    if not parts or ".." in parts:
+        return False
+    basename = parts[-1]
+
+    with _GITHUB_TREE_ENTRIES_LOCK:
+        current_entries = _GITHUB_TREE_ENTRIES_CACHE.get((repo, ref))
+
+    if current_entries is None:
+        if repo_root is not None and re.fullmatch(pattern=r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", string=ref):
+            commit_cache_key = (str(repo_root), ref)
+            with _GIT_COMMIT_EXISTS_LOCK:
+                commit_exists = _GIT_COMMIT_EXISTS_CACHE.get(commit_cache_key)
+            if commit_exists is None:
+                commit_exists = _git_commit_exists(repo_root=repo_root, ref=ref)
+                with _GIT_COMMIT_EXISTS_LOCK:
+                    _GIT_COMMIT_EXISTS_CACHE[commit_cache_key] = commit_exists
+            if commit_exists:
+                return _is_git_regular_file_entry(
+                    repo_root=repo_root,
+                    ref=ref,
+                    relative_path="/".join(parts),
+                )
+
+        current_entries = _fetch_github_tree_entries(
+            repo=repo,
+            tree_ref=ref,
+            token=token,
+            relative_path=relative_path,
+            ref=ref,
+        )
+        if current_entries is None:
+            return False
+
+    for segment in parts[:-1]:
+        segment_info = current_entries.get(segment)
+        if segment_info is None:
+            return False
+        segment_mode, segment_type, segment_sha = segment_info
+        if segment_mode != "040000" or segment_type != "tree" or not segment_sha:
+            return False
+        child_entries = _fetch_github_tree_entries(
+            repo=repo,
+            tree_ref=segment_sha,
+            token=token,
+            relative_path=relative_path,
+            ref=ref,
+        )
+        if child_entries is None:
+            return False
+        current_entries = child_entries
+
+    entry_info = current_entries.get(basename)
+    if entry_info is None:
+        return False
+    entry_mode, entry_type, _ = entry_info
+    return entry_mode in {"100644", "100755"} and entry_type == "blob"
 
 
 def _file_uses_runtime_docstrings(
@@ -4903,7 +5174,7 @@ def _classify_modified_members(
     modified_members: dict[str, set[str]] = {}
     for symbol_name in class_symbols:
         class_info = symbol_map.class_members.get(symbol_name)
-        if class_info is None or not class_info.members:
+        if class_info is None or not class_info.members or class_info.has_unresolved_staticmethod_forwarding:
             continue
 
         class_start, class_end = None, None
@@ -5752,11 +6023,19 @@ def _expand_intra_module_callers(
     for class_name in whole_affected_classes:
         updated_members.pop(class_name, None)
 
+    for class_name in list(updated_members):
+        class_info = class_members_map.get(class_name)
+        if class_info is not None and class_info.has_unresolved_staticmethod_forwarding:
+            updated_members.pop(class_name, None)
+
     for class_name, affected_methods in method_affected_by_class.items():
         if class_name in whole_affected_classes or not allow_member_narrowing:
             continue
         class_info = class_members_map.get(class_name)
         if class_info is None:
+            continue
+        if class_info.has_unresolved_staticmethod_forwarding:
+            updated_members.pop(class_name, None)
             continue
         transitively_affected = _expand_modified_members_transitively(
             directly_modified=affected_methods,
@@ -5846,6 +6125,7 @@ def _extract_modified_symbols(
     check_external_docstring_readers: Callable[[], bool] | None = None,
     local_head_ref: str | None = None,
     pr_base_ref: str | None = None,
+    previous_file_path: Path | None = None,
 ) -> SymbolClassification | None:
     """Determine which top-level symbols were modified or added in a file.
 
@@ -5911,6 +6191,9 @@ def _extract_modified_symbols(
         pr_base_ref: Optional pinned PR base commit SHA used in PR mode to
             resolve the exact merge-base commit when fetching old file
             revisions.
+        previous_file_path: Optional previous repository path for renamed files
+            used to verify exact content identity against the base revision
+            when no diff patch is present.
 
     Returns:
         ``SymbolClassification`` with modified and new symbol sets, or
@@ -5968,43 +6251,29 @@ def _extract_modified_symbols(
         local_head_ref=local_head_ref,
     )
 
-    if diff_content is None:
-        if file_status == "renamed":
-            # Renamed with no diff — content unchanged, no symbols modified
-            return SymbolClassification(modified_symbols=set(), new_symbols=set())
-        return None
-
-    effective_file_status = file_status or _infer_file_status_from_diff(diff_content=diff_content)
-    has_deletions = _diff_has_deletions(diff_content=diff_content)
-    old_symbol_map_state: dict[str, SymbolMap | None] = {}
+    effective_file_status = (
+        file_status
+        if diff_content is None
+        else (file_status or _infer_file_status_from_diff(diff_content=diff_content))
+    )
     cached_sources: SourcesCache = sources_cache if sources_cache is not None else {}
-
-    def get_old_symbol_map() -> SymbolMap | None:
-        """Return the old-file line→symbol map, building it from the fetched source."""
-        if "map" not in old_symbol_map_state:
-            old_source = get_old_source()
-            if old_source is None:
-                old_symbol_map_state["map"] = None
-            else:
-                try:
-                    old_symbol_map_state["map"] = _build_line_to_symbol_map(source=old_source)
-                except (SyntaxError, ValueError) as exc:
-                    logger.warning(
-                        msg="Failed to parse base version of file",
-                        extra={"file": str(file_path), "error": str(exc)},
-                    )
-                    old_symbol_map_state["map"] = None
-        return old_symbol_map_state["map"]
 
     def get_old_source() -> str | None:
         """Return the old-file source, fetching it at most once."""
         if "old" not in cached_sources:
-            # A file added by the PR has no base version to fetch.
-            cached_sources["old"] = (
-                None
-                if effective_file_status == "added"
-                else _fetch_old_file_source(
-                    file_path=file_path,
+            # A file added by the PR has no base version to fetch, and a renamed
+            # file without previous_file_path must not fall back to file_path at
+            # the base ref (which could be an unrelated replaced file).
+            if effective_file_status == "added" or (effective_file_status == "renamed" and previous_file_path is None):
+                cached_sources["old"] = None
+            else:
+                old_target_path = (
+                    previous_file_path
+                    if effective_file_status == "renamed" and previous_file_path is not None
+                    else file_path
+                )
+                cached_sources["old"] = _fetch_old_file_source(
+                    file_path=old_target_path,
                     base_branch=base_branch,
                     repo_root=repo_root,
                     github_pr_info=github_pr_info,
@@ -6012,7 +6281,6 @@ def _extract_modified_symbols(
                     local_head_ref=local_head_ref,
                     pr_base_ref=pr_base_ref,
                 )
-            )
         return cached_sources["old"]
 
     def get_new_source() -> str | None:
@@ -6033,11 +6301,37 @@ def _extract_modified_symbols(
             )
         return cached_sources["new"]
 
+    if diff_content is None:
+        if effective_file_status == "renamed" and previous_file_path is not None:
+            old_source = get_old_source()
+            new_source = get_new_source()
+            if old_source is not None and new_source is not None and old_source == new_source:
+                return SymbolClassification(modified_symbols=set(), new_symbols=set())
+        return None
+
+    has_deletions = _diff_has_deletions(diff_content=diff_content)
+    old_symbol_map_state: dict[str, SymbolMap | None] = {}
+
+    def get_old_symbol_map() -> SymbolMap | None:
+        """Return the old-file line→symbol map, building it from the fetched source."""
+        if "map" not in old_symbol_map_state:
+            old_source = get_old_source()
+            if old_source is None:
+                old_symbol_map_state["map"] = None
+            else:
+                try:
+                    old_symbol_map_state["map"] = _build_line_to_symbol_map(source=old_source)
+                except (SyntaxError, ValueError) as exc:
+                    logger.warning(
+                        msg="Failed to parse base version of file",
+                        extra={"file": str(file_path), "error": str(exc)},
+                    )
+                    old_symbol_map_state["map"] = None
+        return old_symbol_map_state["map"]
+
     changed_lines = _parse_diff_for_changed_lines(diff_content=diff_content)
     if not changed_lines:
         if has_deletions:
-            if effective_file_status == "renamed":
-                return SymbolClassification(modified_symbols=set(), new_symbols=set())
             new_source = get_new_source()
             new_parsed = _parse_module(source=new_source, file_path=file_path)
             if new_source is not None and effective_file_status != "removed" and new_parsed is None:
@@ -6629,18 +6923,115 @@ def _discover_static_pytest_plugin_paths(
     return discovered_paths
 
 
+def _expand_transitive_imports(
+    initial_paths: set[Path],
+    seed_to_visit: set[Path],
+    repo_root: Path,
+    initial_visited: set[Path] | None = None,
+    star_imports_out: set[Path] | None = None,
+    package_submodule_imports_out: dict[Path, set[str]] | None = None,
+    transitive_deps_out: set[Path] | None = None,
+) -> set[Path]:
+    """Expand direct imports up to ``MAX_TRANSITIVE_IMPORT_DEPTH`` hops.
+
+    Args:
+        initial_paths: Paths already included in the returned closure.
+        seed_to_visit: Initial frontier of paths whose imports are walked.
+        repo_root: Repository root path for resolving imports.
+        initial_visited: Optional paths already processed that should not be
+            re-parsed.
+        star_imports_out: Optional set populated in place with resolved file
+            paths imported via ``from mod import *`` by visited modules.
+        package_submodule_imports_out: Optional mapping populated in place from
+            resolved package ``__init__.py`` paths to submodule names imported
+            via ``from pkg import submod`` by visited modules.
+        transitive_deps_out: Optional set populated in place with every resolved
+            file path imported by a visited module (excluding paths only present
+            in ``initial_paths`` unless also imported by a visited module).
+
+    Returns:
+        Set containing ``initial_paths`` plus all transitively resolved Python
+        dependencies within ``MAX_TRANSITIVE_IMPORT_DEPTH`` hops.
+    """
+    discovered = set(initial_paths)
+    visited: set[Path] = set(initial_visited) if initial_visited is not None else set()
+    to_visit = list(seed_to_visit)
+    current_depth = 0
+    collect_opaque_details = star_imports_out is not None or package_submodule_imports_out is not None
+
+    while to_visit and current_depth < MAX_TRANSITIVE_IMPORT_DEPTH:
+        current_level = to_visit[:]
+        to_visit = []
+
+        for dep_file in current_level:
+            if dep_file in visited or dep_file.suffix != ".py" or not dep_file.is_file():
+                continue
+
+            visited.add(dep_file)
+            if collect_opaque_details:
+                dep_imports: set[str] = set()
+                try:
+                    dep_source = dep_file.read_text(encoding="utf-8")
+                    dep_tree = ast.parse(source=dep_source, filename=str(dep_file))
+                    dep_visitor = ImportVisitor()
+                    dep_visitor.visit(node=dep_tree)
+                    dep_imports = dep_visitor.imports
+                    dep_star_imports, dep_pkg_submod_imports = _resolve_visitor_opaque_import_details(
+                        visitor=dep_visitor,
+                        repo_root=repo_root,
+                    )
+                    if star_imports_out is not None:
+                        star_imports_out.update(dep_star_imports)
+                    if package_submodule_imports_out is not None:
+                        for package_path, submodule_names in dep_pkg_submod_imports.items():
+                            package_submodule_imports_out.setdefault(package_path, set()).update(submodule_names)
+                except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+                    logger.info(
+                        msg="Error extracting imports from file",
+                        extra={"file": str(dep_file), "error": str(exc)},
+                    )
+            else:
+                dep_imports = _extract_imports_from_file(file_path=dep_file)
+            resolved = _resolve_imports_helper(imports=dep_imports, repo_root=repo_root)
+
+            for resolved_file in resolved:
+                if transitive_deps_out is not None:
+                    transitive_deps_out.add(resolved_file)
+                if resolved_file not in discovered:
+                    discovered.add(resolved_file)
+                    to_visit.append(resolved_file)
+
+        current_depth += 1
+
+    return discovered
+
+
 def _analyze_single_test_dependencies(
     marked_test: MarkedTest,
     repo_root: Path,
     marker_names: set[str],
     conftest_plugin_map: dict[Path, set[Path]] | None = None,
-) -> tuple[set[Path], set[Path], set[str], dict[Path, set[str]]]:
+) -> tuple[
+    set[Path],
+    set[Path],
+    set[Path],
+    set[Path],
+    set[str],
+    dict[Path, set[str]],
+    set[Path],
+    set[Path],
+    dict[Path, set[str]],
+    set[Path],
+    dict[Path, set[str]],
+]:
     """Analyze dependencies for a single marked test (static method for parallel execution).
 
     Keeps static ``pytest_plugins`` module paths in ``plugin_dependencies``
-    separate from Python-import ``dependencies``, while still walking imports
-    from loaded plugin modules so transitive helper modules imported by a plugin
-    are recorded in ``dependencies``.
+    separate from Python-import ``dependencies``, and tracks the test file's
+    own transitive Python-import closure in ``test_file_dependencies``
+    separately from the conftest/plugin transitive closure (keeping
+    ``dependencies = test_file_dependencies | conftest_and_plugin_closure``
+    for backward compatibility).
 
     Args:
         marked_test: Test to analyze.
@@ -6651,31 +7042,53 @@ def _analyze_single_test_dependencies(
             paths.
 
     Returns:
-        Tuple of ``(dependencies, plugin_dependencies, fixtures, symbol_imports)``
-        where ``dependencies`` holds Python-import and ``conftest.py`` paths,
-        ``plugin_dependencies`` holds static ``pytest_plugins`` module paths
-        loaded by in-scope conftests, ``fixtures`` holds fixture names used by
-        the test, and ``symbol_imports`` maps resolved dependency paths to the
-        set of specific symbol names imported from that file.
+        Tuple of ``(dependencies, test_file_dependencies,
+        transitive_test_file_dependencies, plugin_dependencies, fixtures,
+        symbol_imports, direct_opaque_imports, direct_star_imports,
+        direct_package_submodule_imports, transitive_star_imports,
+        transitive_package_submodule_imports)``.
     """
     dependencies: set[Path] = set()
+    test_file_dependencies: set[Path] = set()
+    transitive_test_file_dependencies: set[Path] = set()
     plugin_dependencies: set[Path] = set()
     fixtures: set[str] = set()
     symbol_imports: dict[Path, set[str]] = {}
+    direct_opaque_imports: set[Path] = set()
+    direct_star_imports: set[Path] = set()
+    direct_package_submodule_imports: dict[Path, set[str]] = {}
+    transitive_star_imports: set[Path] = set()
+    transitive_package_submodule_imports: dict[Path, set[str]] = {}
 
     try:
-        # Add the test file itself as a dependency
-        dependencies.add(marked_test.file_path)
-
         # Extract direct imports from test file
         imports = _extract_imports_from_file(file_path=marked_test.file_path)
-        dependencies.update(_resolve_imports_helper(imports=imports, repo_root=repo_root))
+        direct_test_deps = _resolve_imports_helper(imports=imports, repo_root=repo_root)
 
-        # Extract symbol-level imports for non-conftest dependencies
-        symbol_imports = _extract_symbol_imports_from_file(
+        # Extract symbol-level, direct opaque, star, and package submodule imports
+        # for the test file itself
+        test_source = _read_intermediate_source(
             file_path=marked_test.file_path,
             repo_root=repo_root,
         )
+        if test_source is not None:
+            try:
+                test_tree = ast.parse(source=test_source, filename=str(marked_test.file_path))
+                test_visitor = ImportVisitor()
+                test_visitor.visit(node=test_tree)
+                symbol_imports, direct_opaque_imports = _resolve_visitor_symbol_imports(
+                    visitor=test_visitor,
+                    repo_root=repo_root,
+                )
+                direct_star_imports, direct_package_submodule_imports = _resolve_visitor_opaque_import_details(
+                    visitor=test_visitor,
+                    repo_root=repo_root,
+                )
+            except SyntaxError as exc:
+                logger.info(
+                    msg="Error extracting imports from file",
+                    extra={"file": str(marked_test.file_path), "error": str(exc)},
+                )
 
         # Extract fixtures used by the test
         fixtures = _extract_fixtures_from_file(file_path=marked_test.file_path, marker_names=marker_names)
@@ -6683,43 +7096,47 @@ def _analyze_single_test_dependencies(
         # Add conftest files in the test's directory hierarchy and track their
         # static pytest_plugins separately from Python-import dependencies
         conftest_deps = _find_relevant_conftests_helper(test_file=marked_test.file_path, repo_root=repo_root)
-        dependencies.update(conftest_deps)
         if conftest_plugin_map:
             for conftest_dep in conftest_deps:
                 plugin_dependencies.update(conftest_plugin_map.get(conftest_dep, set()))
 
-        # Analyze transitive imports (1-2 levels deep), seeding from both
-        # Python-import dependencies and loaded static pytest_plugins modules
-        visited: set[Path] = set()
-        to_visit = list(dependencies | plugin_dependencies)
-        current_depth = 0
-        max_depth = MAX_TRANSITIVE_IMPORT_DEPTH
-
-        while to_visit and current_depth < max_depth:
-            current_level = to_visit[:]
-            to_visit = []
-
-            for dep_file in current_level:
-                if dep_file in visited or dep_file.suffix != ".py" or not dep_file.is_file():
-                    continue
-
-                visited.add(dep_file)
-                dep_imports = _extract_imports_from_file(file_path=dep_file)
-                resolved = _resolve_imports_helper(imports=dep_imports, repo_root=repo_root)
-
-                for resolved_file in resolved:
-                    if resolved_file not in dependencies:
-                        dependencies.add(resolved_file)
-                        to_visit.append(resolved_file)
-
-            current_depth += 1
+        # Analyze transitive imports separately for test-originated imports vs
+        # conftest/plugin imports so conftest narrowing cannot clear the test's
+        # own transitive non-conftest dependencies
+        test_file_dependencies = _expand_transitive_imports(
+            initial_paths={marked_test.file_path} | direct_test_deps,
+            seed_to_visit=direct_test_deps,
+            repo_root=repo_root,
+            initial_visited={marked_test.file_path},
+            star_imports_out=transitive_star_imports,
+            package_submodule_imports_out=transitive_package_submodule_imports,
+            transitive_deps_out=transitive_test_file_dependencies,
+        )
+        conftest_and_plugin_closure = _expand_transitive_imports(
+            initial_paths=conftest_deps,
+            seed_to_visit=conftest_deps | plugin_dependencies,
+            repo_root=repo_root,
+        )
+        dependencies = test_file_dependencies | conftest_and_plugin_closure
 
     except (SyntaxError, UnicodeDecodeError, OSError) as exc:  # fmt: skip
         logger.info(
             msg="Error analyzing test dependencies", extra={"file": str(marked_test.file_path), "error": str(exc)}
         )
 
-    return dependencies, plugin_dependencies, fixtures, symbol_imports
+    return (
+        dependencies,
+        test_file_dependencies,
+        transitive_test_file_dependencies,
+        plugin_dependencies,
+        fixtures,
+        symbol_imports,
+        direct_opaque_imports,
+        direct_star_imports,
+        direct_package_submodule_imports,
+        transitive_star_imports,
+        transitive_package_submodule_imports,
+    )
 
 
 def _expand_used_fixtures(
@@ -7791,6 +8208,7 @@ def _check_test_impact(
 
     test_affected = False
     matching_deps: list[str] = []
+    all_star_imports = marked_test.direct_star_imports | marked_test.transitive_star_imports
 
     for changed_file in changed_set:
         declaring_conftests = plugin_declaring_conftests.get(changed_file, [])
@@ -7798,6 +8216,9 @@ def _check_test_impact(
             if (
                 changed_file == marked_test.file_path
                 or changed_file in marked_test.dependencies
+                or changed_file in marked_test.test_file_dependencies
+                or changed_file in marked_test.transitive_test_file_dependencies
+                or changed_file in marked_test.direct_opaque_imports
                 or changed_file in marked_test.plugin_dependencies
                 or (
                     changed_file.name == "conftest.py"
@@ -7868,6 +8289,14 @@ def _check_test_impact(
             # functions changed in the same file) — don't flag this test
             continue
 
+        combined_package_submodules = marked_test.direct_package_submodule_imports.get(
+            changed_file,
+            set(),
+        ) | marked_test.transitive_package_submodule_imports.get(
+            changed_file,
+            set(),
+        )
+
         # Special handling for conftest.py and static pytest_plugins fixture modules:
         # use fixture-level analysis for tests in fixture scope, while allowing
         # non-conftest.py plugin modules to fall through to Python-import analysis
@@ -7894,9 +8323,18 @@ def _check_test_impact(
                 "renamed",
             )
             if is_conftest_file:
-                in_fixture_scope = changed_file in marked_test.dependencies or (
-                    is_missing_or_lifecycle_change
-                    and _is_conftest_in_test_scope(conftest_path=changed_file, test_file=marked_test.file_path)
+                in_fixture_scope = (
+                    changed_file in marked_test.dependencies
+                    or changed_file in marked_test.test_file_dependencies
+                    or changed_file in marked_test.transitive_test_file_dependencies
+                    or changed_file in marked_test.direct_opaque_imports
+                    or changed_file in all_star_imports
+                    or changed_file in marked_test.direct_package_submodule_imports
+                    or changed_file in marked_test.transitive_package_submodule_imports
+                    or (
+                        is_missing_or_lifecycle_change
+                        and _is_conftest_in_test_scope(conftest_path=changed_file, test_file=marked_test.file_path)
+                    )
                 )
             else:
                 in_fixture_scope = changed_file in marked_test.plugin_dependencies or any(
@@ -7974,14 +8412,117 @@ def _check_test_impact(
                             f"(symbols: {symbols_str})"
                         )
                         continue
+                if is_conftest_file and changed_file in marked_test.direct_opaque_imports:
+                    if modified_fixtures | modified_functions:
+                        test_affected = True
+                        matching_deps.append(
+                            f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                            "(direct opaque import)"
+                        )
+                        continue
+                if (
+                    is_conftest_file
+                    and (
+                        changed_file in marked_test.transitive_test_file_dependencies
+                        or (
+                            changed_file in marked_test.test_file_dependencies
+                            and changed_file not in marked_test.symbol_imports
+                            and changed_file not in marked_test.direct_opaque_imports
+                        )
+                    )
+                    and (modified_fixtures | modified_functions)
+                ):
+                    test_affected = True
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} (transitive import)"
+                    )
+                    continue
+                if is_conftest_file:
+                    is_conftest_star_import = changed_file in all_star_imports
+                    if is_conftest_star_import or combined_package_submodules:
+                        classification = modified_symbols_cache.get(changed_file)
+                        has_conftest_additive_risk = (
+                            classification is not None
+                            and bool(classification.new_symbols)
+                            and (
+                                is_conftest_star_import
+                                or bool(classification.new_symbols & combined_package_submodules)
+                            )
+                        )
+                        if (
+                            classification is None
+                            or classification.modified_symbols
+                            or classification.has_unattributed_changes
+                            or classification.has_runtime_docstring_change
+                            or has_conftest_additive_risk
+                        ):
+                            test_affected = True
+                            matching_deps.append(
+                                f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                                "(star/opaque import)"
+                            )
+                            continue
 
             if is_conftest_file:
                 continue
 
         # Symbol-level dependency check for non-conftest files (including
         # non-conftest.py static pytest_plugins modules imported via Python imports)
-        if changed_file in marked_test.dependencies:
-            if changed_file in marked_test.symbol_imports:
+        if (
+            changed_file in marked_test.dependencies
+            or changed_file in marked_test.test_file_dependencies
+            or changed_file in marked_test.transitive_test_file_dependencies
+            or changed_file in marked_test.direct_opaque_imports
+        ):
+            if changed_file in marked_test.direct_opaque_imports:
+                classification = modified_symbols_cache.get(changed_file)
+                has_opaque_additive_risk = (
+                    classification is not None
+                    and bool(classification.new_symbols)
+                    and (
+                        changed_file in all_star_imports
+                        or bool(classification.new_symbols & combined_package_submodules)
+                    )
+                )
+                if (
+                    classification is None
+                    or classification.modified_symbols
+                    or classification.has_unattributed_changes
+                    or classification.has_runtime_docstring_change
+                    or has_opaque_additive_risk
+                ):
+                    test_affected = True
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                        "(direct opaque import)"
+                    )
+                else:
+                    # Clean additive-only/empty change on direct opaque import;
+                    # still check conftest pathway without file-level fallback.
+                    is_affected, deps = _check_conftest_pathway(
+                        changed_file=changed_file,
+                        marked_test=marked_test,
+                        conftest_symbol_imports=conftest_symbol_imports,
+                        conftest_opaque_deps=conftest_opaque_deps,
+                        modified_symbols_cache=modified_symbols_cache,
+                        fixtures_dict=fixtures_dict,
+                        repo_root=repo_root,
+                        intermediate_narrowing_cache=intermediate_narrowing_cache,
+                        intermediate_narrowing_lock=intermediate_narrowing_lock,
+                        fallback_if_unresolved=False,
+                        github_pr_info=github_pr_info,
+                        pr_head_ref=pr_head_ref,
+                        is_checkout=is_checkout,
+                        local_head_ref=local_head_ref,
+                        pinned_file_cache=pinned_file_cache,
+                        pinned_file_lock=pinned_file_lock,
+                        file_imports_cache=file_imports_cache,
+                        file_imports_lock=file_imports_lock,
+                    )
+                    if is_affected:
+                        test_affected = True
+                        matching_deps.extend(deps)
+            elif changed_file in marked_test.symbol_imports:
                 # We have symbol-level import information for this dependency
                 classification = modified_symbols_cache.get(changed_file)
                 if classification is None or classification.has_runtime_docstring_change:
@@ -8038,33 +8579,100 @@ def _check_test_impact(
                         symbols_str = ", ".join(sorted(common_symbols))
                         matching_deps.append(f"{changed_file.relative_to(repo_root)} (symbols: {symbols_str})")
                     else:
-                        # Delegate conftest/plugin fixture checking (including 1-hop
-                        # transitive intermediate narrowing and opaque unattributed
-                        # changes) without falling back to file-level flagging when
-                        # no conftest/plugin pathway mentions changed_file.
-                        is_affected, deps = _check_conftest_pathway(
-                            changed_file=changed_file,
-                            marked_test=marked_test,
-                            conftest_symbol_imports=conftest_symbol_imports,
-                            conftest_opaque_deps=conftest_opaque_deps,
-                            modified_symbols_cache=modified_symbols_cache,
-                            fixtures_dict=fixtures_dict,
-                            repo_root=repo_root,
-                            intermediate_narrowing_cache=intermediate_narrowing_cache,
-                            intermediate_narrowing_lock=intermediate_narrowing_lock,
-                            fallback_if_unresolved=False,
-                            github_pr_info=github_pr_info,
-                            pr_head_ref=pr_head_ref,
-                            is_checkout=is_checkout,
-                            local_head_ref=local_head_ref,
-                            pinned_file_cache=pinned_file_cache,
-                            pinned_file_lock=pinned_file_lock,
-                            file_imports_cache=file_imports_cache,
-                            file_imports_lock=file_imports_lock,
+                        has_transitive_or_opaque_pathway = (
+                            changed_file in marked_test.transitive_test_file_dependencies
+                            or changed_file in all_star_imports
+                            or changed_file in marked_test.direct_package_submodule_imports
+                            or changed_file in marked_test.transitive_package_submodule_imports
                         )
-                        if is_affected:
+                        has_opaque_additive_risk = bool(classification.new_symbols) and (
+                            changed_file in all_star_imports
+                            or bool(classification.new_symbols & combined_package_submodules)
+                        )
+                        if has_transitive_or_opaque_pathway and (
+                            classification.modified_symbols
+                            or classification.has_unattributed_changes
+                            or classification.has_runtime_docstring_change
+                            or has_opaque_additive_risk
+                        ):
                             test_affected = True
-                            matching_deps.extend(deps)
+                            matching_deps.append(
+                                _format_repo_relative_path(file_path=changed_file, repo_root=repo_root)
+                            )
+                        else:
+                            # Delegate conftest/plugin fixture checking (including 1-hop
+                            # transitive intermediate narrowing and opaque unattributed
+                            # changes) without falling back to file-level flagging when
+                            # no conftest/plugin pathway mentions changed_file.
+                            is_affected, deps = _check_conftest_pathway(
+                                changed_file=changed_file,
+                                marked_test=marked_test,
+                                conftest_symbol_imports=conftest_symbol_imports,
+                                conftest_opaque_deps=conftest_opaque_deps,
+                                modified_symbols_cache=modified_symbols_cache,
+                                fixtures_dict=fixtures_dict,
+                                repo_root=repo_root,
+                                intermediate_narrowing_cache=intermediate_narrowing_cache,
+                                intermediate_narrowing_lock=intermediate_narrowing_lock,
+                                fallback_if_unresolved=False,
+                                github_pr_info=github_pr_info,
+                                pr_head_ref=pr_head_ref,
+                                is_checkout=is_checkout,
+                                local_head_ref=local_head_ref,
+                                pinned_file_cache=pinned_file_cache,
+                                pinned_file_lock=pinned_file_lock,
+                                file_imports_cache=file_imports_cache,
+                                file_imports_lock=file_imports_lock,
+                            )
+                            if is_affected:
+                                test_affected = True
+                                matching_deps.extend(deps)
+            elif (
+                changed_file in marked_test.test_file_dependencies
+                or changed_file in marked_test.transitive_test_file_dependencies
+            ):
+                classification = modified_symbols_cache.get(changed_file)
+                has_transitive_additive_risk = bool(
+                    classification is not None
+                    and classification.new_symbols
+                    and (
+                        changed_file in all_star_imports
+                        or bool(classification.new_symbols & combined_package_submodules)
+                    )
+                )
+                if (
+                    classification is None
+                    or classification.modified_symbols
+                    or classification.has_unattributed_changes
+                    or classification.has_runtime_docstring_change
+                    or has_transitive_additive_risk
+                ):
+                    test_affected = True
+                    matching_deps.append(_format_repo_relative_path(file_path=changed_file, repo_root=repo_root))
+                else:
+                    is_affected, deps = _check_conftest_pathway(
+                        changed_file=changed_file,
+                        marked_test=marked_test,
+                        conftest_symbol_imports=conftest_symbol_imports,
+                        conftest_opaque_deps=conftest_opaque_deps,
+                        modified_symbols_cache=modified_symbols_cache,
+                        fixtures_dict=fixtures_dict,
+                        repo_root=repo_root,
+                        intermediate_narrowing_cache=intermediate_narrowing_cache,
+                        intermediate_narrowing_lock=intermediate_narrowing_lock,
+                        fallback_if_unresolved=False,
+                        github_pr_info=github_pr_info,
+                        pr_head_ref=pr_head_ref,
+                        is_checkout=is_checkout,
+                        local_head_ref=local_head_ref,
+                        pinned_file_cache=pinned_file_cache,
+                        pinned_file_lock=pinned_file_lock,
+                        file_imports_cache=file_imports_cache,
+                        file_imports_lock=file_imports_lock,
+                    )
+                    if is_affected:
+                        test_affected = True
+                        matching_deps.extend(deps)
             else:
                 is_affected, deps = _check_conftest_pathway(
                     changed_file=changed_file,
@@ -11363,17 +11971,506 @@ def _is_staticmethod_decorator(decorator: ast.expr) -> bool:
     return False
 
 
+def _annotation_references_class_or_self(
+    annotation: ast.expr | None,
+    class_name: str,
+    allow_string_parse: bool = True,
+) -> bool:
+    """Return whether a parameter type annotation refers to ``class_name`` or ``Self``.
+
+    Handles direct names (``Reader``, ``Self``), qualified attributes
+    (``typing.Self``, ``typing_extensions.Self``), string forward references
+    (``"Reader"``, ``"Self"``, ``"typing.Self"``), PEP 604 unions
+    (``Reader | None``), and wrapper subscripts (``Optional[Reader]``,
+    ``Union[Reader, None]``, ``Annotated[Reader, ...]``, ``type[Reader]``).
+
+    Args:
+        annotation: Parameter type annotation AST expression, or ``None``.
+        class_name: Name of the enclosing class.
+        allow_string_parse: Whether string literal forward references may be
+            parsed once via ``ast.parse``.
+
+    Returns:
+        ``True`` if ``annotation`` references ``class_name`` or ``Self``.
+    """
+    if annotation is None:
+        return False
+    if isinstance(annotation, ast.Name):
+        return annotation.id in {class_name, "Self"}
+    if isinstance(annotation, ast.Attribute):
+        if annotation.attr == class_name:
+            return True
+        return (
+            annotation.attr == "Self"
+            and isinstance(annotation.value, ast.Name)
+            and annotation.value.id in {"typing", "typing_extensions"}
+        )
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        raw_annotation = annotation.value.strip()
+        if raw_annotation in {class_name, "Self", "typing.Self", "typing_extensions.Self"}:
+            return True
+        if not allow_string_parse:
+            return False
+        try:
+            parsed_expr = ast.parse(source=raw_annotation, mode="eval").body
+        except SyntaxError as exc:
+            logger.info(
+                msg="Ignoring unparsable string annotation during receiver detection",
+                extra={"class_name": class_name, "annotation": raw_annotation, "error": str(exc)},
+            )
+            return False
+        return _annotation_references_class_or_self(
+            annotation=parsed_expr,
+            class_name=class_name,
+            allow_string_parse=False,
+        )
+    if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
+        return _annotation_references_class_or_self(
+            annotation=annotation.left,
+            class_name=class_name,
+            allow_string_parse=allow_string_parse,
+        ) or _annotation_references_class_or_self(
+            annotation=annotation.right,
+            class_name=class_name,
+            allow_string_parse=allow_string_parse,
+        )
+    if isinstance(annotation, ast.Subscript):
+        if _annotation_references_class_or_self(
+            annotation=annotation.value,
+            class_name=class_name,
+            allow_string_parse=allow_string_parse,
+        ):
+            return True
+        wrapper_name: str | None = None
+        if isinstance(annotation.value, ast.Name):
+            wrapper_name = annotation.value.id
+        elif isinstance(annotation.value, ast.Attribute):
+            wrapper_name = annotation.value.attr
+        if wrapper_name in {"Optional", "Union", "type", "Type"}:
+            if isinstance(annotation.slice, ast.Tuple):
+                return any(
+                    _annotation_references_class_or_self(
+                        annotation=element,
+                        class_name=class_name,
+                        allow_string_parse=allow_string_parse,
+                    )
+                    for element in annotation.slice.elts
+                )
+            return _annotation_references_class_or_self(
+                annotation=annotation.slice,
+                class_name=class_name,
+                allow_string_parse=allow_string_parse,
+            )
+        if wrapper_name == "Annotated":
+            if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts:
+                return _annotation_references_class_or_self(
+                    annotation=annotation.slice.elts[0],
+                    class_name=class_name,
+                    allow_string_parse=allow_string_parse,
+                )
+            return _annotation_references_class_or_self(
+                annotation=annotation.slice,
+                class_name=class_name,
+                allow_string_parse=allow_string_parse,
+            )
+    return False
+
+
+def _is_known_receiver_expr(expr: ast.expr, current_receivers: set[str]) -> bool:
+    """Return whether an argument expression passes a known class/instance receiver.
+
+    Args:
+        expr: Call argument AST expression.
+        current_receivers: Known receiver variable names in the enclosing scope
+            (including ``class_node.name`` and bound receiver parameters).
+
+    Returns:
+        ``True`` if ``expr`` is a known receiver name (e.g. ``self``, ``cls``,
+        custom receiver parameter) or direct instantiation (``ClassName(...)``
+        or ``cls(...)``).
+    """
+    if isinstance(expr, ast.Name):
+        return expr.id in current_receivers
+    return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in current_receivers
+
+
+def _expr_contains_receiver_name(expr: ast.expr, receiver_names: set[str]) -> bool:
+    """Return whether ``expr`` references any variable name in ``receiver_names``.
+
+    Args:
+        expr: AST expression to inspect.
+        receiver_names: Known receiver variable names and local aliases.
+
+    Returns:
+        ``True`` if any ``ast.Name`` node in ``expr`` matches ``receiver_names``.
+    """
+    return any(isinstance(node, ast.Name) and node.id in receiver_names for node in ast.walk(expr))
+
+
+def _is_receiver_target_expr(expr: ast.expr, current_receivers: set[str]) -> bool:
+    """Return whether ``expr`` targets this class or an instance of it.
+
+    Recognizes direct receivers and instantiations (``_is_known_receiver_expr``),
+    ``type(<receiver>)``, ``super(...)``, and nested calls whose callable is a
+    receiver target (e.g. ``type(<receiver>)()``).
+
+    Args:
+        expr: Receiver target AST expression (e.g. ``attr.value``).
+        current_receivers: Known receiver names and local aliases in scope.
+
+    Returns:
+        ``True`` if ``expr`` targets this class or an instance of it.
+    """
+    if _is_known_receiver_expr(expr=expr, current_receivers=current_receivers):
+        return True
+    if isinstance(expr, ast.Call):
+        if isinstance(expr.func, ast.Name):
+            if expr.func.id == "super":
+                return True
+            if (
+                expr.func.id == "type"
+                and len(expr.args) == 1
+                and not expr.keywords
+                and (
+                    _is_known_receiver_expr(expr=expr.args[0], current_receivers=current_receivers)
+                    or _expr_contains_receiver_name(expr=expr.args[0], receiver_names=current_receivers)
+                )
+            ):
+                return True
+        if _is_receiver_target_expr(expr=expr.func, current_receivers=current_receivers):
+            return True
+    return False
+
+
+def _is_simple_receiver_arg_expr(expr: ast.expr, current_receivers: set[str]) -> bool:
+    """Return whether ``expr`` is a simple expression that may evaluate to a receiver.
+
+    Handles direct receivers/instantiations and receiver targets
+    (``type(self)``, ``super()``, ``ClassName()``, ``type(self)()``), receiver
+    attribute accesses (``self.parent``), method calls on receiver targets
+    (``self.clone()``, ``cls.create()``), boolean fallbacks (``other or self``),
+    and conditional expressions (``self if flag else Reader()``) whose
+    receiver-containing operands are themselves simple receiver expressions.
+
+    Args:
+        expr: Call argument AST expression.
+        current_receivers: Known receiver names and local aliases in scope.
+
+    Returns:
+        ``True`` when ``expr`` can be bound directly to a ``@staticmethod``
+        parameter as a receiver.
+    """
+    if _is_receiver_target_expr(expr=expr, current_receivers=current_receivers):
+        return True
+    if isinstance(expr, ast.Attribute):
+        return _is_receiver_target_expr(
+            expr=expr.value,
+            current_receivers=current_receivers,
+        ) or _is_simple_receiver_arg_expr(
+            expr=expr.value,
+            current_receivers=current_receivers,
+        )
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+        return _is_receiver_target_expr(
+            expr=expr.func.value,
+            current_receivers=current_receivers,
+        ) or _is_simple_receiver_arg_expr(
+            expr=expr.func.value,
+            current_receivers=current_receivers,
+        )
+    if isinstance(expr, ast.BoolOp):
+        receiver_operands = [
+            operand
+            for operand in expr.values
+            if _is_receiver_target_expr(expr=operand, current_receivers=current_receivers)
+            or _expr_contains_receiver_name(expr=operand, receiver_names=current_receivers)
+        ]
+        return bool(receiver_operands) and all(
+            _is_simple_receiver_arg_expr(expr=operand, current_receivers=current_receivers)
+            for operand in receiver_operands
+        )
+    if isinstance(expr, ast.IfExp):
+        receiver_branches = [
+            branch
+            for branch in (expr.body, expr.orelse)
+            if _is_receiver_target_expr(expr=branch, current_receivers=current_receivers)
+            or _expr_contains_receiver_name(expr=branch, receiver_names=current_receivers)
+        ]
+        return bool(receiver_branches) and all(
+            _is_simple_receiver_arg_expr(expr=branch, current_receivers=current_receivers)
+            for branch in receiver_branches
+        )
+    return False
+
+
+def _collect_local_receiver_aliases(
+    method_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    base_receivers: set[str],
+) -> set[str]:
+    """Return ``base_receivers`` extended with simple local receiver aliases.
+
+    Propagates simple receiver assignments (``target = self``,
+    ``target = cls()``, ``target = ClassName()``, ``target = type(self)``,
+    ``target = super()``, ``target = self.clone()``, ``target = other or self``,
+    annotated assignments, walrus bindings, and chains through local aliases)
+    to fixed point.
+
+    Args:
+        method_node: Method AST node to inspect.
+        base_receivers: Known receiver variable names in scope.
+
+    Returns:
+        Set of known receiver names including derived local aliases.
+    """
+    known_receivers = set(base_receivers)
+    assignments: list[tuple[str, ast.expr]] = []
+    for child in ast.walk(method_node):
+        if isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    assignments.append((target.id, child.value))
+        elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name) and child.value is not None:
+            assignments.append((child.target.id, child.value))
+        elif isinstance(child, ast.NamedExpr):
+            assignments.append((child.target.id, child.value))
+
+    changed = True
+    while changed:
+        changed = False
+        for target_name, value_expr in assignments:
+            if target_name not in known_receivers and _is_simple_receiver_arg_expr(
+                expr=value_expr,
+                current_receivers=known_receivers,
+            ):
+                known_receivers.add(target_name)
+                changed = True
+
+    return known_receivers
+
+
+def _analyze_intra_class_call_graph(class_node: ast.ClassDef) -> tuple[dict[str, set[str]], bool]:
+    """Build intra-class call graph and detect unresolved ``@staticmethod`` forwarding.
+
+    Tracks calls and attribute accesses through:
+    - Each non-``@staticmethod`` method's first positional parameter (handling
+      custom receiver names as well as ``self`` and ``cls``) and simple local
+      receiver aliases.
+    - ``<ClassName>.<attr>``, ``<ClassName>().<attr>``, ``cls().<attr>``,
+      ``type(<receiver>).<attr>``, and ``super().<attr>``.
+    - ``@staticmethod`` parameters explicitly named ``"self"``, annotated as
+      ``class_node.name`` / ``Self`` / ``typing.Self`` (including generic
+      subscripts and module-qualified names), or bound to a known receiver
+      argument at an intra-class call site (iterated to fixed point when
+      staticmethods forward receivers to other staticmethods).
+
+    When an intra-class call to a ``@staticmethod`` uses ``*args``/``**kwargs``
+    unpacking, forwards a receiver into a staticmethod's ``*args``/``**kwargs``
+    parameter or an annotated ``*vararg``/``**kwarg``, passes an unresolvable
+    expression containing a receiver, or references a ``@staticmethod`` as a
+    first-class value (including in class statements, method decorators, or
+    default parameter expressions), returns
+    ``has_unresolved_staticmethod_forwarding=True`` so member narrowing falls
+    back to whole-class impact.  Unannotated ``@staticmethod`` parameters that
+    are not named ``"self"`` and never receive an instance from an intra-class
+    call site remain excluded.
+
+    Args:
+        class_node: AST ``ClassDef`` node.
+
+    Returns:
+        Tuple ``(call_graph, has_unresolved_staticmethod_forwarding)`` where
+        ``call_graph`` maps each method name to its referenced member names.
+    """
+    declared_members: set[str] = set()
+    method_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    static_methods: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    receiver_params_by_method_id: dict[int, set[str]] = {}
+    non_method_statements: list[ast.stmt] = []
+    has_unresolved_staticmethod_forwarding = False
+
+    for child in ast.iter_child_nodes(class_node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            declared_members.add(child.name)
+            method_nodes.append(child)
+            is_staticmethod = any(_is_staticmethod_decorator(decorator=decorator) for decorator in child.decorator_list)
+            initial_receivers: set[str] = set()
+            if is_staticmethod:
+                static_methods.setdefault(child.name, []).append(child)
+                all_static_params = [*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs]
+                for param in all_static_params:
+                    if param.arg == "self" or _annotation_references_class_or_self(
+                        annotation=param.annotation,
+                        class_name=class_node.name,
+                    ):
+                        initial_receivers.add(param.arg)
+                for var_param in (child.args.vararg, child.args.kwarg):
+                    if var_param is not None and _annotation_references_class_or_self(
+                        annotation=var_param.annotation,
+                        class_name=class_node.name,
+                    ):
+                        has_unresolved_staticmethod_forwarding = True
+            else:
+                positional_args = [*child.args.posonlyargs, *child.args.args]
+                if positional_args:
+                    initial_receivers.add(positional_args[0].arg)
+            receiver_params_by_method_id[id(child)] = initial_receivers
+        elif isinstance(child, ast.Assign):
+            non_method_statements.append(child)
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    declared_members.add(target.id)
+        elif isinstance(child, ast.AnnAssign):
+            non_method_statements.append(child)
+            if isinstance(child.target, ast.Name):
+                declared_members.add(child.target.id)
+        elif isinstance(child, ast.stmt):
+            non_method_statements.append(child)
+
+    if static_methods:
+        class_scope_roots: list[ast.AST] = list(non_method_statements)
+        for method_node in method_nodes:
+            class_scope_roots.extend(method_node.decorator_list)
+            class_scope_roots.extend(method_node.args.defaults)
+            class_scope_roots.extend(
+                default_expr for default_expr in method_node.args.kw_defaults if default_expr is not None
+            )
+
+        for root_node in class_scope_roots:
+            for expr_node in ast.walk(root_node):
+                if (
+                    isinstance(expr_node, ast.Name)
+                    and isinstance(expr_node.ctx, ast.Load)
+                    and expr_node.id in static_methods
+                ):
+                    has_unresolved_staticmethod_forwarding = True
+                    break
+                if (
+                    isinstance(expr_node, ast.Attribute)
+                    and isinstance(expr_node.value, ast.Name)
+                    and expr_node.value.id == class_node.name
+                    and expr_node.attr in static_methods
+                ):
+                    has_unresolved_staticmethod_forwarding = True
+                    break
+            if has_unresolved_staticmethod_forwarding:
+                break
+
+        changed = True
+        while changed:
+            changed = False
+            for method_node in method_nodes:
+                current_receivers = _collect_local_receiver_aliases(
+                    method_node=method_node,
+                    base_receivers={class_node.name} | receiver_params_by_method_id[id(method_node)],
+                )
+                call_func_ids: set[int] = set()
+                for child in ast.walk(method_node):
+                    if isinstance(child, ast.Call):
+                        call_func_ids.add(id(child.func))
+                        if isinstance(child.func, ast.Attribute) and child.func.attr in static_methods:
+                            if _is_receiver_target_expr(
+                                expr=child.func.value,
+                                current_receivers=current_receivers,
+                            ):
+                                has_unpacking = any(isinstance(arg, ast.Starred) for arg in child.args) or any(
+                                    keyword.arg is None for keyword in child.keywords
+                                )
+                                if has_unpacking:
+                                    has_unresolved_staticmethod_forwarding = True
+                                    continue
+                                for static_node in static_methods[child.func.attr]:
+                                    static_receivers = receiver_params_by_method_id[id(static_node)]
+                                    pos_params = [*static_node.args.posonlyargs, *static_node.args.args]
+                                    kw_params = {
+                                        param.arg for param in [*static_node.args.args, *static_node.args.kwonlyargs]
+                                    }
+                                    for arg_index, arg_expr in enumerate(child.args):
+                                        if _is_simple_receiver_arg_expr(
+                                            expr=arg_expr,
+                                            current_receivers=current_receivers,
+                                        ):
+                                            if arg_index < len(pos_params):
+                                                param_name = pos_params[arg_index].arg
+                                                if param_name not in static_receivers:
+                                                    static_receivers.add(param_name)
+                                                    changed = True
+                                            elif static_node.args.vararg is not None:
+                                                has_unresolved_staticmethod_forwarding = True
+                                        elif _expr_contains_receiver_name(
+                                            expr=arg_expr,
+                                            receiver_names=current_receivers,
+                                        ):
+                                            has_unresolved_staticmethod_forwarding = True
+                                    for keyword in child.keywords:
+                                        if keyword.arg is None:
+                                            continue
+                                        if _is_simple_receiver_arg_expr(
+                                            expr=keyword.value,
+                                            current_receivers=current_receivers,
+                                        ):
+                                            if keyword.arg in kw_params:
+                                                if keyword.arg not in static_receivers:
+                                                    static_receivers.add(keyword.arg)
+                                                    changed = True
+                                            elif static_node.args.kwarg is not None:
+                                                has_unresolved_staticmethod_forwarding = True
+                                        elif _expr_contains_receiver_name(
+                                            expr=keyword.value,
+                                            receiver_names=current_receivers,
+                                        ):
+                                            has_unresolved_staticmethod_forwarding = True
+                            elif _expr_contains_receiver_name(
+                                expr=child.func.value,
+                                receiver_names=current_receivers,
+                            ):
+                                has_unresolved_staticmethod_forwarding = True
+                for child in ast.walk(method_node):
+                    if (
+                        isinstance(child, ast.Attribute)
+                        and id(child) not in call_func_ids
+                        and child.attr in static_methods
+                        and (
+                            _is_receiver_target_expr(expr=child.value, current_receivers=current_receivers)
+                            or _expr_contains_receiver_name(expr=child.value, receiver_names=current_receivers)
+                        )
+                    ):
+                        has_unresolved_staticmethod_forwarding = True
+
+    call_graph: dict[str, set[str]] = {}
+    for method_node in method_nodes:
+        receiver_names = _collect_local_receiver_aliases(
+            method_node=method_node,
+            base_receivers={class_node.name} | receiver_params_by_method_id[id(method_node)],
+        )
+        callees: set[str] = set()
+        for child in ast.walk(method_node):
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and _is_receiver_target_expr(expr=child.func.value, current_receivers=receiver_names)
+            ):
+                callees.add(child.func.attr)
+            elif (
+                isinstance(child, ast.Attribute)
+                and _is_receiver_target_expr(expr=child.value, current_receivers=receiver_names)
+                and (isinstance(child.ctx, ast.Load) or child.attr in declared_members)
+            ):
+                callees.add(child.attr)
+        call_graph.setdefault(method_node.name, set()).update(callees)
+    return call_graph, has_unresolved_staticmethod_forwarding
+
+
 def _build_intra_class_call_graph(class_node: ast.ClassDef) -> dict[str, set[str]]:
     """Build intra-class dependency graph of member calls and attribute accesses.
 
     Tracks calls and attribute accesses through each method's actual first
     positional parameter (for non-``@staticmethod`` methods, handling custom
     receiver names such as ``instance`` or ``klass`` as well as ``self`` and
-    ``cls``) and through ``<ClassName>.<attr>``.  Attribute reads and
-    writes/deletes targeting declared class members (such as ``@property``
-    getters/setters/deleters or class attributes) are recorded so modifying a
-    property or helper propagates to methods that depend on it, while
-    ``@staticmethod`` parameters are not treated as instance/class receivers.
+    ``cls``), through ``<ClassName>.<attr>``, and through ``@staticmethod``
+    parameters explicitly named ``"self"``, annotated as ``class_node.name`` /
+    ``Self``, or forwarded a known receiver at an intra-class call site.
+    Unannotated ``@staticmethod`` parameters not receiving an instance remain
+    excluded.
 
     Args:
         class_node: AST ClassDef node.
@@ -11381,44 +12478,7 @@ def _build_intra_class_call_graph(class_node: ast.ClassDef) -> dict[str, set[str
     Returns:
         Mapping of method name to set of referenced member names.
     """
-    declared_members: set[str] = set()
-    for child in ast.iter_child_nodes(class_node):
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            declared_members.add(child.name)
-        elif isinstance(child, ast.Assign):
-            for target in child.targets:
-                if isinstance(target, ast.Name):
-                    declared_members.add(target.id)
-        elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
-            declared_members.add(child.target.id)
-
-    call_graph: dict[str, set[str]] = {}
-    for node in ast.iter_child_nodes(class_node):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        receiver_names: set[str] = {class_node.name}
-        is_staticmethod = any(_is_staticmethod_decorator(decorator=decorator) for decorator in node.decorator_list)
-        if not is_staticmethod:
-            positional_args = [*node.args.posonlyargs, *node.args.args]
-            if positional_args:
-                receiver_names.add(positional_args[0].arg)
-        callees: set[str] = set()
-        for child in ast.walk(node):
-            if (
-                isinstance(child, ast.Call)
-                and isinstance(child.func, ast.Attribute)
-                and isinstance(child.func.value, ast.Name)
-                and child.func.value.id in receiver_names
-            ):
-                callees.add(child.func.attr)
-            elif (
-                isinstance(child, ast.Attribute)
-                and isinstance(child.value, ast.Name)
-                and child.value.id in receiver_names
-                and (isinstance(child.ctx, ast.Load) or child.attr in declared_members)
-            ):
-                callees.add(child.attr)
-        call_graph.setdefault(node.name, set()).update(callees)
+    call_graph, _ = _analyze_intra_class_call_graph(class_node=class_node)
     return call_graph
 
 
@@ -12080,21 +13140,83 @@ class MarkerTestAnalyzer:
             }
 
             # Collect results first, then update sequentially after parallel execution completes
-            results: dict[str, tuple[set[Path], set[Path], set[str], dict[Path, set[str]]]] = {}
+            results: dict[
+                str,
+                tuple[
+                    set[Path],
+                    set[Path],
+                    set[Path],
+                    set[Path],
+                    set[str],
+                    dict[Path, set[str]],
+                    set[Path],
+                    set[Path],
+                    dict[Path, set[str]],
+                    set[Path],
+                    dict[Path, set[str]],
+                ],
+            ] = {}
             for future in as_completed(future_to_node_id):
                 node_id = future_to_node_id[future]
                 try:
-                    deps, plugin_deps, fixtures, sym_imports = future.result()
-                    results[node_id] = (deps, plugin_deps, fixtures, sym_imports)
+                    (
+                        deps,
+                        test_file_deps,
+                        transitive_test_file_deps,
+                        plugin_deps,
+                        fixtures,
+                        sym_imports,
+                        direct_opaque_deps,
+                        direct_star_deps,
+                        direct_pkg_submod_imports,
+                        transitive_star_deps,
+                        transitive_pkg_submod_imports,
+                    ) = future.result()
+                    results[node_id] = (
+                        deps,
+                        test_file_deps,
+                        transitive_test_file_deps,
+                        plugin_deps,
+                        fixtures,
+                        sym_imports,
+                        direct_opaque_deps,
+                        direct_star_deps,
+                        direct_pkg_submod_imports,
+                        transitive_star_deps,
+                        transitive_pkg_submod_imports,
+                    )
                 except (SyntaxError, UnicodeDecodeError, OSError) as exc:  # fmt: skip
                     logger.info(msg="Error analyzing dependencies", extra={"node_id": node_id, "error": str(exc)})
 
             # Update sequentially after all parallel work completes (thread-safe)
-            for node_id, (deps, plugin_deps, fixtures, sym_imports) in results.items():
+            for node_id, (
+                deps,
+                test_file_deps,
+                transitive_test_file_deps,
+                plugin_deps,
+                fixtures,
+                sym_imports,
+                direct_opaque_deps,
+                direct_star_deps,
+                direct_pkg_submod_imports,
+                transitive_star_deps,
+                transitive_pkg_submod_imports,
+            ) in results.items():
                 marked_test = self.marked_tests[node_id]
                 marked_test.dependencies.update(deps)
+                marked_test.test_file_dependencies.update(test_file_deps)
+                marked_test.transitive_test_file_dependencies.update(transitive_test_file_deps)
                 marked_test.plugin_dependencies.update(plugin_deps)
                 marked_test.fixtures.update(fixtures)
+                marked_test.direct_opaque_imports.update(direct_opaque_deps)
+                marked_test.direct_star_imports.update(direct_star_deps)
+                for package_path, submodule_names in direct_pkg_submod_imports.items():
+                    marked_test.direct_package_submodule_imports.setdefault(package_path, set()).update(submodule_names)
+                marked_test.transitive_star_imports.update(transitive_star_deps)
+                for package_path, submodule_names in transitive_pkg_submod_imports.items():
+                    marked_test.transitive_package_submodule_imports.setdefault(package_path, set()).update(
+                        submodule_names
+                    )
                 for dep_path in marked_test.dependencies | marked_test.plugin_dependencies:
                     autouse_names = self.autouse_fixtures_by_file.get(dep_path)
                     if autouse_names:
@@ -12323,6 +13445,7 @@ class MarkerTestAnalyzer:
         # (failed or mismatched prefetch attempts clear their rename map).
         pr_diffs_cache: dict[str, str] | None = None
         pr_file_statuses: dict[str, str] | None = None
+        pr_previous_filenames: dict[str, str] | None = None
         observed_rename_pairs: set[tuple[str, str]] = set()
         pr_head_ref: str | None = None
         pr_base_ref: str | None = None
@@ -12371,6 +13494,7 @@ class MarkerTestAnalyzer:
                     pr_base_ref = attempt_base_before
                     pr_diffs_cache = attempt_diffs
                     pr_file_statuses = attempt_statuses
+                    pr_previous_filenames = attempt_previous_filenames
                     break
                 last_failure_reason = "head_mismatch"
                 logger.warning(
@@ -12406,6 +13530,7 @@ class MarkerTestAnalyzer:
                 pr_base_ref = None
                 pr_diffs_cache = None
                 pr_file_statuses = None
+                pr_previous_filenames = None
 
             if self.is_checkout and pr_head_ref is not None:
                 checkout_head_sha = _resolve_local_head_sha(repo_root=self.repo_root)
@@ -12495,6 +13620,17 @@ class MarkerTestAnalyzer:
             if candidate_path in changed_set:
                 plugin_declaring_conftests.setdefault(candidate_path, []).extend(declaring_list)
 
+        conftest_opaque_symbol_check_files: set[Path] = set()
+        for marked_test in self.marked_tests.values():
+            for candidate_path in (
+                marked_test.direct_star_imports
+                | marked_test.transitive_star_imports
+                | marked_test.direct_package_submodule_imports.keys()
+                | marked_test.transitive_package_submodule_imports.keys()
+            ):
+                if candidate_path.name == "conftest.py":
+                    conftest_opaque_symbol_check_files.add(candidate_path)
+
         runtime_docstring_cache: dict[Path, bool] = {}
         sources_by_file: dict[Path, SourcesCache] = {}
         pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] = {}
@@ -12510,17 +13646,25 @@ class MarkerTestAnalyzer:
             if pr_head_mismatch:
                 if is_fixture_provider:
                     conftest_modified_items_cache[changed_file] = (None, None)
-                if not is_conftest_file:
+                if not is_conftest_file or changed_file in conftest_opaque_symbol_check_files:
                     modified_symbols_cache[changed_file] = None
                 continue
             need_fixture_analysis = is_fixture_provider and changed_file not in conftest_modified_items_cache
-            need_symbol_analysis = not is_conftest_file and changed_file not in modified_symbols_cache
+            need_symbol_analysis = (
+                not is_conftest_file or changed_file in conftest_opaque_symbol_check_files
+            ) and changed_file not in modified_symbols_cache
             if not need_fixture_analysis and not need_symbol_analysis:
                 continue
             file_status: str | None = None
+            previous_file_path: Path | None = None
             if pr_file_statuses:
                 rel = _format_repo_relative_path(file_path=changed_file, repo_root=self.repo_root)
                 file_status = pr_file_statuses.get(rel)
+                if pr_previous_filenames and rel in pr_previous_filenames:
+                    previous_file_path = _normalize_repo_path(
+                        file_path=self.repo_root / pr_previous_filenames[rel],
+                        repo_root=self.repo_root,
+                    )
 
             def make_docstring_reader_checker(target_file: Path) -> Callable[[], bool]:
                 def check_readers() -> bool:
@@ -12574,6 +13718,7 @@ class MarkerTestAnalyzer:
                     check_external_docstring_readers=check_external_docstring_readers,
                     local_head_ref=local_head_ref,
                     pr_base_ref=pr_base_ref,
+                    previous_file_path=previous_file_path,
                 )
 
         if force_all_tests:

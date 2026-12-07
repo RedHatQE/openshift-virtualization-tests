@@ -128,6 +128,21 @@ def remove_repo_file_on_branch(
     return repo_path / relative_path
 
 
+def build_json_response(payload: dict[str, Any]) -> MagicMock:
+    """Build a mocked ``urlopen`` context-manager response returning JSON payload bytes.
+
+    Args:
+        payload: JSON-serializable dictionary to encode as the response body.
+
+    Returns:
+        ``MagicMock`` configured as a context manager yielding JSON-encoded payload bytes.
+    """
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = dumps(payload).encode()
+    return response
+
+
 def build_pr_files_response(files_payload: list[dict[str, str]]) -> MagicMock:
     """Build a mocked ``urlopen`` context-manager response for GitHub PR files API.
 
