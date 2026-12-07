@@ -186,7 +186,7 @@ Common environmental blockers:
 - DNS, routing, or network path outage
 - External service, container registry, CDN, or documentation endpoint outages or
   timeouts (e.g., `quay.io`, `docs.redhat.com`)
-- Brief, self-healing cluster/API blips (including unrelated transient 5xx responses)
+- Unrelated brief, self-healing cluster/API blips (including transient 5xx responses)
   or abnormally slow VM/interface convergence under transient cluster load
 - Storage backend outage, PVC provisioning outage, or image pull failure
 - Node hardware failure, IPMI issues, or SR-IOV card malfunction
@@ -203,10 +203,16 @@ Guidance:
 - If the evidence only shows environment instability, classify as `INFRASTRUCTURE`
   and describe the environmental condition.
 - **Primary Trigger vs. Test Hardening:** Classify by the primary trigger. If an
-  external outage, brief cluster API blip, or transient environment slowdown triggered
-  the failure, classify as `INFRASTRUCTURE` even when the test helper lacks retries or
-  could use a longer timeout. Record optional test hardening as a note in `details`;
-  do not flip the classification to `CODE ISSUE`.
+  external outage, unrelated brief self-healing cluster API blip, or transient
+  environment slowdown triggered the failure, classify as `INFRASTRUCTURE` even when
+  the test helper lacks retries or could use a longer timeout. Skipped readiness waits
+  (`wait_for_*=False`) yield to `INFRASTRUCTURE` only when backed by clear, independent
+  environmental evidence (such as node CPU/memory/I/O pressure conditions, cluster-wide
+  scheduling or convergence delays across unrelated workloads, or concurrent unrelated
+  API server latency/5xx spikes — not merely the failing VM's own slow boot). Brief
+  HTTP 500 errors directly causally linked to a valid CNV operation remain `PRODUCT BUG`
+  (see `PRODUCT BUG` above). Record optional test hardening as a note in `details`; do
+  not flip the classification to `CODE ISSUE`.
 - Quarantined tests (`@pytest.mark.jira(..., run=False)`) are not product defects
   unless the failure mode is different from the quarantined issue.
 
@@ -274,7 +280,9 @@ themselves:
   is different from one waiting for SSH connectivity.
 - `ApiException` - Check whether the test sent an invalid request (`CODE ISSUE`),
   the API rejected a valid one (`PRODUCT BUG`), or a transient cluster/API outage or
-  brief self-healing API blip occurred (`INFRASTRUCTURE`).
+  unrelated brief self-healing API blip occurred (`INFRASTRUCTURE`). Brief HTTP 500
+  errors directly causally linked to valid CNV operations remain `PRODUCT BUG` (see
+  `PRODUCT BUG` and **Primary Trigger vs. Test Hardening** above).
 - `ResourceNotFoundError` or `NotFoundError` - Determine whether the resource was
   never created (fixture issue = `CODE ISSUE`), was garbage-collected unexpectedly
   (`PRODUCT BUG`), or the namespace was cleaned up (`INFRASTRUCTURE`).
@@ -283,8 +291,8 @@ Pattern guidance:
 
 - **VM lifecycle timeout:** Too-low timeout or wrong wait target is `CODE ISSUE`; a
   real stall with healthy inputs and controllers is `PRODUCT BUG`; an API or node
-  outage, brief self-healing cluster/API blip, or abnormal VM convergence delay under
-  transient load is `INFRASTRUCTURE`
+  outage, unrelated brief self-healing cluster/API blip, or abnormal VM convergence
+  delay under transient load is `INFRASTRUCTURE`
 - **Live migration failure:** Wrong migration policy, anti-affinity, or insufficient
   target node resources in test setup is `CODE ISSUE`; valid configuration plus
   `virt-controller` or `virt-handler` failure is `PRODUCT BUG`; node drain or
@@ -304,19 +312,24 @@ Pattern guidance:
 - **SSH connectivity failure:** Read the test code to determine how SSH is used.
   Wrong credentials, missing `virtctl` binary, or omitting required initial
   SSH-readiness waits/retries (such as `wait_for_ssh_connectivity()`) under normal
-  cluster behavior is `CODE ISSUE` (not when triggered by a transient API blip or
-  environment slowdown; see **Primary Trigger vs. Test Hardening**).
+  cluster behavior is `CODE ISSUE` (not when triggered by an unrelated transient API
+  blip or environment slowdown; see **Primary Trigger vs. Test Hardening**).
   **CRITICAL: Also check boolean parameters in VM startup helpers.** If the test
   calls `running_vm(vm=vm, wait_for_interfaces=False)` or similar helpers with
   wait/readiness parameters set to `False`, the test is explicitly skipping
   precondition checks — this means the test does NOT wait for the guest agent to
-  report network interfaces before attempting SSH. A VM that is still booting when
-  SSH is attempted is a test setup problem (`CODE ISSUE`), not a product defect,
-  even if the VM boot appears slow in artifacts. Read the `running_vm()` function
-  signature to understand what each boolean parameter controls.
+  report network interfaces before attempting SSH. Under normal cluster behavior, a
+  VM still booting when SSH is attempted after passing `wait_for_interfaces=False`
+  (or setting an equivalent wait flag to `False`) is a `CODE ISSUE` (not a
+  `PRODUCT BUG`), even if normal boot looks slow in artifacts. However, when there is
+  clear, independent environmental evidence that abnormal/transient cluster load or an
+  unrelated API blip delayed readiness, `INFRASTRUCTURE` takes precedence per **Primary
+  Trigger vs. Test Hardening** — record the skipped wait as a hardening note in
+  `details`. Read the `running_vm()` function signature to understand what each
+  boolean parameter controls.
   VM network misconfiguration after migration or snapshot restore where the test
-  correctly waits and retries is `PRODUCT BUG`. Cluster network outages, transient
-  cluster API blips, or abnormal environment load are `INFRASTRUCTURE`.
+  correctly waits and retries is `PRODUCT BUG`. Cluster network outages, unrelated
+  transient cluster API blips, or abnormal environment load are `INFRASTRUCTURE`.
 - **DataVolume/CDI failure:** Wrong source URL, bad storage class reference, or
   insufficient PVC size in test is `CODE ISSUE`; valid import/upload/clone rejected
   or stuck by CDI controller is `PRODUCT BUG`; storage backend outage is `INFRASTRUCTURE`
@@ -341,15 +354,19 @@ Pattern guidance:
 - **Timeout mismatch with product code:** When a test uses `TimeoutSampler` or
   `wait_for_status` to wait for a product-initiated operation (e.g., pod creation by
   `virtctl`, DataVolume import by CDI), compare the test's timeout against the
-  product's own internal timeout for the SAME operation. If the product allows a
-  significantly longer wait (e.g., product waits 500s but test waits 60s), the test
-  timeout is too aggressive — classify as `CODE ISSUE`, not `PRODUCT BUG`. The product
-  defines what is a reasonable wait time for its own operations. To verify: read the
-  product source code for the operation being tested and find its timeout constant.
-  Example: `virtctl guestfs` internally waits 500s for the libguestfs pod to reach
-  Running (`pkg/virtctl/guestfs/guestfs.go`), but a test that only waits 60s
-  (`TIMEOUT_1MIN`) for the same pod is a test timeout issue — the pod may need time
-  for image pull, scheduling, or volume attach, all within the product's expected
+  product's own internal timeout for the SAME operation. Under normal cluster
+  behavior, if the product allows a significantly longer wait (e.g., product waits
+  500s but test waits 60s), the test timeout is too aggressive — classify as
+  `CODE ISSUE`, not `PRODUCT BUG`. However, when an environmental trigger (such as
+  abnormal cluster load or an unrelated transient API blip) caused the timeout expiry,
+  classify as `INFRASTRUCTURE` per **Primary Trigger vs. Test Hardening** and note
+  optional timeout hardening in `details`. The product defines what is a reasonable
+  wait time for its own operations. To verify: read the product source code for the
+  operation being tested and find its timeout constant. Example: `virtctl guestfs`
+  internally waits 500s for the libguestfs pod to reach Running
+  (`pkg/virtctl/guestfs/guestfs.go`), but a test that only waits 60s (`TIMEOUT_1MIN`)
+  for the same pod on a healthy cluster is a test timeout issue — the pod may need
+  time for image pull, scheduling, or volume attach, all within the product's expected
   tolerance.
 
 ### Jira Search Keyword Guidance
@@ -668,9 +685,13 @@ Required steps for EVERY failure:
    what each parameter controls. Pay special attention to parameters like
    `wait_for_interfaces`, `wait_for_cloud_init`, `wait_for_ssh`, and similar flags —
    when set to `False`, they skip readiness checks that may be required for the test
-   to succeed. A test that skips waiting for a precondition and then fails because that
-   precondition was not met is a `CODE ISSUE`, regardless of how the symptom appears
-   in artifacts.
+   to succeed. Under normal cluster behavior, a test that skips waiting for a
+   precondition and then fails because that precondition was not met is a `CODE ISSUE`
+   (not a `PRODUCT BUG`), regardless of how the symptom appears in artifacts. However,
+   when there is clear, independent environmental evidence that abnormal/transient
+   cluster load or an unrelated API blip delayed readiness, `INFRASTRUCTURE` takes
+   precedence per **Primary Trigger vs. Test Hardening** (record the skipped wait as a
+   hardening note in `details`).
 6. **Trace the failure path.** Follow the stack trace through the source code to find
    exactly where and why the failure occurred.
 
@@ -689,17 +710,25 @@ necessary wait steps.
 Required elimination checklist (include in your `details`):
 
 1. **Check for environmental triggers (`INFRASTRUCTURE`) first.** Determine whether an
-   external service/registry/docs outage, brief self-healing cluster API blip, or
-   abnormal cluster load/convergence delay triggered the timeout. If so, classify as
-   `INFRASTRUCTURE` rather than forcing `CODE ISSUE` purely because test timeouts or
-   retries could be hardened (note optional hardening in `details`).
+   external service/registry/docs outage, unrelated brief self-healing cluster API
+   blip, or abnormal cluster load/convergence delay triggered the timeout. If so,
+   classify as `INFRASTRUCTURE` rather than forcing `CODE ISSUE` purely because test
+   timeouts or retries could be hardened (note optional hardening in `details`). Brief
+   HTTP 500 errors directly causally linked to a valid CNV operation remain
+   `PRODUCT BUG` per **Primary Trigger vs. Test Hardening**.
 2. **List every wait/readiness call in the test path.** Trace from the test function
    through all helpers and fixtures. For each VM startup or readiness helper, list
    the call with its parameters. Example:
    `running_vm(vm=vm, wait_for_interfaces=False)` — skips interface readiness.
 3. **Verify each wait parameter is correct.** If any `wait_for_*` parameter is `False`,
-   explain why skipping that wait is safe for this test scenario. If you cannot justify
-   it, classify as `CODE ISSUE`.
+   explain why skipping that wait is safe for this test scenario. Under normal cluster
+   behavior, if you cannot justify skipping it (e.g., a VM still booting when SSH is
+   attempted after passing `wait_for_interfaces=False`), classify as `CODE ISSUE`
+   (not `PRODUCT BUG`), even if normal boot looks slow in artifacts. However, when
+   there is clear, independent environmental evidence that abnormal/transient cluster
+   load or an unrelated API blip delayed readiness, `INFRASTRUCTURE` takes precedence
+   per item 1 and **Primary Trigger vs. Test Hardening** — record the skipped wait as
+   a hardening note in `details`.
 4. **Verify timeout values are sufficient under normal cluster behavior.** Compare the
    test's timeout against the expected duration of the operation on a healthy cluster.
    If the test allows 120s but the operation (boot + network + SSH) normally needs
@@ -720,30 +749,33 @@ source is available in the workspace.**
 
 Required steps before declaring PRODUCT BUG:
 
-1. **Read the product source code.** If the error points to a KubeVirt, CDI, or HCO
-   component, read the relevant source code in the upstream repositories to understand
-   the expected behavior:
+1. **Read the product source code.** When the relevant source is available in the
+   workspace and the error points to a KubeVirt, CDI, or HCO component, read the
+   upstream repository source code to understand the expected behavior (otherwise
+   follow the unavailable-source fallback below):
    - KubeVirt: [kubevirt/kubevirt][kubevirt-repo]
    - CDI: [kubevirt/containerized-data-importer][cdi-repo]
    - HCO: [kubevirt/hyperconverged-cluster-operator][hco-repo]
 2. **Read the operator code.** If the failure involves a dependent operator (see the
    canonical dependent-operators list in Section 6, including ODF/OCS), read its
-   source code when available in the workspace to verify the defect exists there.
-3. **Trace the error to product code.** Follow the error path from the test failure
-   into the product/operator source. Show the specific product code that is
-   malfunctioning.
+   source code when available in the workspace to verify the defect exists there
+   (otherwise follow the unavailable-source fallback below).
+3. **Trace the error to product code.** When the relevant source is available in the
+   workspace, follow the error path from the test failure into the product/operator
+   source and show the specific product code that is malfunctioning; otherwise follow
+   the unavailable-source fallback below.
 4. **Provide code-level evidence.** When product/operator source is available in the
    workspace, your `archive_evidence` and `evidence` fields must reference specific
    product source files, functions, or code paths — not just error messages from the
    test side; otherwise cite direct artifact/cluster evidence and follow the
    unavailable-source fallback below.
 
-If the relevant product or operator source code is not in the workspace (e.g.,
-OpenShift control plane, ODF/OCS, or external operators) or the exact code path cannot
-be pinpointed, do not default to `CODE ISSUE`. Decide from artifact and cluster
-evidence between `INFRASTRUCTURE` (environmental or transient failure), `CODE ISSUE`
-(only with concrete evidence of a test bug), or `PRODUCT BUG` with `medium` or `low`
-confidence, documenting the source gap in `missing_information`.
+**Unavailable-source fallback:** If the relevant product or operator source code is not
+in the workspace (e.g., OpenShift control plane, ODF/OCS, or external operators) or the
+exact code path cannot be pinpointed, do not default to `CODE ISSUE`. Decide from
+artifact and cluster evidence between `INFRASTRUCTURE` (environmental or transient
+failure), `CODE ISSUE` (only with concrete evidence of a test bug), or `PRODUCT BUG`
+with `medium` or `low` confidence, documenting the source gap in `missing_information`.
 
 ### Show Your Work: Product Code Investigation
 
