@@ -14,7 +14,6 @@ pytestmark = pytest.mark.skip("Test should be refactor, this test break the node
 @pytest.mark.destructive
 @pytest.mark.order(before="TestAfterBridgeTeardown")
 class TestWithDhcpOverBridge:
-    @pytest.mark.polarion("CNV-3002")
     def test_ping_between_vms_through_brext(
         self,
         worker_nodes_ipv4_false_secondary_nics,
@@ -25,12 +24,15 @@ class TestWithDhcpOverBridge:
         running_nmstate_vma,
         running_nmstate_vmb,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-3002
+        """
         assert_ping_successful(
             src_vm=running_nmstate_vma,
             dst_ip=ip_interface(running_nmstate_vmb.vmi.interfaces[0]["ipAddress"]).ip,
         )
 
-    @pytest.mark.polarion("CNV-3003")
     def test_ping_remote_ip_through_brext(
         self,
         worker_nodes_ipv4_false_secondary_nics,
@@ -41,6 +43,10 @@ class TestWithDhcpOverBridge:
         running_nmstate_vma,
         running_nmstate_vmb,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-3003
+        """
         assert_ping_successful(src_vm=running_nmstate_vma, dst_ip=PUBLIC_DNS_SERVER_IP)
 
 
@@ -49,7 +55,6 @@ class TestWithDhcpOverBridge:
 # The first test marked with @pytest.mark.order(before="TestAfterBridgeTeardown") to ensure it.
 @pytest.mark.destructive
 class TestAfterBridgeTeardown:
-    @pytest.mark.polarion("CNV-3028")
     def test_ping_between_vms_through_main_interface(
         self,
         worker_nodes_ipv4_false_secondary_nics,
@@ -58,12 +63,15 @@ class TestAfterBridgeTeardown:
         running_nmstate_vma,
         running_nmstate_vmb,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-3028
+        """
         assert_ping_successful(
             src_vm=running_nmstate_vma,
             dst_ip=ip_interface(running_nmstate_vmb.vmi.interfaces[0]["ipAddress"]).ip,
         )
 
-    @pytest.mark.polarion("CNV-3029")
     def test_ping_remote_ip_through_main_interface(
         self,
         worker_nodes_ipv4_false_secondary_nics,
@@ -72,4 +80,8 @@ class TestAfterBridgeTeardown:
         running_nmstate_vma,
         running_nmstate_vmb,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-3029
+        """
         assert_ping_successful(src_vm=running_nmstate_vma, dst_ip=PUBLIC_DNS_SERVER_IP)
