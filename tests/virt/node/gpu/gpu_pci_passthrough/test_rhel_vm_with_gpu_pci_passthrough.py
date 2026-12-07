@@ -72,6 +72,7 @@ def non_permitted_hostdevices_vm(nodes_with_supported_gpus, unprivileged_client,
         yield vm
 
 
+@pytest.mark.jira("CNV-102834", run=False)
 @pytest.mark.parametrize(
     "golden_image_data_source_for_test_scope_class, gpu_vma",
     [
@@ -141,6 +142,7 @@ class TestPCIPassthroughRHELHostDevicesSpec:
         restart_and_check_gpu_exists(vm=gpu_vma, supported_gpu_device=supported_gpu_device)
 
 
+@pytest.mark.jira("CNV-102834", run=False)
 @pytest.mark.parametrize(
     "golden_image_data_source_for_test_scope_class, gpu_vma",
     [
@@ -195,6 +197,7 @@ class TestPCIPassthroughRHELGPUSSpec:
         restart_and_check_gpu_exists(vm=gpu_vma, supported_gpu_device=supported_gpu_device)
 
 
+@pytest.mark.jira("CNV-102834", run=False)
 def test_only_permitted_hostdevices_allowed(supported_gpu_device, non_permitted_hostdevices_vm):
     """
     Jira: https://redhat.atlassian.net/browse/CNV-4762 # <skip-jira-utils-check>

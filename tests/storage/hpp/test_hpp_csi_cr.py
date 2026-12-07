@@ -18,6 +18,7 @@ from tests.storage.hpp.utils import (
     verify_hpp_cr_deleted_successfully,
     verify_hpp_cr_installed_successfully,
 )
+from utilities.constants.pytest import QUARANTINED
 from utilities.storage import HppCsiStorageClass, create_vm_from_dv
 
 LOGGER = logging.getLogger(__name__)
@@ -31,7 +32,13 @@ STORAGE_CLASS_TO_STORAGE_POOL_MAPPING = {
     SC_NAME.HOSTPATH_CSI_PVC_TEMPLATE_OCS_BLOCK: SC_POOL.HOSTPATH_CSI_PVC_TEMPLATE_OCS_BLOCK,
 }
 
-pytestmark = pytest.mark.hpp
+pytestmark = [
+    pytest.mark.hpp,
+    pytest.mark.xfail(
+        reason=f"{QUARANTINED}: HPP CR tests failing due to missing client; tracked in CNV-102899",
+        run=False,
+    ),
+]
 
 
 @pytest.fixture(scope="module")
