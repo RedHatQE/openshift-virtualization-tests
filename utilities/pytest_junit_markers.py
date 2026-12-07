@@ -1,21 +1,17 @@
-"""Pytest plugin recording project markers as Datadog JUnit XML properties.
+"""Helpers recording project markers as Datadog JUnit XML properties.
 
 Records per-test project markers as Datadog Test Visibility JUnit XML
 properties (``dd_tags[test.marker.<name>]="true"``) when ``--junitxml`` is
 enabled.
 
-Registered in root ``conftest.py`` via ``pytest_plugins`` (rather than a global
-``pytest11`` entry point) so isolated suites (``utilities/unittests/``,
-``scripts/``) are unaffected while ensuring pytest loads the plugin during
-initial conftest discovery before ``pytest_configure`` runs.
-
-Hook lifecycle:
-    - ``pytest_configure(tryfirst=True)`` snapshots ``pytest.ini`` markers from
-      pytest's public ``config.getini(name="markers")`` API before built-in and
-      third-party plugins register theirs.
-    - ``pytest_collection_modifyitems(trylast=True)`` annotates items after
-      dynamic markers (team markers and ``tier2``, ``quarantined``, ``amd64``,
-      ``nmstate``) are attached.
+Pure helper module invoked directly from root ``conftest.py``:
+    - ``snapshot_project_markers`` is called from ``pytest_configure(tryfirst=True)``
+      to snapshot ``pytest.ini`` markers via pytest's public
+      ``config.getini(name="markers")`` API before built-in and third-party
+      plugins register theirs.
+    - ``attach_datadog_junit_markers`` is called from ``pytest_collection_finish``
+      after all ``pytest_collection_modifyitems`` hooks have attached dynamic
+      markers (team markers and ``tier2``, ``quarantined``, ``amd64``, ``nmstate``).
 """
 
 from __future__ import annotations
@@ -23,7 +19,7 @@ from __future__ import annotations
 from logging import getLogger
 from typing import TYPE_CHECKING
 
-from pytest import StashKey, hookimpl
+from pytest import StashKey
 
 if TYPE_CHECKING:
     from pytest import Config, Item
@@ -67,19 +63,24 @@ def _parse_marker_names(marker_lines: list[str]) -> frozenset[str]:
     return frozenset(marker_names)
 
 
-@hookimpl(tryfirst=True)
-def pytest_configure(config: Config) -> None:
+def snapshot_project_markers(config: Config) -> frozenset[str]:
     """Snapshot project-defined markers from pytest.ini before plugins add theirs.
 
-    Captures the markers declared in ``pytest.ini``, removes repo-local
-    execution and plumbing markers, and stashes the resulting allowlist on
-    ``config`` for use during collection.
+    Captures the markers declared in ``pytest.ini``, removes markers listed in
+    ``EXCLUDED_PROJECT_MARKERS`` (execution-ordering, plumbing, and
+    value-bearing ID markers), stashes the resulting allowlist on ``config``,
+    and returns it.
 
     Args:
         config: Pytest configuration object.
+
+    Returns:
+        Frozenset of allowed project marker names.
     """
     ini_markers = _parse_marker_names(marker_lines=config.getini(name="markers"))
-    config.stash[PROJECT_MARKERS_KEY] = ini_markers - EXCLUDED_PROJECT_MARKERS
+    allowed_markers = ini_markers - EXCLUDED_PROJECT_MARKERS
+    config.stash[PROJECT_MARKERS_KEY] = allowed_markers
+    return allowed_markers
 
 
 def record_item_markers_for_datadog(item: Item, allowed_markers: frozenset[str]) -> None:
@@ -102,22 +103,32 @@ def record_item_markers_for_datadog(item: Item, allowed_markers: frozenset[str])
             item.user_properties.append((property_name, "true"))
 
 
-@hookimpl(trylast=True)
-def pytest_collection_modifyitems(config: Config, items: list[Item]) -> None:
+def attach_datadog_junit_markers(config: Config, items: list[Item]) -> None:
     """Attach Datadog marker properties to collected items when JUnit XML is enabled.
 
-    Runs last during collection so dynamically added markers (such as team,
-    tier2, quarantined, amd64, and nmstate) are included. Does nothing when
-    ``--junitxml`` is not configured.
+    Called from ``pytest_collection_finish`` after all
+    ``pytest_collection_modifyitems`` hooks have attached dynamic markers (such
+    as team, ``tier2``, ``quarantined``, ``amd64``, and ``nmstate``). Does
+    nothing when ``--junitxml`` is not configured.
 
     Args:
         config: Pytest configuration containing the stashed project markers.
         items: Collected test items to annotate.
+
+    Raises:
+        RuntimeError: If ``--junitxml`` is enabled without a prior
+            ``snapshot_project_markers(config=config)`` call.
     """
     if not getattr(config.option, "xmlpath", None):
         return
 
-    allowed_markers = config.stash[PROJECT_MARKERS_KEY]
+    allowed_markers = config.stash.get(key=PROJECT_MARKERS_KEY, default=None)
+    if allowed_markers is None:
+        raise RuntimeError(
+            "PROJECT_MARKERS_KEY is missing from config.stash; "
+            "call snapshot_project_markers(config=config) in pytest_configure "
+            "before attach_datadog_junit_markers()"
+        )
     if not allowed_markers:
         LOGGER.warning(
             "No allowed project markers found in pytest config; skipping Datadog JUnit XML marker properties"

@@ -2,6 +2,19 @@
 
 from __future__ import annotations
 
+from ast import (
+    AnnAssign,
+    Assign,
+    AsyncFunctionDef,
+    Attribute,
+    Call,
+    Constant,
+    FunctionDef,
+    Name,
+    literal_eval,
+    parse,
+    walk,
+)
 from os import environ, pathsep
 from pathlib import Path
 from sys import executable
@@ -11,15 +24,15 @@ from unittest.mock import MagicMock, patch
 from xml.etree import ElementTree
 
 from pyhelper_utils.shell import run_command
-from pytest import Stash, fixture
+from pytest import Stash, fixture, raises
 
 from utilities.pytest_junit_markers import (
     EXCLUDED_PROJECT_MARKERS,
     PROJECT_MARKERS_KEY,
     _parse_marker_names,
-    pytest_collection_modifyitems,
-    pytest_configure,
+    attach_datadog_junit_markers,
     record_item_markers_for_datadog,
+    snapshot_project_markers,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -88,11 +101,11 @@ class TestParseMarkerNames:
         assert result == frozenset(), f"Expected empty frozenset, got: {result}"
 
 
-class TestPytestConfigure:
-    """Test cases for pytest_configure hook."""
+class TestSnapshotProjectMarkers:
+    """Test cases for snapshot_project_markers."""
 
     def test_snapshots_ini_markers_and_subtracts_excluded_markers(self) -> None:
-        """Project markers from pytest.ini are stashed with excluded markers removed."""
+        """Project markers from pytest.ini are stashed and returned with excluded markers removed."""
         mock_config = MagicMock()
         mock_config.stash = Stash()
         mock_config.getini.return_value = [
@@ -104,26 +117,31 @@ class TestPytestConfigure:
             *(f"{marker_name}: excluded plumbing marker" for marker_name in sorted(EXCLUDED_PROJECT_MARKERS)),
         ]
 
-        pytest_configure(config=mock_config)
+        returned_markers = snapshot_project_markers(config=mock_config)
 
         mock_config.getini.assert_called_once_with(name="markers")
         stashed_markers = mock_config.stash[PROJECT_MARKERS_KEY]
+        assert isinstance(returned_markers, frozenset), "Returned project markers must be a frozenset"
         assert isinstance(stashed_markers, frozenset), "Stashed project markers must be a frozenset"
-        assert stashed_markers == frozenset({"smoke", "tier2", "virt"}), (
-            f"Unexpected stashed markers: {stashed_markers}"
+        assert returned_markers == frozenset({"smoke", "tier2", "virt"}), (
+            f"Unexpected returned markers: {returned_markers}"
+        )
+        assert stashed_markers == returned_markers, (
+            f"Stashed markers {stashed_markers} did not match returned markers {returned_markers}"
         )
         assert stashed_markers.isdisjoint(EXCLUDED_PROJECT_MARKERS), (
             f"Excluded markers leaked into stash: {stashed_markers & EXCLUDED_PROJECT_MARKERS}"
         )
 
     def test_empty_ini_markers_stashes_empty_frozenset(self) -> None:
-        """Empty markers ini value stashes an empty frozenset."""
+        """Empty markers ini value stashes and returns an empty frozenset."""
         mock_config = MagicMock()
         mock_config.stash = Stash()
         mock_config.getini.return_value = []
 
-        pytest_configure(config=mock_config)
+        returned_markers = snapshot_project_markers(config=mock_config)
 
+        assert returned_markers == frozenset(), f"Expected empty frozenset return value, got: {returned_markers}"
         assert mock_config.stash[PROJECT_MARKERS_KEY] == frozenset(), "Expected empty frozenset in config stash"
 
 
@@ -272,11 +290,11 @@ class TestRecordItemMarkersForDatadog:
         )
 
 
-class TestPytestCollectionModifyitems:
-    """Test cases for pytest_collection_modifyitems hook."""
+class TestAttachDatadogJunitMarkers:
+    """Test cases for attach_datadog_junit_markers."""
 
     def test_noop_when_xmlpath_is_none(self) -> None:
-        """Hook does nothing when config.option.xmlpath is None."""
+        """Helper does nothing when config.option.xmlpath is None."""
         mock_config = MagicMock()
         mock_config.option = SimpleNamespace(xmlpath=None)
         mock_config.stash = Stash()
@@ -284,12 +302,12 @@ class TestPytestCollectionModifyitems:
         mock_item.user_properties = []
         mock_item.iter_markers.return_value = [SimpleNamespace(name="smoke")]
 
-        pytest_collection_modifyitems(config=mock_config, items=[mock_item])
+        attach_datadog_junit_markers(config=mock_config, items=[mock_item])
 
         assert mock_item.user_properties == [], "Expected no user_properties when xmlpath is None"
 
     def test_noop_when_xmlpath_attribute_is_missing(self) -> None:
-        """Hook does nothing when config.option does not define xmlpath."""
+        """Helper does nothing when config.option does not define xmlpath."""
         mock_config = MagicMock()
         mock_config.option = SimpleNamespace()
         mock_config.stash = Stash()
@@ -297,12 +315,26 @@ class TestPytestCollectionModifyitems:
         mock_item.user_properties = []
         mock_item.iter_markers.return_value = [SimpleNamespace(name="smoke")]
 
-        pytest_collection_modifyitems(config=mock_config, items=[mock_item])
+        attach_datadog_junit_markers(config=mock_config, items=[mock_item])
 
         assert mock_item.user_properties == [], "Expected no user_properties when xmlpath attribute is missing"
 
+    def test_raises_runtime_error_when_project_markers_not_snapshotted(self) -> None:
+        """Helper raises RuntimeError when xmlpath is set but PROJECT_MARKERS_KEY was not stashed."""
+        mock_config = MagicMock()
+        mock_config.option = SimpleNamespace(xmlpath="/tmp/junit.xml")
+        mock_config.stash = Stash()
+        mock_item = MagicMock()
+        mock_item.user_properties = []
+        mock_item.iter_markers.return_value = [SimpleNamespace(name="smoke")]
+
+        with raises(expected_exception=RuntimeError, match=r"PROJECT_MARKERS_KEY.*snapshot_project_markers"):
+            attach_datadog_junit_markers(config=mock_config, items=[mock_item])
+
+        assert mock_item.user_properties == [], "Expected no user_properties when snapshot is missing"
+
     def test_warns_and_returns_early_when_allowed_markers_empty(self) -> None:
-        """Hook logs a warning and skips annotation when allowed project markers are empty."""
+        """Helper logs a warning and skips annotation when allowed project markers are empty."""
         mock_config = MagicMock()
         mock_config.option = SimpleNamespace(xmlpath="/tmp/junit.xml")
         mock_config.stash = Stash()
@@ -312,7 +344,7 @@ class TestPytestCollectionModifyitems:
         mock_item.iter_markers.return_value = [SimpleNamespace(name="smoke")]
 
         with patch("utilities.pytest_junit_markers.LOGGER") as mock_logger:
-            pytest_collection_modifyitems(config=mock_config, items=[mock_item])
+            attach_datadog_junit_markers(config=mock_config, items=[mock_item])
 
         assert mock_item.user_properties == [], "Expected no user_properties when allowed_markers is empty"
         mock_logger.warning.assert_called_once()
@@ -342,7 +374,7 @@ class TestPytestCollectionModifyitems:
             SimpleNamespace(name="parametrize"),
         ]
 
-        pytest_collection_modifyitems(
+        attach_datadog_junit_markers(
             config=mock_config,
             items=[first_item, second_item],
         )
@@ -368,13 +400,128 @@ class TestPytestCollectionModifyitems:
         mock_item.iter_markers.return_value = [SimpleNamespace(name="smoke")]
 
         with patch("utilities.pytest_junit_markers.LOGGER") as mock_logger:
-            pytest_collection_modifyitems(config=mock_config, items=[mock_item])
+            attach_datadog_junit_markers(config=mock_config, items=[mock_item])
 
         mock_logger.info.assert_called_once()
         summary_message = mock_logger.info.call_args.args[0]
         assert "1 collected tests" in summary_message, f"Unexpected summary log: {summary_message}"
         assert "3 allowed markers" in summary_message, f"Unexpected summary log: {summary_message}"
         mock_logger.warning.assert_not_called()
+
+
+class TestPytestJunitMarkersArchitecture:
+    """Architectural guards ensuring pytest_junit_markers stays a pure helper module."""
+
+    def test_helper_module_contains_no_pytest_hooks_or_fixtures(self) -> None:
+        """utilities/pytest_junit_markers.py defines only pure helpers without pytest hooks or fixtures."""
+        helper_module_path = REPO_ROOT / "utilities" / "pytest_junit_markers.py"
+        module_tree = parse(source=helper_module_path.read_text(encoding="utf-8"), filename=str(helper_module_path))
+
+        hook_functions: list[str] = []
+        decorated_pytest_symbols: list[str] = []
+
+        for node in walk(module_tree):
+            if not isinstance(node, (FunctionDef, AsyncFunctionDef)):
+                continue
+            if node.name.startswith("pytest_"):
+                hook_functions.append(node.name)
+            for decorator in node.decorator_list:
+                target = decorator.func if isinstance(decorator, Call) else decorator
+                decorator_name = (
+                    target.id if isinstance(target, Name) else target.attr if isinstance(target, Attribute) else None
+                )
+                if decorator_name in {"fixture", "hookimpl"}:
+                    decorated_pytest_symbols.append(f"{node.name} (@{decorator_name})")
+
+        assert not hook_functions, f"utilities/pytest_junit_markers.py must not define pytest hooks: {hook_functions}"
+        assert not decorated_pytest_symbols, (
+            f"utilities/pytest_junit_markers.py must not define pytest fixtures or hookimpls: "
+            f"{decorated_pytest_symbols}"
+        )
+
+    def test_root_conftest_pytest_plugins_excludes_utilities_modules(self) -> None:
+        """Root conftest.py pytest_plugins must not register any utilities.* plugin module."""
+        root_conftest_path = REPO_ROOT / "conftest.py"
+        conftest_tree = parse(source=root_conftest_path.read_text(encoding="utf-8"), filename=str(root_conftest_path))
+
+        plugins_node = None
+        for statement in conftest_tree.body:
+            if isinstance(statement, Assign):
+                for target in statement.targets:
+                    if isinstance(target, Name) and target.id == "pytest_plugins":
+                        plugins_node = statement.value
+                        break
+            elif isinstance(statement, AnnAssign) and isinstance(statement.target, Name):
+                if statement.target.id == "pytest_plugins":
+                    plugins_node = statement.value
+
+        assert plugins_node is not None, "Expected top-level pytest_plugins assignment in root conftest.py"
+        configured_plugins = literal_eval(plugins_node)
+        assert isinstance(configured_plugins, (list, tuple)), (
+            f"Expected pytest_plugins to be a list or tuple, got: {type(configured_plugins).__name__}"
+        )
+
+        utilities_plugins = [
+            plugin_name
+            for plugin_name in configured_plugins
+            if isinstance(plugin_name, str) and (plugin_name == "utilities" or plugin_name.startswith("utilities."))
+        ]
+        assert not utilities_plugins, (
+            f"Root conftest.py pytest_plugins must not include utilities.* modules: {utilities_plugins}"
+        )
+
+    def test_root_conftest_wires_snapshot_and_attach_hooks(self) -> None:
+        """Root conftest.py wires snapshot_project_markers and attach_datadog_junit_markers in the required hooks."""
+        root_conftest_path = REPO_ROOT / "conftest.py"
+        conftest_tree = parse(source=root_conftest_path.read_text(encoding="utf-8"), filename=str(root_conftest_path))
+
+        top_level_functions = {
+            statement.name: statement for statement in conftest_tree.body if isinstance(statement, FunctionDef)
+        }
+        assert "pytest_configure" in top_level_functions, "Expected top-level pytest_configure hook in root conftest.py"
+        assert "pytest_collection_finish" in top_level_functions, (
+            "Expected top-level pytest_collection_finish hook in root conftest.py"
+        )
+
+        configure_fn = top_level_functions["pytest_configure"]
+        has_tryfirst_hookimpl = any(
+            isinstance(decorator, Call)
+            and (
+                (isinstance(decorator.func, Name) and decorator.func.id == "hookimpl")
+                or (isinstance(decorator.func, Attribute) and decorator.func.attr == "hookimpl")
+            )
+            and any(
+                keyword.arg == "tryfirst" and isinstance(keyword.value, Constant) and keyword.value.value is True
+                for keyword in decorator.keywords
+            )
+            for decorator in configure_fn.decorator_list
+        )
+        assert has_tryfirst_hookimpl, (
+            "Root conftest.py pytest_configure must be decorated with @pytest.hookimpl(tryfirst=True)"
+        )
+
+        configure_calls_snapshot = any(
+            isinstance(node, Call)
+            and (
+                (isinstance(node.func, Name) and node.func.id == "snapshot_project_markers")
+                or (isinstance(node.func, Attribute) and node.func.attr == "snapshot_project_markers")
+            )
+            for node in walk(configure_fn)
+        )
+        assert configure_calls_snapshot, "Root conftest.py pytest_configure must call snapshot_project_markers"
+
+        collection_finish_fn = top_level_functions["pytest_collection_finish"]
+        collection_finish_calls_attach = any(
+            isinstance(node, Call)
+            and (
+                (isinstance(node.func, Name) and node.func.id == "attach_datadog_junit_markers")
+                or (isinstance(node.func, Attribute) and node.func.attr == "attach_datadog_junit_markers")
+            )
+            for node in walk(collection_finish_fn)
+        )
+        assert collection_finish_calls_attach, (
+            "Root conftest.py pytest_collection_finish must call attach_datadog_junit_markers"
+        )
 
 
 class TestPytestJunitMarkersIntegration:
@@ -385,9 +532,10 @@ class TestPytestJunitMarkersIntegration:
         """Run pytest in an isolated subprocess without inherited PYTEST_* env vars."""
         subprocess_env = {key: value for key, value in environ.items() if not key.startswith("PYTEST_")}
         existing_pythonpath = subprocess_env.get("PYTHONPATH")
-        subprocess_env["PYTHONPATH"] = (
-            f"{REPO_ROOT}{pathsep}{existing_pythonpath}" if existing_pythonpath else str(REPO_ROOT)
-        )
+        pythonpath_entries = [str(project_dir), str(REPO_ROOT)]
+        if existing_pythonpath:
+            pythonpath_entries.append(existing_pythonpath)
+        subprocess_env["PYTHONPATH"] = pathsep.join(pythonpath_entries)
         return run_command(
             command=[
                 executable,
@@ -399,6 +547,10 @@ class TestPytestJunitMarkersIntegration:
                 "addopts=",
                 "-p",
                 "no:cacheprovider",
+                "-p",
+                "late_marker_plugin",
+                "-W",
+                "error::pytest.PytestUnknownMarkWarning",
                 *(extra_args or []),
                 str(project_dir / "test_sample.py"),
             ],
@@ -410,7 +562,7 @@ class TestPytestJunitMarkersIntegration:
 
     @fixture
     def sample_pytest_project(self, tmp_path: Path) -> Path:
-        """Create an isolated pytest project with pytest.ini, conftest.py, and test module."""
+        """Create an isolated pytest project mirroring root conftest.py and a separate plugin."""
         (tmp_path / "pytest.ini").write_text(
             data=dedent(
                 """\
@@ -421,8 +573,28 @@ class TestPytestJunitMarkersIntegration:
                     tier2: default customer use case tests
                     virt: virtualization team tests
                     dynamic_marker: marker added dynamically during collection
+                    trylast_dynamic_marker: marker added dynamically by a trylast collection hook
                     jira(ticket_id): excluded jira marker
                     order(index): excluded order marker
+                """
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / "late_marker_plugin.py").write_text(
+            data=dedent(
+                """\
+                import pytest
+
+
+                @pytest.hookimpl(tryfirst=True)
+                def pytest_configure(config):
+                    config.addinivalue_line("markers", "plugin_only_marker: registered after tryfirst snapshot")
+
+
+                @pytest.hookimpl(trylast=True)
+                def pytest_collection_modifyitems(items):
+                    for item in items:
+                        item.add_marker(pytest.mark.trylast_dynamic_marker)
                 """
             ),
             encoding="utf-8",
@@ -432,11 +604,12 @@ class TestPytestJunitMarkersIntegration:
                 """\
                 import pytest
 
-                pytest_plugins = ["utilities.pytest_junit_markers"]
+                from utilities.pytest_junit_markers import attach_datadog_junit_markers, snapshot_project_markers
 
 
+                @pytest.hookimpl(tryfirst=True)
                 def pytest_configure(config):
-                    config.addinivalue_line("markers", "plugin_only_marker: registered after tryfirst snapshot")
+                    snapshot_project_markers(config=config)
 
 
                 @pytest.fixture
@@ -449,6 +622,10 @@ class TestPytestJunitMarkersIntegration:
                         item.add_marker(pytest.mark.dynamic_marker)
                         item.add_marker(pytest.mark.tier2)
                         item.add_marker(pytest.mark.plugin_only_marker)
+
+
+                def pytest_collection_finish(session):
+                    attach_datadog_junit_markers(config=session.config, items=session.items)
                 """
             ),
             encoding="utf-8",
@@ -506,6 +683,7 @@ class TestPytestJunitMarkersIntegration:
             ("dd_tags[test.marker.dynamic_marker]", "true"),
             ("dd_tags[test.marker.smoke]", "true"),
             ("dd_tags[test.marker.tier2]", "true"),
+            ("dd_tags[test.marker.trylast_dynamic_marker]", "true"),
             ("dd_tags[test.marker.virt]", "true"),
         ]
 
