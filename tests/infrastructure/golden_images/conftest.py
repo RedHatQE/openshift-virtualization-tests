@@ -38,7 +38,9 @@ def latest_fedora_release_version() -> str:
     """Return the latest Fedora major version maintained by Renovate."""
     release_metadata_path = Path(__file__).with_name("fedora_release.json")
     with release_metadata_path.open(encoding="utf-8") as release_metadata_file:
-        return json.load(release_metadata_file)["latest_major_version"]
+        latest_fedora_version = json.load(release_metadata_file)["latest_major_version"]
+    LOGGER.info(f"Latest Fedora release: {latest_fedora_version}")
+    return latest_fedora_version
 
 
 @pytest.fixture(scope="module")

@@ -18,7 +18,7 @@
       "defaultRegistryUrlTemplate": "https://fedoraproject.org/releases.json",
       "format": "json",
       "transformTemplates": [
-        "{\"releases\": $map($distinct($map($filter($, function($release) { $count($match($release.version, /^[0-9]+$/)) > 0 }), function($release) { $release.version })), function($version) { {\"version\": $version} })}"
+        "{\"releases\": [$map($distinct($map($filter($, function($release) { $type($release.version) = \"string\" and $count($match($release.version, /^[0-9]+$/)) > 0 }), function($release) { $release.version })), function($version) { {\"version\": $version} })]}"
       ]
     }
   },
@@ -26,7 +26,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
-        "/tests/infrastructure/golden_images/fedora_release\\.json$/"
+        "/^tests/infrastructure/golden_images/fedora_release\\.json$/"
       ],
       "matchStrings": [
         "\"latest_major_version\"\\s*:\\s*\"(?<currentValue>\\d+)\""
