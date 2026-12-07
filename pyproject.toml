@@ -111,6 +111,7 @@ dependencies = [
   "requests>=2.32.3",
   "sh>=2.1.0",
   "shortuuid>=1.0.13",
+  "soupsieve>=3.0",
   "sqlalchemy>=2.0.36",
   "timeout-sampler>=1.0.1",
   "urllib3>=2.2.3",
