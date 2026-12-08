@@ -376,6 +376,7 @@ class TestVmiStatusAddresses:
         vm_for_test,
         kubevirt_vmi_status_addresses_ip_labels_values,
         vm_virt_controller_ip_address,
+        vm_for_test_primary_iface_ip_address,
     ):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-46973 # <skip-jira-utils-check>
@@ -384,11 +385,12 @@ class TestVmiStatusAddresses:
         instance_value = urlparse(f"//{kubevirt_vmi_status_addresses_ip_labels_values.get('instance')}").hostname
 
         address_value = kubevirt_vmi_status_addresses_ip_labels_values.get("address")
-        vm_ip_address = vm_for_test.vmi.interface_ip(interface="eth0")
         assert instance_value == vm_virt_controller_ip_address, (
             f"Expected value: {vm_virt_controller_ip_address}, Actual: {instance_value}"
         )
-        assert address_value == vm_ip_address, f"Expected value: {vm_ip_address}, Actual: {address_value}"
+        assert address_value == vm_for_test_primary_iface_ip_address, (
+            f"Expected value: {vm_for_test_primary_iface_ip_address}, Actual: {address_value}"
+        )
 
 
 class TestVmSnapshotSucceededTimeStamp:

@@ -30,7 +30,14 @@ from utilities import console
 from utilities.constants import Images
 from utilities.constants.cluster import LS_COMMAND
 from utilities.constants.components import CDI_UPLOADPROXY
-from utilities.constants.timeouts import TIMEOUT_2MIN, TIMEOUT_5MIN, TIMEOUT_5SEC, TIMEOUT_20SEC, TIMEOUT_30MIN
+from utilities.constants.timeouts import (
+    TIMEOUT_1MIN,
+    TIMEOUT_2MIN,
+    TIMEOUT_5MIN,
+    TIMEOUT_5SEC,
+    TIMEOUT_20SEC,
+    TIMEOUT_30MIN,
+)
 from utilities.exceptions import DataVolumeConditionMessageNotFoundError
 from utilities.infra import (
     get_pod_by_name_prefix,
@@ -98,8 +105,7 @@ def upload_image_to_dv(dv_name, storage_ns_name, storage_class, client, consume_
         yield dv
 
 
-@contextmanager
-def upload_token_request(storage_ns_name, pvc_name, data, client):
+def upload_token_request(storage_ns_name, pvc_name, data, client, uploadproxy_client):
     with UploadTokenRequest(name="upload-image", namespace=storage_ns_name, pvc_name=pvc_name, client=client) as utr:
         token = utr.create().status.token
         LOGGER.info("Ensure upload was successful")
@@ -109,6 +115,7 @@ def upload_token_request(storage_ns_name, pvc_name, data, client):
             func=upload_image,
             token=token,
             data=data,
+            client=uploadproxy_client,
         )
         for sample in sampler:
             if sample == 200:
@@ -131,7 +138,7 @@ def create_windows_vm_validate_guest_agent_info(
         validate_os_info_vmi_vs_windows_os(vm=vm_dv)
 
 
-def upload_image(token, data, asynchronous=False, client=None):
+def upload_image(token, data, client, asynchronous=False):
     headers = {"Authorization": f"Bearer {token}"}
     uploadproxy = Route(name=CDI_UPLOADPROXY, namespace=py_config["hco_namespace"], client=client)
     uploadproxy_url = f"https://{uploadproxy.host}/v1alpha1/upload"
@@ -147,7 +154,9 @@ def upload_image(token, data, asynchronous=False, client=None):
         )
         fd_data = data
 
-    return requests.post(url=uploadproxy_url, data=fd_data, headers=headers, verify=False).status_code
+    return requests.post(
+        url=uploadproxy_url, data=fd_data, headers=headers, verify=False, timeout=TIMEOUT_1MIN
+    ).status_code
 
 
 class HttpService(Service):

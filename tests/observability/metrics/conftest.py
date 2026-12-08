@@ -14,7 +14,7 @@ from packaging.version import Version
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
-from libs.net.vmspec import update_nad_references
+from libs.net.vmspec import IP_ADDRESS, lookup_iface_status, lookup_primary_network, update_nad_references
 from libs.vm.factory import base_vmspec, fedora_vm
 from libs.vm.spec import Devices, Interface, Multus, Network
 from tests.observability.metrics.constants import (
@@ -313,6 +313,14 @@ def vm_virt_controller_ip_address(admin_client, hco_namespace, kubevirt_vmi_stat
 def vm_for_test_snapshot(vm_for_test):
     with vm_snapshot(vm=vm_for_test, name=f"{vm_for_test.name}-snapshot") as snapshot:
         yield snapshot
+
+
+@pytest.fixture()
+def vm_for_test_primary_iface_ip_address(vm_for_test: VirtualMachineForTests) -> str:
+    # The kubevirt_vmi_status_addresses metric address is published from the pod
+    # network cache before the guest agent reports the interface, so wait for the
+    # guest-agent-reported interface status before reading its IP.
+    return lookup_iface_status(vm=vm_for_test, iface_name=lookup_primary_network(vm=vm_for_test).name)[IP_ADDRESS]
 
 
 @pytest.fixture()

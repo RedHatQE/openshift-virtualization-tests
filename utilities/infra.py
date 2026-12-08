@@ -48,10 +48,7 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler, retry
 
 import utilities.virt
 from utilities.cluster import cache_admin_client
-from utilities.constants.architecture import (
-    AMD_64,
-    X86_64,
-)
+from utilities.constants.architecture import AMD_64, ARM_64
 from utilities.constants.cluster import (
     AUDIT_LOGS_PATH,
     KUBECONFIG,
@@ -81,7 +78,7 @@ from utilities.exceptions import (
     UrlNotFoundError,
     UtilityPodNotFoundError,
 )
-from utilities.ssp import guest_agent_version_parser
+from utilities.guest_agent import guest_agent_version_parser
 
 NON_EXIST_URL = "https://noneexist.test"  # Use 'test' domain rfc6761
 EXCLUDED_FROM_URL_VALIDATION = ("", NON_EXIST_URL)
@@ -761,9 +758,20 @@ def download_file_from_cluster(
     return binary_file
 
 
-def get_machine_platform():
-    os_machine_type = platform.machine()
-    return AMD_64 if os_machine_type == X86_64 else os_machine_type
+def get_machine_platform() -> str:
+    """Return the host architecture using cluster binary artifact naming.
+
+    Returns:
+        str: ``amd64`` for ``x86_64``, ``arm64`` for ``aarch64``, otherwise the
+        lowercased ``platform.machine()`` value.
+    """
+    match machine := platform.machine().lower():
+        case "x86_64":
+            return AMD_64
+        case "aarch64":
+            return ARM_64
+        case _:
+            return machine
 
 
 def get_nodes_with_label(nodes, label):
