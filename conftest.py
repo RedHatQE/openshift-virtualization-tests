@@ -51,10 +51,10 @@ from utilities.debug import remote_debugger_enabled, remote_post_mortem
 from utilities.exceptions import MissingEnvironmentVariableError, StorageSanityError
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
-from utilities.pytest_junit_markers import attach_datadog_junit_markers, snapshot_project_markers
 from utilities.pytest_utils import (
     _inject_failure_junit,
     assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
@@ -531,13 +531,7 @@ def mark_tests_by_team(item: Item) -> None:
             item.add_marker(marker=team)
 
 
-# tryfirst=True ensures snapshot_project_markers captures pytest.ini markers before
-# built-in and third-party plugins register theirs via addinivalue_line. Note that
-# built-in/plugin configure state (e.g., config.cache, pytest-metadata) is not yet
-# initialized when this hook runs.
-@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    snapshot_project_markers(config=config)
     patch_paramiko_for_fips()
 
     # test_deprecation_audit_logs should always run regardless the path that passed to pytest.
