@@ -40,8 +40,11 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _build_intra_class_call_graph,
     _build_line_to_symbol_map,
     _build_unambiguous_definition_nodes,
+    _caller_has_unsafe_ancestor_access,
     _check_conftest_pathway,
     _check_test_impact,
+    _check_test_transitive_pathway,
+    _check_transitive_and_conftest_fallback,
     _collect_ancestor_conftest_fixtures,
     _collect_free_name_references,
     _collect_removal_symbols,
@@ -53,10 +56,12 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _dependent_modules_use_runtime_docstrings,
     _discover_static_pytest_plugin_paths,
     _drop_non_behavioral_conftest_items,
+    _evaluate_hop2_candidates,
     _expand_intra_module_callers,
     _expand_modified_members_transitively,
     _extract_deleted_symbols_from_diff,
     _extract_file_imports,
+    _extract_file_star_imports,
     _extract_modified_items_from_conftest,
     _extract_modified_symbols,
     _extract_static_pytest_plugins,
@@ -67,14 +72,18 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _format_repo_relative_path,
     _get_diff_content,
     _get_modified_function_names,
+    _has_sibling_ancestor_access,
     _has_structural_module_level_change,
+    _hop2_has_unsafe_depth3_path,
     _infer_file_status_from_diff,
+    _inspect_caller_ancestor_access,
     _is_bare_string_statement,
     _is_fixture_decorator_standalone,
     _is_git_regular_file_entry,
     _is_github_regular_file_entry,
     _is_safe_added_statement,
     _iter_diff_statements,
+    _iter_runtime_ast_nodes,
     _module_docstring_range,
     _narrow_intermediate_affected_symbols,
     _nodes_behaviorally_equal,
@@ -84,11 +93,16 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _read_intermediate_source,
     _read_new_file_source,
     _read_pinned_repo_file_with_status,
+    _resolve_intermediate_accessed_symbols,
     _resolve_local_head_sha,
     _resolve_visitor_symbol_imports,
+    _ResolvedIntermediateAccess,
+    _safe_type_checking_stmt_indices,
     _scope_entry_depends_on_items,
+    _source_comment_and_blank_lines,
     _statement_skeleton,
     _unchanged_import_binding_names,
+    _unsafe_type_checking_guard_dumps,
     get_pr_file_diff,
     main,
     run_github_mode,
@@ -21877,3 +21891,4880 @@ class TestCodeRabbitRound8Regressions:
         assert excluded_members.isdisjoint(classification.modified_members["Reader"]), (
             f"unrelated members {excluded_members} must stay excluded from {classification.modified_members}"
         )
+
+
+class TestNonTokenBlankLinesOnModifiedFiles:
+    """Regression tests for non-token blank line handling on modified files (#6823 / #7102)."""
+
+    def test_adding_pep8_blank_lines_on_modified_file_is_not_unattributed(self, git_repo: Path) -> None:
+        """Adding PEP 8 blank lines between functions and inside if TYPE_CHECKING: stays clean."""
+        base_source = (
+            "from typing import TYPE_CHECKING\n"
+            "\n"
+            "if TYPE_CHECKING:\n"
+            "    from pathlib import Path\n"
+            "    from typing import Any\n"
+            "def first_func() -> int:\n"
+            "    return 1\n"
+            "def second_func() -> int:\n"
+            "    return 2\n"
+        )
+        updated_source = (
+            "from typing import TYPE_CHECKING\n"
+            "\n"
+            "if TYPE_CHECKING:\n"
+            "    from pathlib import Path\n"
+            "\n"
+            "    from typing import Any\n"
+            "\n"
+            "\n"
+            "def first_func() -> int:\n"
+            "    return 1\n"
+            "\n"
+            "\n"
+            "def second_func() -> int:\n"
+            "    return 2\n"
+        )
+        commit_repo_files(repo_path=git_repo, files={"sample.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"sample.py": updated_source},
+            message="add PEP 8 blank lines",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["sample.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, "adding PEP 8 blank lines must not trigger conservative fallback"
+        assert classification.has_unattributed_changes is False, (
+            f"adding non-token blank lines on a modified file must not set has_unattributed_changes, "
+            f"got {classification}"
+        )
+        assert classification.modified_symbols == set(), (
+            f"adding blank lines must not mark any symbol modified, got {classification.modified_symbols}"
+        )
+
+    def test_deleting_blank_lines_outside_symbols_and_strings_is_not_unattributed(self, git_repo: Path) -> None:
+        """Deleting non-token blank lines inside functions and between top-level definitions (outside string literals) does not set has_unattributed_changes."""
+        base_source = (
+            "def first_func() -> int:\n"
+            "    value = 1\n"
+            "\n"
+            "    return value\n"
+            "\n"
+            "\n"
+            "\n"
+            "def second_func() -> int:\n"
+            "    return 2\n"
+        )
+        updated_source = (
+            "def first_func() -> int:\n    value = 1\n    return value\n\ndef second_func() -> int:\n    return 2\n"
+        )
+        commit_repo_files(repo_path=git_repo, files={"sample.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"sample.py": updated_source},
+            message="delete blank lines outside strings",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["sample.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, "deleting non-token blank lines must not trigger conservative fallback"
+        assert classification.has_unattributed_changes is False, (
+            f"deleting blank lines outside symbols/strings must not set has_unattributed_changes, got {classification}"
+        )
+        assert classification.modified_symbols == set(), (
+            f"deleting non-token blank lines must not mark any symbol modified, got {classification.modified_symbols}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("base_source", "updated_source", "expect_modified_symbol"),
+        argvalues=[
+            pytest.param(
+                'def get_template() -> str:\n    return """\nline_one\nline_two\n"""\n',
+                'def get_template() -> str:\n    return """\nline_one\n\nline_two\n"""\n',
+                "get_template",
+                id="add-blank-line-inside-function-multiline-string",
+            ),
+            pytest.param(
+                'def get_template() -> str:\n    return """\nline_one\n\nline_two\n"""\n',
+                'def get_template() -> str:\n    return """\nline_one\nline_two\n"""\n',
+                None,
+                id="delete-blank-line-inside-function-multiline-string",
+            ),
+            pytest.param(
+                'register_text("""\nline_one\nline_two\n""")\n',
+                'register_text("""\nline_one\n\nline_two\n""")\n',
+                None,
+                id="add-blank-line-inside-unmapped-multiline-string",
+            ),
+        ],
+    )
+    def test_blank_line_inside_multiline_string_literal_is_detected(
+        self,
+        git_repo: Path,
+        base_source: str,
+        updated_source: str,
+        expect_modified_symbol: str | None,
+    ) -> None:
+        """Adding or removing a blank line inside a multi-line string literal is never skipped as non-token."""
+        commit_repo_files(repo_path=git_repo, files={"strings.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"strings.py": updated_source},
+            message="edit blank line inside multiline string",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["strings.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        if expect_modified_symbol is not None:
+            assert classification is not None, "function-scoped multiline string edit should return classification"
+            assert expect_modified_symbol in classification.modified_symbols, (
+                f"expected '{expect_modified_symbol}' in modified_symbols for multiline string blank-line edit, "
+                f"got {classification}"
+            )
+        else:
+            is_detected = (
+                classification is None
+                or classification.has_unattributed_changes
+                or bool(classification.modified_symbols)
+            )
+            assert is_detected is True, (
+                f"blank line change inside multiline string must be detected as a real change, got {classification}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("base_source", "updated_source", "expected_non_skipped_line"),
+        argvalues=[
+            pytest.param(
+                'register_text(\n    f"{(\n        1\n        + 2\n    )=}"\n)\n',
+                'register_text(\n    f"{(\n        1\n\n        + 2\n    )=}"\n)\n',
+                4,
+                id="blank-line-inside-multiline-fstring-expr",
+            ),
+            pytest.param(
+                'register_text(\n    f"{(\n        1\n        + 2\n    )=}"\n)\n',
+                'register_text(\n    f"{(\n        1\n        # inline note\n        + 2\n    )=}"\n)\n',
+                4,
+                id="comment-inside-multiline-fstring-expr",
+            ),
+        ],
+    )
+    def test_multiline_fstring_expression_blank_line_and_comment_not_skipped(
+        self,
+        git_repo: Path,
+        base_source: str,
+        updated_source: str,
+        expected_non_skipped_line: int,
+    ) -> None:
+        """PEP 701: blank lines and comments inside multi-line f-string {...} expressions are not skipped."""
+        comment_lines, blank_lines = _source_comment_and_blank_lines(source=updated_source)
+        assert expected_non_skipped_line not in blank_lines, (
+            f"line {expected_non_skipped_line} inside multi-line f-string expr must not be in blank_lines, "
+            f"got {blank_lines}"
+        )
+        assert expected_non_skipped_line not in comment_lines, (
+            f"line {expected_non_skipped_line} inside multi-line f-string expr must not be in comment_lines, "
+            f"got {comment_lines}"
+        )
+
+        commit_repo_files(repo_path=git_repo, files={"fstrings.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"fstrings.py": updated_source},
+            message="edit inside multi-line f-string expression",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["fstrings.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        is_detected = classification is None or classification.has_unattributed_changes
+        assert is_detected is True, (
+            f"blank line or comment inside top-level multi-line f-string expr must not be skipped, got {classification}"
+        )
+
+    def test_form_feed_inside_earlier_string_does_not_desync_blank_lines(self, git_repo: Path) -> None:
+        r"""Form-feed (\x0c) inside an earlier string literal does not desync blank-line numbers from tokenize."""
+        base_clean = 'HEADER = "before\x0cafter"\n\ndef first_func() -> int:\n    return 1\n'
+        updated_clean = 'HEADER = "before\x0cafter"\n\n\ndef first_func() -> int:\n    return 1\n'
+        _, clean_blank_lines = _source_comment_and_blank_lines(source=updated_clean)
+        assert clean_blank_lines == {2, 3}, (
+            f"expected blank lines {{2, 3}} aligned with tokenize/io.StringIO despite \\x0c, got {clean_blank_lines}"
+        )
+
+        base_str_interior = 'HEADER = "before\x0cafter"\nregister_text("""\nline_one\nline_two\n""")\n'
+        updated_str_interior = 'HEADER = "before\x0cafter"\nregister_text("""\nline_one\n\nline_two\n""")\n'
+        _, interior_blank_lines = _source_comment_and_blank_lines(source=updated_str_interior)
+        assert interior_blank_lines == set(), (
+            f"blank line inside triple-quoted string after \\x0c must not be classified as non-token blank, "
+            f"got {interior_blank_lines}"
+        )
+
+        commit_repo_files(
+            repo_path=git_repo,
+            files={"clean_ff.py": base_clean, "interior_ff.py": base_str_interior},
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"clean_ff.py": updated_clean, "interior_ff.py": updated_str_interior},
+            message="edit blank lines after form-feed string literal",
+        )
+
+        clean_classification = _extract_modified_symbols(
+            file_path=feature_paths["clean_ff.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert clean_classification is not None, "non-token blank line after \\x0c must not fail closed"
+        assert clean_classification.has_unattributed_changes is False, (
+            f"non-token blank line after \\x0c must stay attributed, got {clean_classification}"
+        )
+        assert clean_classification.modified_symbols == set(), (
+            f"expected no modified symbols for clean blank line after \\x0c, got {clean_classification}"
+        )
+
+        interior_classification = _extract_modified_symbols(
+            file_path=feature_paths["interior_ff.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        is_interior_detected = (
+            interior_classification is None
+            or interior_classification.has_unattributed_changes
+            or bool(interior_classification.modified_symbols)
+        )
+        assert is_interior_detected is True, (
+            f"blank line inserted inside string literal after \\x0c must be detected, got {interior_classification}"
+        )
+
+
+class TestTypeCheckingOnModifiedFiles:
+    """Regression tests for top-level if TYPE_CHECKING: handling on modified files (#6823)."""
+
+    @pytest.mark.parametrize(
+        argnames=("base_source", "updated_source", "expected_modified"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "    from typing import Any\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                set(),
+                id="add-import-in-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import PurePath\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                set(),
+                id="edit-import-in-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "    from typing import Any\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                set(),
+                id="delete-import-in-type-checking",
+            ),
+            pytest.param(
+                (
+                    "import typing\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "import typing\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "    from typing import Any\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                set(),
+                id="add-import-in-typing-dot-type-checking",
+            ),
+            pytest.param(
+                (
+                    "import typing\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n"
+                ),
+                ("import typing\n\ndef first_func() -> int:\n    return 1\n"),
+                set(),
+                id="delete-entire-typing-dot-type-checking-block",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 1\n\n"
+                    "def second_func() -> int:\n"
+                    "    return 2\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def first_func() -> int:\n"
+                    "    return 10\n\n"
+                    "def second_func() -> int:\n"
+                    "    return 2\n"
+                ),
+                {"first_func"},
+                id="add-type-checking-block-and-modify-one-function",
+            ),
+        ],
+    )
+    def test_type_checking_block_edits_are_clean_and_preserve_definition_order(
+        self,
+        git_repo: Path,
+        base_source: str,
+        updated_source: str,
+        expected_modified: set[str],
+    ) -> None:
+        """Adding, editing, or deleting safe top-level if TYPE_CHECKING: blocks keeps changes attributed."""
+        old_module = ast.parse(source=base_source)
+        new_module = ast.parse(source=updated_source)
+        assert (
+            _definition_order_preserved(
+                old_body=old_module.body,
+                new_body=new_module.body,
+                old_nodes=_build_unambiguous_definition_nodes(body=old_module.body),
+                new_nodes=_build_unambiguous_definition_nodes(body=new_module.body),
+                strip_docstrings=True,
+            )
+            is True
+        ), "safe top-level if TYPE_CHECKING: edits must preserve _definition_order_preserved"
+
+        commit_repo_files(repo_path=git_repo, files={"typed_mod.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"typed_mod.py": updated_source},
+            message="update TYPE_CHECKING imports",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["typed_mod.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is not None, "safe TYPE_CHECKING edit must not trigger conservative fallback"
+        assert classification.has_unattributed_changes is False, (
+            f"safe top-level if TYPE_CHECKING: edit must not set has_unattributed_changes, got {classification}"
+        )
+        assert classification.modified_symbols == expected_modified, (
+            f"expected modified_symbols={expected_modified}, got {classification.modified_symbols}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("base_source", "updated_source"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "else:\n"
+                    "    RUNTIME_FLAG = 1\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "else:\n"
+                    "    RUNTIME_FLAG = 2\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="modify-runtime-else-branch",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "else:\n"
+                    "    RUNTIME_FLAG = 1\n"
+                    "    EXTRA_FLAG = 2\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n"
+                    "else:\n"
+                    "    RUNTIME_FLAG = 1\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="delete-from-runtime-else-branch",
+            ),
+        ],
+    )
+    def test_type_checking_with_else_branch_does_not_skip_runtime_else(
+        self,
+        git_repo: Path,
+        base_source: str,
+        updated_source: str,
+    ) -> None:
+        """if TYPE_CHECKING: with an else: branch must fail closed and never skip runtime else changes."""
+        commit_repo_files(repo_path=git_repo, files={"with_else.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"with_else.py": updated_source},
+            message="modify else branch of TYPE_CHECKING",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["with_else.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        is_conservative = classification is None or classification.has_unattributed_changes
+        assert is_conservative is True, (
+            f"editing runtime else: branch of if TYPE_CHECKING: must fail closed or mark unattributed, "
+            f"got {classification}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("base_source", "updated_source"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    RUNTIME_VAL = 1\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    RUNTIME_VAL = 2\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="rebound-type-checking-constant",
+            ),
+            pytest.param(
+                (
+                    "import typing\n\n"
+                    "typing.TYPE_CHECKING = True\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    RUNTIME_VAL = 1\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "import typing\n\n"
+                    "typing.TYPE_CHECKING = True\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    RUNTIME_VAL = 2\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="mutated-typing-dot-type-checking",
+            ),
+            pytest.param(
+                (
+                    "import typing\n\n"
+                    "typing_alias = typing\n"
+                    "typing_alias.TYPE_CHECKING = True\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    RUNTIME_VAL = 1\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "import typing\n\n"
+                    "typing_alias = typing\n"
+                    "typing_alias.TYPE_CHECKING = True\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    RUNTIME_VAL = 2\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="aliased-typing-mutates-type-checking",
+            ),
+        ],
+    )
+    def test_rebound_type_checking_does_not_exempt_block(
+        self,
+        git_repo: Path,
+        base_source: str,
+        updated_source: str,
+    ) -> None:
+        """Rebinding TYPE_CHECKING, mutating typing.TYPE_CHECKING, or aliasing typing disables exemption."""
+        commit_repo_files(repo_path=git_repo, files={"rebound.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"rebound.py": updated_source},
+            message="edit block under rebound TYPE_CHECKING",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["rebound.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        is_conservative = classification is None or classification.has_unattributed_changes
+        assert is_conservative is True, f"rebound TYPE_CHECKING guard must not exempt block edits, got {classification}"
+
+    @pytest.mark.parametrize(
+        argnames=("base_source", "updated_source"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="add-type-checking-rebind-without-editing-block",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pathlib import Path\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n"
+                ),
+                id="remove-type-checking-rebind-without-editing-block",
+            ),
+        ],
+    )
+    def test_type_checking_safety_status_flip_sets_unattributed_changes(
+        self,
+        git_repo: Path,
+        base_source: str,
+        updated_source: str,
+    ) -> None:
+        """Adding or removing TYPE_CHECKING = True without editing lines inside if TYPE_CHECKING: returns None."""
+        commit_repo_files(repo_path=git_repo, files={"flip.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"flip.py": updated_source},
+            message="toggle TYPE_CHECKING safety status",
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["flip.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        assert classification is None, (
+            f"toggling TYPE_CHECKING guard safety status must return None for conservative file-level fallback, "
+            f"got {classification}"
+        )
+
+
+class TestBareModuleAccessAndTransitiveNarrowing:
+    """Tests for bare-module attribute extraction and bounded 1-hop/2-hop transitive narrowing (#7123)."""
+
+    @pytest.mark.parametrize(
+        argnames=("module_name", "import_stmt", "attr_call", "conftest_uses_opaque"),
+        argvalues=[
+            pytest.param(
+                "infra",
+                "import utilities.infra\n",
+                "utilities.infra.other_func()",
+                False,
+                id="dotted-bare-import-symbol-conftest",
+            ),
+            pytest.param(
+                "infra",
+                "import utilities.infra\n",
+                "utilities.infra.other_func()",
+                True,
+                id="dotted-bare-import-opaque-conftest",
+            ),
+            pytest.param(
+                "storage",
+                "from utilities import storage as storage_mod\n",
+                "storage_mod.other_func()",
+                False,
+                id="from-import-module-alias-symbol-conftest",
+            ),
+            pytest.param(
+                "storage",
+                "from utilities import storage as storage_mod\n",
+                "storage_mod.other_func()",
+                True,
+                id="from-import-module-alias-opaque-conftest",
+            ),
+        ],
+    )
+    def test_conftest_pathway_bare_module_unrelated_attr_not_selected(
+        self,
+        tmp_path: Path,
+        module_name: str,
+        import_stmt: str,
+        attr_call: str,
+        conftest_uses_opaque: bool,
+    ) -> None:
+        """Bare-module attribute extraction: bare-importing intermediate accessing only unrelated attr does not select test."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / f"{module_name}.py"
+        changed_file.write_text(
+            data="def other_func() -> int:\n    return 1\n\ndef unrelated_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=f"{import_stmt}\ndef helper() -> int:\n    return {attr_call}\n",
+            encoding="utf-8",
+        )
+
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_source = (
+            "import intermediate\n\ndef helper_fix() -> int:\n    return intermediate.helper()\n"
+            if conftest_uses_opaque
+            else "from intermediate import helper\n"
+        )
+        conftest_path.write_text(data=conftest_source, encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(
+            data="def test_sample(helper_fix: int) -> None:\n    assert helper_fix == 1\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures={"helper_fix"},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "helper_fix": Fixture(name="helper_fix", file_path=conftest_path, function_calls={"helper"}),
+        }
+        classification = SymbolClassification(modified_symbols={"unrelated_func"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={} if conftest_uses_opaque else {conftest_path: {intermediate_path: {"helper"}}},
+            conftest_opaque_deps={conftest_path: {intermediate_path}} if conftest_uses_opaque else {},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is False, (
+            f"bare module accessing only other_func while unrelated_func changed must not select test, "
+            f"got is_affected={is_affected}, matching_deps={matching_deps}"
+        )
+        assert matching_deps == [], f"expected empty matching_deps, got {matching_deps}"
+
+    @pytest.mark.parametrize(
+        argnames=("module_name", "intermediate_source", "conftest_source"),
+        argvalues=[
+            pytest.param(
+                "storage",
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                "import intermediate\n\ndef helper_fix() -> int:\n    return intermediate.storage_mod.unrelated_func()\n",
+                id="opaque-conftest-accesses-from-import-alias-root",
+            ),
+            pytest.param(
+                "infra",
+                ("import utilities.infra\n\ndef helper() -> int:\n    return utilities.infra.other_func()\n"),
+                "import intermediate\n\ndef helper_fix() -> int:\n    return intermediate.utilities.infra.unrelated_func()\n",
+                id="opaque-conftest-accesses-dotted-alias-root",
+            ),
+            pytest.param(
+                "storage",
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                "import intermediate\n",
+                id="opaque-conftest-zero-access-bare-import",
+            ),
+        ],
+    )
+    def test_conftest_pathway_opaque_intermediate_alias_or_zero_access_fails_closed(
+        self,
+        tmp_path: Path,
+        module_name: str,
+        intermediate_source: str,
+        conftest_source: str,
+    ) -> None:
+        """Opaque conftest accessing intermediate.<alias> or importing intermediate with zero accesses fails closed."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / f"{module_name}.py"
+        changed_file.write_text(
+            data="def other_func() -> int:\n    return 1\n\ndef unrelated_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data=conftest_source, encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(
+            data="def test_sample(helper_fix: int) -> None:\n    assert helper_fix == 1\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures={"helper_fix"},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "helper_fix": Fixture(name="helper_fix", file_path=conftest_path, function_calls={"helper"}),
+        }
+        classification = SymbolClassification(modified_symbols={"unrelated_func"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={conftest_path: {intermediate_path}},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is True, (
+            f"opaque conftest accessing intermediate alias root or zero-access import must fail closed, "
+            f"got is_affected={is_affected}, matching_deps={matching_deps}"
+        )
+        assert matching_deps, "expected non-empty matching_deps on opaque conftest fail-closed path"
+
+    def test_conftest_pathway_bare_module_narrows_to_unaffected_intermediate_symbol(self, tmp_path: Path) -> None:
+        """Bare-module attribute extraction narrows a bare-importing intermediate when conftest only calls the unaffected helper."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=(
+                "from utilities import storage as storage_mod\n\n"
+                "def helper_safe() -> int:\n"
+                "    return storage_mod.other_func()\n\n"
+                "def helper_affected() -> int:\n"
+                "    return storage_mod.modified_func()\n"
+            ),
+            encoding="utf-8",
+        )
+
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="from intermediate import helper_safe, helper_affected\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(
+            data="def test_sample(safe_fix: int) -> None:\n    assert safe_fix == 2\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures={"safe_fix"},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "safe_fix": Fixture(name="safe_fix", file_path=conftest_path, function_calls={"helper_safe"}),
+            "affected_fix": Fixture(name="affected_fix", file_path=conftest_path, function_calls={"helper_affected"}),
+        }
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={conftest_path: {intermediate_path: {"helper_safe", "helper_affected"}}},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is False, (
+            f"test using only safe_fix (helper_safe) must not be selected when only helper_affected accesses "
+            f"modified_func, got is_affected={is_affected}, matching_deps={matching_deps}"
+        )
+        assert matching_deps == [], f"expected empty matching_deps, got {matching_deps}"
+
+    @pytest.mark.parametrize(
+        argnames=("intermediate_source", "used_fixture"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "CACHED = storage_mod.modified_func()\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                "unrelated_fix",
+                id="import-time-bare-attr-access",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.modified_func()\n"
+                ),
+                "helper_fix",
+                id="called-symbol-bare-alias-access",
+            ),
+            pytest.param(
+                ("import utilities.storage\n\ndef helper() -> int:\n    return utilities.storage.modified_func()\n"),
+                "helper_fix",
+                id="called-symbol-bare-dotted-access",
+            ),
+        ],
+    )
+    def test_conftest_pathway_bare_module_modified_attr_selects_test(
+        self,
+        tmp_path: Path,
+        intermediate_source: str,
+        used_fixture: str,
+    ) -> None:
+        """Bare-module attribute extraction positive safety: bare-module access to modified_func selects the test."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="from intermediate import helper\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(
+            data=f"def test_sample({used_fixture}: int) -> None:\n    assert {used_fixture}\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures={used_fixture},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "helper_fix": Fixture(name="helper_fix", file_path=conftest_path, function_calls={"helper"}),
+            "unrelated_fix": Fixture(name="unrelated_fix", file_path=conftest_path, function_calls=set()),
+        }
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={conftest_path: {intermediate_path: {"helper"}}},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is True, (
+            f"bare module accessing modified_func must select test, got is_affected={is_affected}, "
+            f"matching_deps={matching_deps}"
+        )
+        assert matching_deps, "expected non-empty matching_deps when modified_func is accessed"
+
+    @pytest.mark.parametrize(
+        argnames=("intermediate_source", "target_is_package_init"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def inspect_mod(target: object) -> object:\n"
+                    "    return target\n\n"
+                    "def helper() -> object:\n"
+                    "    return inspect_mod(storage_mod)\n"
+                ),
+                False,
+                id="alias-passed-as-function-arg",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    mod_ref = storage_mod\n"
+                    "    return mod_ref.other_func()\n"
+                ),
+                False,
+                id="alias-assigned-to-variable",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> object:\n"
+                    '    return getattr(storage_mod, "other_func")()\n'
+                ),
+                False,
+                id="alias-passed-to-getattr",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> object:\n"
+                    '    return storage_mod.__dict__["other_func"]\n'
+                ),
+                False,
+                id="alias-dynamic-dunder-dict",
+            ),
+            pytest.param(
+                "from utilities.storage import *\n\ndef helper() -> int:\n    return other_func()\n",
+                False,
+                id="star-import-remains-opaque",
+            ),
+            pytest.param(
+                "import utilities\n\ndef helper() -> int:\n    return utilities.other_func()\n",
+                True,
+                id="package-init-target-remains-opaque",
+            ),
+        ],
+    )
+    def test_conftest_pathway_bare_module_escape_fails_closed(
+        self,
+        tmp_path: Path,
+        intermediate_source: str,
+        target_is_package_init: bool,
+    ) -> None:
+        """Bare-module attribute extraction fail-closed safety: escaped bare alias, star import, or package __init__.py stays opaque."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        init_file = utilities_dir / "__init__.py"
+        storage_file = utilities_dir / "storage.py"
+        module_body = "def other_func() -> int:\n    return 1\n\ndef unrelated_func() -> int:\n    return 2\n"
+        init_file.write_text(data=module_body if target_is_package_init else "", encoding="utf-8")
+        storage_file.write_text(data=module_body, encoding="utf-8")
+        changed_file = init_file if target_is_package_init else storage_file
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(data="from intermediate import helper\n", encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.write_text(
+            data="def test_sample(helper_fix: int) -> None:\n    assert helper_fix\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={conftest_path, changed_file},
+            fixtures={"helper_fix"},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "helper_fix": Fixture(name="helper_fix", file_path=conftest_path, function_calls={"helper"}),
+        }
+        classification = SymbolClassification(modified_symbols={"unrelated_func"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={conftest_path: {intermediate_path: {"helper"}}},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+
+        assert is_affected is True, (
+            f"escaped/opaque bare module must fail closed and select test, got is_affected={is_affected}, "
+            f"matching_deps={matching_deps}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="intermediate_source",
+        argvalues=[
+            pytest.param(
+                (
+                    "from utilities.storage import modified_sym, other_sym\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return other_sym()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return modified_sym()\n"
+                ),
+                id="named-import-intermediate",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return storage_mod.other_sym()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return storage_mod.modified_sym()\n"
+                ),
+                id="bare-alias-import-intermediate",
+            ),
+            pytest.param(
+                (
+                    "import utilities.storage\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return utilities.storage.other_sym()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return utilities.storage.modified_sym()\n"
+                ),
+                id="bare-dotted-import-intermediate",
+            ),
+        ],
+    )
+    def test_transitive_test_dep_narrowing_skips_unaffected_helper(
+        self,
+        tmp_path: Path,
+        intermediate_source: str,
+    ) -> None:
+        """1-hop transitive test-file narrowing: test importing helper_a is not selected when only helper_b uses modified_sym."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_sym() -> int:\n    return 1\n\ndef other_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from intermediate import helper_a\n\ndef test_sample() -> None:\n    assert helper_a() == 2\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies={intermediate_path, changed_file},
+            test_file_dependencies={intermediate_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={intermediate_path: {"helper_a"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_sym"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+
+        assert impact_entry is None, (
+            f"test importing unaffected helper_a must not be selected when only helper_b uses modified_sym, "
+            f"got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("intermediate_source", "extra_hop_files", "direct_opaque_intermediate"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from utilities.storage import modified_sym, other_sym\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return modified_sym()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return other_sym()\n"
+                ),
+                None,
+                False,
+                id="named-import-helper-a-uses-modified",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return storage_mod.modified_sym()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return storage_mod.other_sym()\n"
+                ),
+                None,
+                False,
+                id="bare-import-helper-a-uses-modified",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "CACHED = storage_mod.modified_sym()\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return storage_mod.other_sym()\n"
+                ),
+                None,
+                False,
+                id="bare-import-time-uses-modified",
+            ),
+            pytest.param(
+                (
+                    "from hop_two import leaf_helper\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return 1\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return leaf_helper()\n"
+                ),
+                {
+                    "hop_two.py": "from hop_three import deep_helper\n\ndef leaf_helper() -> int:\n    return deep_helper()\n",
+                    "hop_three.py": "from utilities.storage import other_sym\n\ndef deep_helper() -> int:\n    return other_sym()\n",
+                },
+                False,
+                id="depth-3-transitive-fails-closed",
+            ),
+            pytest.param(
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper_a() -> object:\n"
+                    '    return getattr(storage_mod, "other_sym")()\n'
+                ),
+                None,
+                False,
+                id="opaque-escaped-hop-fails-closed",
+            ),
+            pytest.param(
+                (
+                    "from utilities.storage import modified_sym, other_sym\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return other_sym()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return modified_sym()\n"
+                ),
+                None,
+                True,
+                id="direct-opaque-test-import-fails-closed",
+            ),
+        ],
+    )
+    def test_transitive_test_dep_narrowing_selects_affected_or_fail_closed(
+        self,
+        tmp_path: Path,
+        intermediate_source: str,
+        extra_hop_files: dict[str, str] | None,
+        direct_opaque_intermediate: bool,
+    ) -> None:
+        """1-hop/2-hop transitive test-file narrowing safety: affected helper_a, import-time usage, depth >= 3, and opaque hops select test."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_sym() -> int:\n    return 1\n\ndef other_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        dependencies = {changed_file}
+        test_file_dependencies = {changed_file}
+        transitive_deps = {changed_file}
+        if extra_hop_files is not None:
+            for extra_filename, extra_source in extra_hop_files.items():
+                extra_hop_path = tmp_path / extra_filename
+                extra_hop_path.write_text(data=extra_source, encoding="utf-8")
+                dependencies.add(extra_hop_path)
+                test_file_dependencies.add(extra_hop_path)
+                transitive_deps.add(extra_hop_path)
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+        dependencies.add(intermediate_path)
+        test_file_dependencies.add(intermediate_path)
+
+        test_file = tmp_path / "tests" / "test_sample.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from intermediate import helper_a\n\ndef test_sample() -> None:\n    assert helper_a()\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id="tests/test_sample.py::test_sample",
+            dependencies=dependencies,
+            test_file_dependencies=test_file_dependencies,
+            transitive_test_file_dependencies=transitive_deps,
+            symbol_imports={} if direct_opaque_intermediate else {intermediate_path: {"helper_a"}},
+            direct_opaque_imports={intermediate_path} if direct_opaque_intermediate else set(),
+        )
+        classification = SymbolClassification(modified_symbols={"modified_sym"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+
+        assert impact_entry is not None, (
+            f"affected or fail-closed transitive dependency must select test, got impact_entry={impact_entry}"
+        )
+
+    def test_marker_analyzer_end_to_end_transitive_bare_module_narrowing(self, git_repo: Path) -> None:
+        """End-to-end MarkerTestAnalyzer narrows 1-hop bare-module transitive dependencies accurately."""
+        base_files = {
+            "utilities/__init__.py": "",
+            "utilities/storage.py": (
+                "def modified_sym() -> int:\n    return 1\n\ndef other_sym() -> int:\n    return 2\n"
+            ),
+            "utilities/helpers.py": (
+                "from utilities import storage as storage_mod\n\n"
+                "def helper_a() -> int:\n"
+                "    return storage_mod.other_sym()\n\n"
+                "def helper_b() -> int:\n"
+                "    return storage_mod.modified_sym()\n"
+            ),
+            "tests/test_unaffected.py": (
+                "from utilities.helpers import helper_a\n\ndef test_unaffected() -> None:\n    assert helper_a() == 2\n"
+            ),
+            "tests/test_affected.py": (
+                "from utilities.helpers import helper_b\n\ndef test_affected() -> None:\n    assert helper_b() == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "utilities/storage.py": (
+                    "def modified_sym() -> int:\n    return 99\n\ndef other_sym() -> int:\n    return 2\n"
+                ),
+            },
+            message="modify only modified_sym in utilities/storage.py",
+        )
+        changed_path = feature_paths["utilities/storage.py"].resolve()
+        unaffected_node_id = "tests/test_unaffected.py::test_unaffected"
+        affected_node_id = "tests/test_affected.py::test_affected"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            unaffected_node_id: MarkedTest(
+                file_path=base_paths["tests/test_unaffected.py"].resolve(),
+                test_name="test_unaffected",
+                node_id=unaffected_node_id,
+            ),
+            affected_node_id: MarkedTest(
+                file_path=base_paths["tests/test_affected.py"].resolve(),
+                test_name="test_affected",
+                node_id=affected_node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+
+        assert impact.should_run_tests is True, f"expected should_run_tests=True, got {impact}"
+        assert affected_node_ids == {affected_node_id}, (
+            f"expected only {affected_node_id} to be selected (and {unaffected_node_id} skipped), "
+            f"got {affected_node_ids}"
+        )
+
+    def test_bare_module_alias_reexport_bypass_fails_closed_for_test_and_conftest(self, tmp_path: Path) -> None:
+        """Importing a re-exported bare-module alias from intermediate fails closed in both test and conftest pathways."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=(
+                "from utilities import storage as storage_mod\n\n"
+                "def helper() -> int:\n"
+                "    return storage_mod.other_func()\n"
+            ),
+            encoding="utf-8",
+        )
+
+        test_file = tmp_path / "tests" / "test_reexport.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data=(
+                "from intermediate import storage_mod\n\n"
+                "def test_reexport() -> None:\n"
+                "    assert storage_mod.modified_func() == 1\n"
+            ),
+            encoding="utf-8",
+        )
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        test_marked = MarkedTest(
+            file_path=test_file,
+            test_name="test_reexport",
+            node_id="tests/test_reexport.py::test_reexport",
+            dependencies={intermediate_path, changed_file},
+            test_file_dependencies={intermediate_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={intermediate_path: {"storage_mod"}},
+        )
+        impact_entry = _check_test_impact(
+            node_id=test_marked.node_id,
+            marked_test=test_marked,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"test importing re-exported bare alias storage_mod must fail closed, got {impact_entry}"
+        )
+
+        conftest_path = tmp_path / "tests" / "conftest.py"
+        conftest_path.write_text(data="from intermediate import storage_mod\n", encoding="utf-8")
+        conftest_marked = MarkedTest(
+            file_path=test_file,
+            test_name="test_reexport",
+            node_id="tests/test_reexport.py::test_reexport",
+            dependencies={conftest_path, changed_file},
+            fixtures={"reexport_fix"},
+        )
+        fixtures_dict: dict[str, Fixture] = {
+            "reexport_fix": Fixture(name="reexport_fix", file_path=conftest_path, function_calls={"storage_mod"}),
+        }
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=conftest_marked,
+            conftest_symbol_imports={conftest_path: {intermediate_path: {"storage_mod"}}},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict=fixtures_dict,
+            repo_root=tmp_path,
+        )
+        assert is_affected is True, (
+            f"conftest importing re-exported bare alias storage_mod must fail closed, "
+            f"got is_affected={is_affected}, matching_deps={matching_deps}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="intermediate_source",
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "from utilities import storage as storage_mod\n\n"
+                    "TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    CACHED = storage_mod.modified_func()\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                id="rebound-top-level-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    if TYPE_CHECKING:\n"
+                    "        return storage_mod.modified_func()\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                id="nested-type-checking-inside-function",
+            ),
+        ],
+    )
+    def test_bare_module_unsafe_or_nested_type_checking_is_inspected(
+        self,
+        tmp_path: Path,
+        intermediate_source: str,
+    ) -> None:
+        """Rebound or nested if TYPE_CHECKING: accessing storage_mod.modified_func() is inspected and selects test."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_tc_bare.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from intermediate import helper\n\ndef test_tc_bare() -> None:\n    assert helper() == 2\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_tc_bare",
+            node_id="tests/test_tc_bare.py::test_tc_bare",
+            dependencies={intermediate_path, changed_file},
+            test_file_dependencies={intermediate_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={intermediate_path: {"helper"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"unsafe/nested if TYPE_CHECKING: accessing storage_mod.modified_func() must be inspected and select test, "
+            f"got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("package_dirs", "changed_rel_path", "intermediate_source"),
+        argvalues=[
+            pytest.param(
+                ["utilities"],
+                "utilities/storage.py",
+                (
+                    "import utilities\n"
+                    "from utilities import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                id="direct-ancestor-import-utilities",
+            ),
+            pytest.param(
+                ["pkg", "pkg/sub"],
+                "pkg/sub/storage.py",
+                (
+                    "from pkg import sub\n"
+                    "from pkg.sub import storage as storage_mod\n\n"
+                    "def helper() -> int:\n"
+                    "    return storage_mod.other_func()\n"
+                ),
+                id="from-pkg-import-sub-ancestor",
+            ),
+        ],
+    )
+    def test_bare_module_ancestor_package_import_fails_closed(
+        self,
+        tmp_path: Path,
+        package_dirs: list[str],
+        changed_rel_path: str,
+        intermediate_source: str,
+    ) -> None:
+        """Importing an ancestor package exposing changed_file fails closed and selects test."""
+        for package_dir in package_dirs:
+            dir_path = tmp_path / package_dir
+            dir_path.mkdir(parents=True, exist_ok=True)
+            (dir_path / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = tmp_path / changed_rel_path
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(data=intermediate_source, encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_ancestor.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from intermediate import helper\n\ndef test_ancestor() -> None:\n    assert helper() == 2\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_ancestor",
+            node_id="tests/test_ancestor.py::test_ancestor",
+            dependencies={intermediate_path, changed_file},
+            test_file_dependencies={intermediate_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={intermediate_path: {"helper"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"ancestor-package import exposing changed_file must fail closed and select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("helper_body", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "    utilities.artifactory.fetch()\n    return virt_util.other_func()\n",
+                False,
+                id="sibling-dotted-import-only-accesses-unrelated-virt-attr",
+            ),
+            pytest.param(
+                "    utilities.artifactory.fetch()\n    return utilities.virt.modified_func()\n",
+                True,
+                id="sibling-dotted-import-accesses-modified-via-implied-virt-chain",
+            ),
+        ],
+    )
+    def test_bare_module_unaliased_sibling_dotted_import_tracks_implied_chain(
+        self,
+        tmp_path: Path,
+        helper_body: str,
+        expect_selected: bool,
+    ) -> None:
+        """Unaliased sibling dotted import tracks implied utilities.virt chain safely without false negatives."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        (utilities_dir / "artifactory.py").write_text(data="def fetch() -> int:\n    return 0\n", encoding="utf-8")
+
+        changed_file = utilities_dir / "virt.py"
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=(
+                "import utilities.artifactory\n"
+                "import utilities.virt as virt_util\n\n"
+                "def helper() -> int:\n"
+                f"{helper_body}"
+            ),
+            encoding="utf-8",
+        )
+
+        test_file = tmp_path / "tests" / "test_sibling.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from intermediate import helper\n\ndef test_sibling() -> None:\n    assert helper()\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sibling",
+            node_id="tests/test_sibling.py::test_sibling",
+            dependencies={intermediate_path, changed_file},
+            test_file_dependencies={intermediate_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={intermediate_path: {"helper"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        if expect_selected:
+            assert impact_entry is not None, (
+                f"accessing utilities.virt.modified_func() via implied chain must select test, got {impact_entry}"
+            )
+        else:
+            assert impact_entry is None, (
+                f"unaliased sibling dotted import accessing only artifactory.fetch() and virt_util.other_func() "
+                f"must not select test, got {impact_entry}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames="dunder_expr",
+        argvalues=[
+            pytest.param("storage_mod.__getstate__()", id="dunder-getstate"),
+            pytest.param('storage_mod.__setattr__("other_func", None)', id="dunder-setattr"),
+            pytest.param("storage_mod.__reduce__()", id="dunder-reduce"),
+        ],
+    )
+    def test_bare_module_dunder_attribute_escape_fails_closed(
+        self,
+        tmp_path: Path,
+        dunder_expr: str,
+    ) -> None:
+        """Accessing dunder attributes on a bare-imported module fails closed and selects test."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        intermediate_path = tmp_path / "intermediate.py"
+        intermediate_path.write_text(
+            data=(
+                f"from utilities import storage as storage_mod\n\ndef helper() -> object:\n    return {dunder_expr}\n"
+            ),
+            encoding="utf-8",
+        )
+
+        test_file = tmp_path / "tests" / "test_dunder.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from intermediate import helper\n\ndef test_dunder() -> None:\n    assert helper() is not None\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_dunder",
+            node_id="tests/test_dunder.py::test_dunder",
+            dependencies={intermediate_path, changed_file},
+            test_file_dependencies={intermediate_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={intermediate_path: {"helper"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_func"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"dunder attribute access ({dunder_expr}) on bare module must fail closed and select test, "
+            f"got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("hop1_source", "hop2_source"),
+        argvalues=[
+            pytest.param(
+                "from hop_two import leaf_helper\n\ndef helper_a() -> int:\n    return leaf_helper()\n",
+                "from utilities.storage import other_sym\n\ndef leaf_helper() -> int:\n    return other_sym()\n",
+                id="hop2-named-import-only-unrelated-sym",
+            ),
+            pytest.param(
+                "from hop_two import leaf_helper\n\ndef helper_a() -> int:\n    return leaf_helper()\n",
+                (
+                    "from utilities import storage as storage_mod\n\n"
+                    "def leaf_helper() -> int:\n"
+                    "    return storage_mod.other_sym()\n"
+                ),
+                id="hop2-bare-module-only-unrelated-sym",
+            ),
+            pytest.param(
+                (
+                    "from hop_two import affected_leaf, safe_leaf\n\n"
+                    "def helper_a() -> int:\n"
+                    "    return safe_leaf()\n\n"
+                    "def helper_b() -> int:\n"
+                    "    return affected_leaf()\n"
+                ),
+                (
+                    "from utilities.storage import modified_sym, other_sym\n\n"
+                    "def safe_leaf() -> int:\n"
+                    "    return other_sym()\n\n"
+                    "def affected_leaf() -> int:\n"
+                    "    return modified_sym()\n"
+                ),
+                id="hop1-calls-only-unaffected-hop2-symbol",
+            ),
+        ],
+    )
+    def test_bounded_hop2_narrowing_skips_unaffected_paths(
+        self,
+        tmp_path: Path,
+        hop1_source: str,
+        hop2_source: str,
+    ) -> None:
+        """Bounded hop-2 narrowing skips test when hop2 uses only unrelated symbols or hop1 calls an unaffected hop2 symbol."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_sym() -> int:\n    return 1\n\ndef other_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        hop2_path = tmp_path / "hop_two.py"
+        hop2_path.write_text(data=hop2_source, encoding="utf-8")
+
+        hop1_path = tmp_path / "hop_one.py"
+        hop1_path.write_text(data=hop1_source, encoding="utf-8")
+
+        test_file = tmp_path / "tests" / "test_hop2_clean.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from hop_one import helper_a\n\ndef test_hop2_clean() -> None:\n    assert helper_a() == 2\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_hop2_clean",
+            node_id="tests/test_hop2_clean.py::test_hop2_clean",
+            dependencies={hop1_path, hop2_path, changed_file},
+            test_file_dependencies={hop1_path, hop2_path, changed_file},
+            transitive_test_file_dependencies={hop2_path, changed_file},
+            symbol_imports={hop1_path: {"helper_a"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_sym"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is None, f"unaffected hop-2 transitive path must not select test, got {impact_entry}"
+
+    @pytest.mark.parametrize(
+        argnames=("hop1_source", "hop2_source", "hop3_source"),
+        argvalues=[
+            pytest.param(
+                "from hop_two import safe_leaf\n\ndef helper_a() -> int:\n    return safe_leaf()\n",
+                (
+                    "from utilities.storage import modified_sym, other_sym\n\n"
+                    "CACHED = modified_sym()\n\n"
+                    "def safe_leaf() -> int:\n"
+                    "    return other_sym()\n"
+                ),
+                None,
+                id="hop2-import-time-modified-access",
+            ),
+            pytest.param(
+                "from hop_two import affected_leaf\n\ndef helper_a() -> int:\n    return affected_leaf()\n",
+                (
+                    "from utilities.storage import modified_sym\n\n"
+                    "def affected_leaf() -> int:\n"
+                    "    return modified_sym()\n"
+                ),
+                None,
+                id="hop2-affected-symbol-called-by-hop1",
+            ),
+            pytest.param(
+                "from hop_two import mid_helper\n\ndef helper_a() -> int:\n    return mid_helper()\n",
+                "from hop_three import leaf_helper\n\ndef mid_helper() -> int:\n    return leaf_helper()\n",
+                "from utilities.storage import other_sym\n\ndef leaf_helper() -> int:\n    return other_sym()\n",
+                id="depth-3-reachability-fails-closed",
+            ),
+        ],
+    )
+    def test_bounded_hop2_narrowing_selects_affected_and_depth3_fails_closed(
+        self,
+        tmp_path: Path,
+        hop1_source: str,
+        hop2_source: str,
+        hop3_source: str | None,
+    ) -> None:
+        """Hop-2 import-time or called modified access and depth >= 3 reachability select the test."""
+        utilities_dir = tmp_path / "utilities"
+        utilities_dir.mkdir(parents=True, exist_ok=True)
+        (utilities_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = utilities_dir / "storage.py"
+        changed_file.write_text(
+            data="def modified_sym() -> int:\n    return 1\n\ndef other_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        dependencies = {changed_file}
+        test_file_dependencies = {changed_file}
+        transitive_deps = {changed_file}
+
+        if hop3_source is not None:
+            hop3_path = tmp_path / "hop_three.py"
+            hop3_path.write_text(data=hop3_source, encoding="utf-8")
+            dependencies.add(hop3_path)
+            test_file_dependencies.add(hop3_path)
+            transitive_deps.add(hop3_path)
+
+        hop2_path = tmp_path / "hop_two.py"
+        hop2_path.write_text(data=hop2_source, encoding="utf-8")
+        dependencies.add(hop2_path)
+        test_file_dependencies.add(hop2_path)
+        transitive_deps.add(hop2_path)
+
+        hop1_path = tmp_path / "hop_one.py"
+        hop1_path.write_text(data=hop1_source, encoding="utf-8")
+        dependencies.add(hop1_path)
+        test_file_dependencies.add(hop1_path)
+
+        test_file = tmp_path / "tests" / "test_hop2_affected.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from hop_one import helper_a\n\ndef test_hop2_affected() -> None:\n    assert helper_a()\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_hop2_affected",
+            node_id="tests/test_hop2_affected.py::test_hop2_affected",
+            dependencies=dependencies,
+            test_file_dependencies=test_file_dependencies,
+            transitive_test_file_dependencies=transitive_deps,
+            symbol_imports={hop1_path: {"helper_a"}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_sym"}, new_symbols=set())
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"affected hop-2 path or depth >= 3 reachability must select test, got {impact_entry}"
+        )
+
+    def test_conftest_closure_separation_checks_independent_conftest_pathway(self, git_repo: Path) -> None:
+        """Clearing a test's own transitive path still evaluates an independent conftest_dependencies pathway."""
+        base_files = {
+            "utilities/__init__.py": "",
+            "utilities/storage.py": (
+                "def modified_sym() -> int:\n    return 1\n\ndef other_sym() -> int:\n    return 2\n"
+            ),
+            "utilities/helpers.py": (
+                "from utilities.storage import other_sym\n\ndef safe_helper() -> int:\n    return other_sym()\n"
+            ),
+            "utilities/unrelated.py": "def ping() -> int:\n    return 0\n",
+            "tests/with_affected_conftest/conftest.py": (
+                "import pytest\n"
+                "from utilities.storage import modified_sym\n\n"
+                "@pytest.fixture\n"
+                "def affected_fix() -> int:\n"
+                "    return modified_sym()\n"
+            ),
+            "tests/with_affected_conftest/test_conftest_hit.py": (
+                "from utilities.helpers import safe_helper\n\n"
+                "def test_conftest_hit(affected_fix: int) -> None:\n"
+                "    assert safe_helper() == 2 and affected_fix == 1\n"
+            ),
+            "tests/with_clean_conftest/conftest.py": (
+                "import pytest\n"
+                "from utilities.unrelated import ping\n\n"
+                "@pytest.fixture\n"
+                "def unrelated_fix() -> int:\n"
+                "    return ping()\n"
+            ),
+            "tests/with_clean_conftest/test_conftest_miss.py": (
+                "from utilities.helpers import safe_helper\n\n"
+                "def test_conftest_miss(unrelated_fix: int) -> None:\n"
+                "    assert safe_helper() == 2 and unrelated_fix == 0\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "utilities/storage.py": (
+                    "def modified_sym() -> int:\n    return 99\n\ndef other_sym() -> int:\n    return 2\n"
+                ),
+            },
+            message="modify modified_sym in utilities/storage.py",
+        )
+        changed_path = feature_paths["utilities/storage.py"].resolve()
+        unrelated_path = base_paths["utilities/unrelated.py"].resolve()
+        hit_node_id = "tests/with_affected_conftest/test_conftest_hit.py::test_conftest_hit"
+        miss_node_id = "tests/with_clean_conftest/test_conftest_miss.py::test_conftest_miss"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            hit_node_id: MarkedTest(
+                file_path=base_paths["tests/with_affected_conftest/test_conftest_hit.py"].resolve(),
+                test_name="test_conftest_hit",
+                node_id=hit_node_id,
+            ),
+            miss_node_id: MarkedTest(
+                file_path=base_paths["tests/with_clean_conftest/test_conftest_miss.py"].resolve(),
+                test_name="test_conftest_miss",
+                node_id=miss_node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        assert changed_path in analyzer.marked_tests[hit_node_id].conftest_dependencies, (
+            f"expected {changed_path} in hit test conftest_dependencies, "
+            f"got {analyzer.marked_tests[hit_node_id].conftest_dependencies}"
+        )
+        assert changed_path not in analyzer.marked_tests[miss_node_id].conftest_dependencies, (
+            f"expected {changed_path} excluded from miss test conftest_dependencies, "
+            f"got {analyzer.marked_tests[miss_node_id].conftest_dependencies}"
+        )
+        assert unrelated_path in analyzer.marked_tests[miss_node_id].conftest_dependencies, (
+            f"expected {unrelated_path} in miss test conftest_dependencies, "
+            f"got {analyzer.marked_tests[miss_node_id].conftest_dependencies}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+
+        assert impact.should_run_tests is True, f"expected should_run_tests=True, got {impact}"
+        assert affected_node_ids == {hit_node_id}, (
+            f"expected only {hit_node_id} selected via independent conftest pathway (and {miss_node_id} skipped), "
+            f"got {affected_node_ids}"
+        )
+
+
+class TestRound2SoundnessRegressions:
+    """Regression tests for Round-2 soundness fixes across hop-2 closure, ancestor access, and TYPE_CHECKING."""
+
+    def test_conftest_dependencies_captures_hop2_closure_and_selects_test(self, git_repo: Path) -> None:
+        """conftest -> inter -> hop2 -> changed is captured in conftest_dependencies and selects the test."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": ("def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 2\n"),
+            "pkg/hop2.py": ("from pkg.changed import modified_fn\n\ndef hop2_fn() -> int:\n    return modified_fn()\n"),
+            "pkg/inter.py": ("from pkg.hop2 import hop2_fn\n\ndef inter_fn() -> int:\n    return hop2_fn()\n"),
+            "tests/hop2_closure/conftest.py": (
+                "import pytest\n"
+                "from pkg.inter import inter_fn\n\n"
+                "@pytest.fixture\n"
+                "def hop2_fix() -> int:\n"
+                "    return inter_fn()\n"
+            ),
+            "tests/hop2_closure/test_hop2_closure.py": (
+                "from pkg.changed import unrelated_fn\n\n"
+                "def test_hop2_closure(hop2_fix: int) -> None:\n"
+                "    assert unrelated_fn() == 2 and hop2_fix == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def modified_fn() -> int:\n    return 99\n\ndef unrelated_fn() -> int:\n    return 2\n"
+                ),
+            },
+            message="modify modified_fn in pkg/changed.py",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        node_id = "tests/hop2_closure/test_hop2_closure.py::test_hop2_closure"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/hop2_closure/test_hop2_closure.py"].resolve(),
+                test_name="test_hop2_closure",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        assert changed_path in marked_test.conftest_dependencies, (
+            f"expected {changed_path} captured in conftest_dependencies via hop-2 closure, "
+            f"got {marked_test.conftest_dependencies}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        affected_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert impact.should_run_tests is True, f"expected should_run_tests=True, got {impact}"
+        assert affected_node_ids == {node_id}, (
+            f"expected {node_id} selected via conftest hop-2 closure despite test importing unrelated_fn, "
+            f"got {affected_node_ids}"
+        )
+
+    def test_evaluate_hop2_candidates_depth3_fails_closed_and_selects_test(self, tmp_path: Path) -> None:
+        """caller -> inter -> hop2 -> hop3 -> changed fails closed in _evaluate_hop2_candidates and selects test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef other_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        hop3_path = pkg_dir / "hop3.py"
+        hop3_path.write_text(
+            data="from pkg.changed import modified_fn\n\ndef leaf_fn() -> int:\n    return modified_fn()\n",
+            encoding="utf-8",
+        )
+        hop2_path = pkg_dir / "hop2.py"
+        hop2_path.write_text(
+            data="from pkg.hop3 import leaf_fn\n\ndef mid_fn() -> int:\n    return leaf_fn()\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data=(
+                "from pkg.changed import other_fn\n"
+                "from pkg.hop2 import mid_fn\n\n"
+                "def safe_fn() -> int:\n"
+                "    return other_fn()\n\n"
+                "def deep_fn() -> int:\n"
+                "    return mid_fn()\n"
+            ),
+            encoding="utf-8",
+        )
+        test_file = tmp_path / "tests" / "test_depth3.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data="from pkg.inter import safe_fn\n\ndef test_depth3() -> None:\n    assert safe_fn() == 2\n",
+            encoding="utf-8",
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        hop2_result = _evaluate_hop2_candidates(
+            caller_path=test_file,
+            caller_imported_syms={"safe_fn"},
+            intermediate_path=inter_path,
+            intermediate_syms={changed_file: {"other_fn"}, hop2_path: {"mid_fn"}},
+            intermediate_opaque_deps=set(),
+            changed_file=changed_file,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert hop2_result.found_path is True, f"expected depth-3 path detected, got {hop2_result}"
+        assert hop2_result.fail_closed is True, f"expected depth-3 path to fail closed, got {hop2_result}"
+        assert hop2_result.fail_reason is not None and "depth > 2" in hop2_result.fail_reason, (
+            f"expected depth > 2 fail_reason, got {hop2_result.fail_reason}"
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_depth3",
+            node_id="tests/test_depth3.py::test_depth3",
+            dependencies={inter_path, hop2_path, hop3_path, changed_file},
+            test_file_dependencies={inter_path, hop2_path, hop3_path, changed_file},
+            transitive_test_file_dependencies={hop2_path, hop3_path, changed_file},
+            symbol_imports={inter_path: {"safe_fn"}},
+        )
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"depth-3 reachability via inter -> hop2 -> hop3 -> changed must select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("inter_source", "imported_symbol", "expected_import_clean"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "from pkg.changed import modified_fn, safe_fn\n\n"
+                    "TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    modified_fn()\n\n"
+                    "def clean_helper() -> int:\n"
+                    "    return safe_fn()\n"
+                ),
+                "clean_helper",
+                False,
+                id="top-level-unsafe-type-checking-executes-modified-fn",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "from pkg.changed import modified_fn, safe_fn\n\n"
+                    "def nested_tc_helper() -> int:\n"
+                    "    if TYPE_CHECKING:\n"
+                    "        return modified_fn()\n"
+                    "    return safe_fn()\n"
+                ),
+                "nested_tc_helper",
+                True,
+                id="nested-type-checking-inside-function-calls-modified-fn",
+            ),
+        ],
+    )
+    def test_intermediate_narrowing_does_not_skip_unsafe_or_nested_type_checking(
+        self,
+        tmp_path: Path,
+        inter_source: str,
+        imported_symbol: str,
+        expected_import_clean: bool,
+    ) -> None:
+        """Unsafe top-level and nested if TYPE_CHECKING: blocks calling modified_fn are not skipped and select test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(data=inter_source, encoding="utf-8")
+
+        parsed_inter = ast.parse(source=inter_source, filename=str(inter_path))
+        runtime_call_names = {
+            node.func.id
+            for node in _iter_runtime_ast_nodes(node=parsed_inter)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        assert "modified_fn" in runtime_call_names, (
+            f"_iter_runtime_ast_nodes must include calls inside if TYPE_CHECKING: blocks, got {runtime_call_names}"
+        )
+
+        import_time_clean, proven_safe_names = _analyze_intermediate_narrowing(
+            intermediate_path=inter_path,
+            changed_file=changed_file,
+            overlapping={"modified_fn"},
+            repo_root=tmp_path,
+        )
+        assert import_time_clean is expected_import_clean, (
+            f"expected import_time_clean={expected_import_clean}, got {import_time_clean}"
+        )
+        assert imported_symbol not in proven_safe_names, (
+            f"expected {imported_symbol} excluded from proven_safe_names, got {proven_safe_names}"
+        )
+
+        test_file = tmp_path / "tests" / "test_inter_tc.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data=f"from pkg.inter import {imported_symbol}\n\ndef test_inter_tc() -> None:\n    assert {imported_symbol}()\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_inter_tc",
+            node_id="tests/test_inter_tc.py::test_inter_tc",
+            dependencies={inter_path, changed_file},
+            test_file_dependencies={inter_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={inter_path: {imported_symbol}},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"unsafe/nested if TYPE_CHECKING: calling modified_fn must select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("target_rel_path", "caller_body", "expected_chain"),
+        argvalues=[
+            pytest.param(
+                "pkg/sub/changed.py",
+                (
+                    "import pkg.other\n\n"
+                    "def helper() -> int:\n"
+                    "    first = pkg.other.other_fn()\n"
+                    "    sub = pkg.sub\n"
+                    "    return first + sub.changed.modified_fn()\n"
+                ),
+                ("pkg", "sub"),
+                id="strict-prefix-subpackage-alias-escape",
+            ),
+            pytest.param(
+                "pkg/sub/__init__.py",
+                (
+                    "import pkg.other\n\n"
+                    "def helper() -> int:\n"
+                    "    first = pkg.other.other_fn()\n"
+                    "    return first + pkg.sub.modified_fn()\n"
+                ),
+                ("pkg", "sub", "modified_fn"),
+                id="init-py-package-target-sibling-access",
+            ),
+        ],
+    )
+    def test_has_sibling_ancestor_access_strict_prefix_and_init_targets_fail_closed(
+        self,
+        tmp_path: Path,
+        target_rel_path: str,
+        caller_body: str,
+        expected_chain: tuple[str, ...],
+    ) -> None:
+        """_has_sibling_ancestor_access fails closed on strict subpackage prefixes and __init__.py targets."""
+        sub_dir = tmp_path / "pkg" / "sub"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "pkg" / "__init__.py").write_text(data="", encoding="utf-8")
+        sub_init = sub_dir / "__init__.py"
+        sub_init.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        sub_changed = sub_dir / "changed.py"
+        sub_changed.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        other_path = tmp_path / "pkg" / "other.py"
+        other_path.write_text(data="def other_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        caller_path = tmp_path / "caller.py"
+        caller_path.write_text(data=caller_body, encoding="utf-8")
+
+        target_file = tmp_path / target_rel_path
+        resolved_access = _resolve_intermediate_accessed_symbols(
+            intermediate_path=caller_path,
+            changed_file=other_path,
+            repo_root=tmp_path,
+        )
+        assert resolved_access is not None, "expected clean bare-module access on pkg.other with sibling chain recorded"
+        assert expected_chain in resolved_access.sibling_attr_chains, (
+            f"expected {expected_chain} in sibling_attr_chains, got {resolved_access.sibling_attr_chains}"
+        )
+        assert (
+            _has_sibling_ancestor_access(
+                resolved_access=resolved_access,
+                target_file=target_file,
+                repo_root=tmp_path,
+            )
+            is True
+        ), f"expected _has_sibling_ancestor_access=True for target {target_rel_path}"
+
+        unrelated_access = _ResolvedIntermediateAccess(
+            accessed_symbols=frozenset({"other_fn"}),
+            alias_root_names=frozenset({"pkg"}),
+            sibling_attr_chains=frozenset({("pkg", "unrelated", "ping")}),
+        )
+        assert (
+            _has_sibling_ancestor_access(
+                resolved_access=unrelated_access,
+                target_file=target_file,
+                repo_root=tmp_path,
+            )
+            is False
+        ), f"unrelated sibling chain must not match {target_rel_path}"
+
+        inter_import = (
+            "from pkg.sub import safe_sym"
+            if target_rel_path.endswith("__init__.py")
+            else ("from pkg.sub.changed import safe_sym")
+        )
+        inter_path = tmp_path / "pkg" / "inter.py"
+        inter_path.write_text(
+            data=f"{inter_import}\n\ndef safe_fn() -> int:\n    return safe_sym()\n",
+            encoding="utf-8",
+        )
+        test_file = tmp_path / "tests" / "test_sibling_prefix.py"
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data=f"{caller_body}\nfrom pkg.inter import safe_fn\n\ndef test_sibling() -> None:\n    assert safe_fn() + helper()\n",
+            encoding="utf-8",
+        )
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sibling",
+            node_id="tests/test_sibling_prefix.py::test_sibling",
+            dependencies={other_path, inter_path, target_file},
+            test_file_dependencies={other_path, inter_path, target_file},
+            transitive_test_file_dependencies={target_file},
+            symbol_imports={inter_path: {"safe_fn"}},
+            direct_opaque_imports={other_path},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={target_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={target_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"strict-prefix or __init__.py ancestor access must fail closed and select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="caller_role",
+        argvalues=[
+            pytest.param("test", id="test-file-caller"),
+            pytest.param("conftest", id="conftest-caller"),
+            pytest.param("hop2-intermediate", id="hop2-intermediate-caller"),
+        ],
+    )
+    def test_unrelated_sibling_ancestor_package_access_fails_closed_for_all_caller_roles(
+        self,
+        tmp_path: Path,
+        caller_role: str,
+    ) -> None:
+        """Importing unrelated pkg.other and accessing pkg.changed.modified_fn fails closed for test, conftest, and hop-2 callers."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_sym() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        other_path = pkg_dir / "other.py"
+        other_path.write_text(data="def other_fn() -> int:\n    return 10\n", encoding="utf-8")
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+
+        if caller_role == "test":
+            inter_path = pkg_dir / "inter.py"
+            inter_path.write_text(
+                data="from pkg.changed import safe_sym\n\ndef safe_fn() -> int:\n    return safe_sym()\n",
+                encoding="utf-8",
+            )
+            test_file = tests_dir / "test_ancestor_access.py"
+            test_file.write_text(
+                data=(
+                    "import pkg.other\n"
+                    "from pkg.inter import safe_fn\n\n"
+                    "def test_ancestor_access() -> None:\n"
+                    "    assert pkg.other.other_fn() == 10\n"
+                    "    assert safe_fn() == 2\n"
+                    "    assert pkg.changed.modified_fn() == 1\n"
+                ),
+                encoding="utf-8",
+            )
+            assert (
+                _caller_has_unsafe_ancestor_access(
+                    caller_path=test_file,
+                    caller_opaque_deps={other_path},
+                    changed_file=changed_file,
+                    repo_root=tmp_path,
+                )
+                is True
+            ), "expected _caller_has_unsafe_ancestor_access=True for test caller"
+
+            marked_test = MarkedTest(
+                file_path=test_file,
+                test_name="test_ancestor_access",
+                node_id="tests/test_ancestor_access.py::test_ancestor_access",
+                dependencies={other_path, inter_path, changed_file},
+                test_file_dependencies={other_path, inter_path, changed_file},
+                transitive_test_file_dependencies={changed_file},
+                symbol_imports={inter_path: {"safe_fn"}},
+                direct_opaque_imports={other_path},
+            )
+            impact_entry = _check_test_impact(
+                node_id=marked_test.node_id,
+                marked_test=marked_test,
+                changed_set={changed_file},
+                repo_root=tmp_path,
+                fixtures_dict={},
+                base_branch="main",
+                github_pr_info=None,
+                modified_symbols_cache={changed_file: classification},
+                conftest_symbol_imports={},
+                conftest_opaque_deps={},
+            )
+        elif caller_role == "conftest":
+            inter_path = pkg_dir / "inter.py"
+            inter_path.write_text(
+                data="from pkg.changed import safe_sym\n\ndef safe_fn() -> int:\n    return safe_sym()\n",
+                encoding="utf-8",
+            )
+            conftest_path = tests_dir / "conftest.py"
+            conftest_path.write_text(
+                data=(
+                    "import pytest\n"
+                    "import pkg.other\n"
+                    "from pkg.inter import safe_fn\n\n"
+                    "@pytest.fixture\n"
+                    "def ancestor_fix() -> int:\n"
+                    "    first = pkg.other.other_fn()\n"
+                    "    second = safe_fn()\n"
+                    "    return first + second + pkg.changed.modified_fn()\n"
+                ),
+                encoding="utf-8",
+            )
+            assert (
+                _caller_has_unsafe_ancestor_access(
+                    caller_path=conftest_path,
+                    caller_opaque_deps={other_path},
+                    changed_file=changed_file,
+                    repo_root=tmp_path,
+                )
+                is True
+            ), "expected _caller_has_unsafe_ancestor_access=True for conftest caller"
+
+            test_file = tests_dir / "test_conftest_ancestor.py"
+            test_file.write_text(
+                data="def test_conftest_ancestor(ancestor_fix: int) -> None:\n    assert ancestor_fix > 0\n",
+                encoding="utf-8",
+            )
+            marked_test = MarkedTest(
+                file_path=test_file,
+                test_name="test_conftest_ancestor",
+                node_id="tests/test_conftest_ancestor.py::test_conftest_ancestor",
+                dependencies={conftest_path, other_path, inter_path, changed_file},
+                test_file_dependencies={test_file},
+                conftest_dependencies=frozenset({conftest_path, other_path, inter_path, changed_file}),
+                fixtures={"ancestor_fix"},
+            )
+            impact_entry = _check_test_impact(
+                node_id=marked_test.node_id,
+                marked_test=marked_test,
+                changed_set={changed_file},
+                repo_root=tmp_path,
+                fixtures_dict={
+                    "ancestor_fix": Fixture(
+                        name="ancestor_fix",
+                        file_path=conftest_path,
+                        function_calls={"other_fn", "safe_fn"},
+                    ),
+                },
+                base_branch="main",
+                github_pr_info=None,
+                modified_symbols_cache={changed_file: classification},
+                conftest_symbol_imports={conftest_path: {inter_path: {"safe_fn"}}},
+                conftest_opaque_deps={conftest_path: {other_path}},
+            )
+        else:
+            hop2_path = pkg_dir / "hop2.py"
+            hop2_path.write_text(
+                data="from pkg.changed import safe_sym\n\ndef hop2_safe() -> int:\n    return safe_sym()\n",
+                encoding="utf-8",
+            )
+            inter_path = pkg_dir / "inter.py"
+            inter_path.write_text(
+                data=(
+                    "import pkg.other\n"
+                    "from pkg.hop2 import hop2_safe\n\n"
+                    "def safe_fn() -> int:\n"
+                    "    first = pkg.other.other_fn()\n"
+                    "    second = pkg.changed.modified_fn()\n"
+                    "    return first + second + hop2_safe()\n"
+                ),
+                encoding="utf-8",
+            )
+            assert (
+                _caller_has_unsafe_ancestor_access(
+                    caller_path=inter_path,
+                    caller_opaque_deps={other_path},
+                    changed_file=changed_file,
+                    repo_root=tmp_path,
+                )
+                is True
+            ), "expected _caller_has_unsafe_ancestor_access=True for hop-2 intermediate caller"
+
+            test_file = tests_dir / "test_inter_ancestor.py"
+            test_file.write_text(
+                data="from pkg.inter import safe_fn\n\ndef test_inter_ancestor() -> None:\n    assert safe_fn() > 0\n",
+                encoding="utf-8",
+            )
+            marked_test = MarkedTest(
+                file_path=test_file,
+                test_name="test_inter_ancestor",
+                node_id="tests/test_inter_ancestor.py::test_inter_ancestor",
+                dependencies={inter_path, other_path, hop2_path, changed_file},
+                test_file_dependencies={inter_path, other_path, hop2_path, changed_file},
+                transitive_test_file_dependencies={other_path, hop2_path, changed_file},
+                symbol_imports={inter_path: {"safe_fn"}},
+            )
+            impact_entry = _check_test_impact(
+                node_id=marked_test.node_id,
+                marked_test=marked_test,
+                changed_set={changed_file},
+                repo_root=tmp_path,
+                fixtures_dict={},
+                base_branch="main",
+                github_pr_info=None,
+                modified_symbols_cache={changed_file: classification},
+                conftest_symbol_imports={},
+                conftest_opaque_deps={},
+            )
+
+        assert impact_entry is not None, (
+            f"unrelated sibling ancestor-package access for {caller_role} caller must select test, got {impact_entry}"
+        )
+
+    def test_symbol_imported_conftest_hop2_import_time_execution_selects_fixtureless_test(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """conftest module-level CONFIG = build_config() -> hop2 -> modified_fn selects test using no fixtures."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": ("def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 2\n"),
+            "pkg/hop2.py": (
+                "from pkg.changed import modified_fn\n\ndef compute_config() -> int:\n    return modified_fn()\n"
+            ),
+            "pkg/inter.py": (
+                "from pkg.hop2 import compute_config\n\ndef build_config() -> int:\n    return compute_config()\n"
+            ),
+            "tests/conftest_import_time/conftest.py": (
+                "from pkg.inter import build_config\n\nCONFIG = build_config()\n"
+            ),
+            "tests/conftest_import_time/test_fixtureless.py": ("def test_fixtureless() -> None:\n    assert True\n"),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def modified_fn() -> int:\n    return 42\n\ndef unrelated_fn() -> int:\n    return 2\n"
+                ),
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        node_id = "tests/conftest_import_time/test_fixtureless.py::test_fixtureless"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/conftest_import_time/test_fixtureless.py"].resolve(),
+                test_name="test_fixtureless",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        assert analyzer.marked_tests[node_id].fixtures == set(), (
+            f"test should use no fixtures, got {analyzer.marked_tests[node_id].fixtures}"
+        )
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is True, f"expected should_run_tests=True, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+            f"expected {node_id} selected via conftest import-time hop-2 execution, got {impact.affected_tests}"
+        )
+        assert any("import-time hop-2" in dep for dep in impact.affected_tests[0]["dependencies"]), (
+            f"expected import-time hop-2 dependency reason, got {impact.affected_tests[0]['dependencies']}"
+        )
+
+    def test_typing_mutation_before_from_typing_import_type_checking_is_not_inert(
+        self,
+        git_repo: Path,
+        tmp_path: Path,
+    ) -> None:
+        """import typing; typing.TYPE_CHECKING = True; from typing import TYPE_CHECKING; if TYPE_CHECKING: run() is not inert."""
+        base_source = (
+            "import typing\n\n"
+            "typing.TYPE_CHECKING = True\n"
+            "from typing import TYPE_CHECKING\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
+            "def helper() -> int:\n"
+            "    return 2\n"
+        )
+        updated_source = (
+            "import typing\n\n"
+            "typing.TYPE_CHECKING = True\n"
+            "from typing import TYPE_CHECKING\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n"
+            "    run()\n\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
+            "def helper() -> int:\n"
+            "    return 2\n"
+        )
+        parsed_base = ast.parse(source=base_source)
+        assert _safe_type_checking_stmt_indices(body=parsed_base.body) == set(), (
+            "mutating typing.TYPE_CHECKING before from typing import TYPE_CHECKING must not mark guard inert"
+        )
+        assert len(_unsafe_type_checking_guard_dumps(module=parsed_base)) == 1, (
+            "mutated typing.TYPE_CHECKING guard must appear in _unsafe_type_checking_guard_dumps"
+        )
+
+        commit_repo_files(repo_path=git_repo, files={"mutated_typing.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"mutated_typing.py": updated_source},
+            message="edit block after typing.TYPE_CHECKING mutation",
+        )
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["mutated_typing.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is None, (
+            f"editing unsafe if TYPE_CHECKING: block after typing mutation must fail closed (None), got {classification}"
+        )
+
+        pkg_dir = tmp_path / "mut_pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def run() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data=(
+                "import typing\n\n"
+                "typing.TYPE_CHECKING = True\n"
+                "from typing import TYPE_CHECKING\n"
+                "from mut_pkg.changed import run, safe_fn\n\n"
+                "if TYPE_CHECKING:\n"
+                "    run()\n\n"
+                "def clean_helper() -> int:\n"
+                "    return safe_fn()\n"
+            ),
+            encoding="utf-8",
+        )
+        import_time_clean, proven_safe_names = _analyze_intermediate_narrowing(
+            intermediate_path=inter_path,
+            changed_file=changed_file,
+            overlapping={"run"},
+            repo_root=tmp_path,
+        )
+        assert import_time_clean is False, (
+            "intermediate mutating typing.TYPE_CHECKING before from typing import TYPE_CHECKING must fail import-time safety"
+        )
+        assert proven_safe_names == frozenset(), f"expected empty proven_safe_names, got {proven_safe_names}"
+
+    def test_unsafe_type_checking_guard_dumps_flip_falls_back_to_file_level(self, git_repo: Path) -> None:
+        """Flipping TYPE_CHECKING = True makes _extract_modified_symbols return None and triggers file-level fallback."""
+        old_utils = (
+            "from typing import TYPE_CHECKING\n\n"
+            "if TYPE_CHECKING:\n"
+            "    SIDE_EFFECT = 1\n\n"
+            "def helper() -> int:\n"
+            "    return 1\n"
+        )
+        new_utils = (
+            "from typing import TYPE_CHECKING\n\n"
+            "TYPE_CHECKING = True\n\n"
+            "if TYPE_CHECKING:\n"
+            "    SIDE_EFFECT = 1\n\n"
+            "def helper() -> int:\n"
+            "    return 1\n"
+        )
+        assert _unsafe_type_checking_guard_dumps(module=ast.parse(source=old_utils)) == [], (
+            "safe TYPE_CHECKING guard should have no unsafe guard dumps"
+        )
+        assert len(_unsafe_type_checking_guard_dumps(module=ast.parse(source=new_utils))) == 1, (
+            "rebound TYPE_CHECKING guard should appear in _unsafe_type_checking_guard_dumps"
+        )
+
+        analyzer, utils_path = build_analyzer_in_git_repo(
+            git_repo=git_repo,
+            old_utils_source=old_utils,
+            new_utils_source=new_utils,
+            test_source="from utils import helper\n\ndef test_helper() -> None:\n    assert helper() == 1\n",
+            analyzer_cls=MarkerTestAnalyzer,
+            marked_test_cls=MarkedTest,
+            imported_symbols={"helper"},
+        )
+        classification = _extract_modified_symbols(
+            file_path=utils_path.resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is None, f"expected None on TYPE_CHECKING guard safety flip, got {classification}"
+
+        impact = analyzer.analyze_impact(changed_files=[utils_path.resolve()])
+        assert impact.should_run_tests is True, f"expected conservative file-level fallback selection, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {"tests/test_sample.py::test_helper"}, (
+            f"expected test selected via conservative file-level fallback, got {impact.affected_tests}"
+        )
+
+
+class TestRound3SoundnessRegressions:
+    """Regression tests for Round-3 soundness fixes across ancestor access, depth-3 aliases, conftest import-time, and TYPE_CHECKING."""
+
+    @pytest.mark.parametrize(
+        argnames="ancestor_import",
+        argvalues=[
+            pytest.param("import pkg", id="import-ancestor-pkg"),
+            pytest.param("import pkg.other", id="import-sibling-submodule"),
+        ],
+    )
+    def test_direct_symbol_pathway_test_file_ancestor_package_access_selects_test(
+        self,
+        git_repo: Path,
+        ancestor_import: str,
+    ) -> None:
+        """Test file with non-overlapping direct symbol import plus ancestor/sibling import calling pkg.changed.modified_fn selects test."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": ("def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n"),
+            "pkg/other.py": "def other_fn() -> int:\n    return 10\n",
+            "tests/test_direct_symbol_ancestor.py": (
+                f"from pkg.changed import safe_fn\n"
+                f"{ancestor_import}\n\n"
+                "def test_direct_symbol_ancestor() -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert pkg.changed.modified_fn() == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": ("def modified_fn() -> int:\n    return 42\n\ndef safe_fn() -> int:\n    return 2\n"),
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        node_id = "tests/test_direct_symbol_ancestor.py::test_direct_symbol_ancestor"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_direct_symbol_ancestor.py"].resolve(),
+                test_name="test_direct_symbol_ancestor",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        assert marked_test.symbol_imports.get(changed_path) == {"safe_fn"}, (
+            f"expected direct symbol import of safe_fn only, got {marked_test.symbol_imports}"
+        )
+        assert changed_path not in marked_test.direct_opaque_imports, (
+            f"expected changed_path not directly opaque-imported, got {marked_test.direct_opaque_imports}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is True, f"expected should_run_tests=True, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+            f"expected {node_id} selected via direct-symbol ancestor access, got {impact.affected_tests}"
+        )
+        assert any("ancestor package access" in dep for dep in impact.affected_tests[0]["dependencies"]), (
+            f"expected ancestor package access dependency reason, got {impact.affected_tests[0]['dependencies']}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="ancestor_import",
+        argvalues=[
+            pytest.param("import pkg", id="import-ancestor-pkg"),
+            pytest.param("import pkg.other", id="import-sibling-submodule"),
+        ],
+    )
+    def test_conftest_only_pathway_test_file_ancestor_package_access_selects_test(
+        self,
+        git_repo: Path,
+        ancestor_import: str,
+    ) -> None:
+        """conftest imports safe_fn while test imports pkg/pkg.other and calls pkg.changed.modified_fn -> selects test."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": ("def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n"),
+            "pkg/other.py": "def other_fn() -> int:\n    return 10\n",
+            "tests/conftest_only/conftest.py": (
+                "import pytest\n"
+                "from pkg.changed import safe_fn\n\n"
+                "@pytest.fixture\n"
+                "def safe_fix() -> int:\n"
+                "    return safe_fn()\n"
+            ),
+            "tests/conftest_only/test_conftest_only_ancestor.py": (
+                f"{ancestor_import}\n\n"
+                "def test_conftest_only_ancestor(safe_fix: int) -> None:\n"
+                "    assert safe_fix == 2\n"
+                "    assert pkg.changed.modified_fn() == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": ("def modified_fn() -> int:\n    return 42\n\ndef safe_fn() -> int:\n    return 2\n"),
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        node_id = "tests/conftest_only/test_conftest_only_ancestor.py::test_conftest_only_ancestor"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/conftest_only/test_conftest_only_ancestor.py"].resolve(),
+                test_name="test_conftest_only_ancestor",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        marked_test = analyzer.marked_tests[node_id]
+        assert changed_path not in marked_test.test_file_dependencies, (
+            f"expected changed_path reachable only via conftest, got {marked_test.test_file_dependencies}"
+        )
+        assert changed_path in marked_test.conftest_dependencies, (
+            f"expected changed_path in conftest_dependencies, got {marked_test.conftest_dependencies}"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is True, f"expected should_run_tests=True, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+            f"expected {node_id} selected via conftest-only ancestor access, got {impact.affected_tests}"
+        )
+        assert any("ancestor package access" in dep for dep in impact.affected_tests[0]["dependencies"]), (
+            f"expected ancestor package access dependency reason, got {impact.affected_tests[0]['dependencies']}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("hop_role", "ancestor_import"),
+        argvalues=[
+            pytest.param("hop2", "import pkg", id="hop2-import-pkg"),
+            pytest.param("hop2", "import pkg.other", id="hop2-import-pkg-other"),
+            pytest.param("hop3", "import pkg", id="hop3-import-pkg"),
+            pytest.param("hop3", "import pkg.other", id="hop3-import-pkg-other"),
+        ],
+    )
+    def test_hop2_and_hop3_ancestor_package_access_fails_closed_and_selects_test(
+        self,
+        tmp_path: Path,
+        hop_role: str,
+        ancestor_import: str,
+    ) -> None:
+        """hop2 or hop3 with safe_fn symbol import plus pkg/pkg.other calling pkg.changed.modified_fn fails closed and selects test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        other_path = pkg_dir / "other.py"
+        other_path.write_text(data="def other_fn() -> int:\n    return 10\n", encoding="utf-8")
+
+        hop2_path = pkg_dir / "hop2.py"
+        inter_path = pkg_dir / "inter.py"
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / "test_hop_ancestor.py"
+        test_file.write_text(
+            data="from pkg.inter import inter_fn\n\ndef test_hop_ancestor() -> None:\n    assert inter_fn() > 0\n",
+            encoding="utf-8",
+        )
+
+        if hop_role == "hop2":
+            hop2_path.write_text(
+                data=(
+                    f"from pkg.changed import safe_fn\n"
+                    f"{ancestor_import}\n\n"
+                    "def hop2_fn() -> int:\n"
+                    "    return safe_fn() + pkg.changed.modified_fn()\n"
+                ),
+                encoding="utf-8",
+            )
+            inter_path.write_text(
+                data="from pkg.hop2 import hop2_fn\n\ndef inter_fn() -> int:\n    return hop2_fn()\n",
+                encoding="utf-8",
+            )
+            intermediate_syms: dict[Path, set[str]] = {hop2_path: {"hop2_fn"}}
+            all_deps = {inter_path, hop2_path, other_path, changed_file}
+            transitive_deps = {hop2_path, other_path, changed_file}
+        else:
+            hop3_path = pkg_dir / "hop3.py"
+            hop3_path.write_text(
+                data=(
+                    f"from pkg.changed import safe_fn\n"
+                    f"{ancestor_import}\n\n"
+                    "def hop3_fn() -> int:\n"
+                    "    return safe_fn() + pkg.changed.modified_fn()\n"
+                ),
+                encoding="utf-8",
+            )
+            hop2_path.write_text(
+                data="from pkg.hop3 import hop3_fn\n\ndef hop2_fn() -> int:\n    return hop3_fn()\n",
+                encoding="utf-8",
+            )
+            inter_path.write_text(
+                data=(
+                    "from pkg.changed import safe_fn\n"
+                    "from pkg.hop2 import hop2_fn\n\n"
+                    "def inter_fn() -> int:\n"
+                    "    return safe_fn() + hop2_fn()\n"
+                ),
+                encoding="utf-8",
+            )
+            intermediate_syms = {changed_file: {"safe_fn"}, hop2_path: {"hop2_fn"}}
+            all_deps = {inter_path, hop2_path, hop3_path, other_path, changed_file}
+            transitive_deps = {hop2_path, hop3_path, other_path, changed_file}
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        hop2_result = _evaluate_hop2_candidates(
+            caller_path=test_file,
+            caller_imported_syms={"inter_fn"},
+            intermediate_path=inter_path,
+            intermediate_syms=intermediate_syms,
+            intermediate_opaque_deps=set(),
+            changed_file=changed_file,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert hop2_result.found_path is True, f"expected {hop_role} ancestor access path detected, got {hop2_result}"
+        assert hop2_result.fail_closed is True, f"expected {hop_role} ancestor access to fail closed, got {hop2_result}"
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_hop_ancestor",
+            node_id="tests/test_hop_ancestor.py::test_hop_ancestor",
+            dependencies=all_deps,
+            test_file_dependencies=all_deps,
+            transitive_test_file_dependencies=transitive_deps,
+            symbol_imports={inter_path: {"inter_fn"}},
+        )
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"{hop_role} ancestor-package access ({ancestor_import}) must select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="inter_import_mode",
+        argvalues=[
+            pytest.param("from-alias-reexport", id="from-hop2-import-h3"),
+            pytest.param("opaque-hop2", id="opaque-import-hop2"),
+        ],
+    )
+    def test_hop2_depth3_bare_alias_reexport_fails_closed_and_selects_test(
+        self,
+        tmp_path: Path,
+        inter_import_mode: str,
+    ) -> None:
+        """hop2 bare-imports hop3 as h3 while intermediate re-exports h3 or opaquely imports hop2 -> fails closed and selects test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        hop3_path = pkg_dir / "hop3.py"
+        hop3_path.write_text(
+            data=(
+                "from pkg.changed import modified_fn, safe_fn\n\n"
+                "def hop3_safe() -> int:\n"
+                "    return safe_fn()\n\n"
+                "def hop3_mod() -> int:\n"
+                "    return modified_fn()\n"
+            ),
+            encoding="utf-8",
+        )
+        hop2_path = pkg_dir / "hop2.py"
+        hop2_path.write_text(
+            data="import pkg.hop3 as h3\n\ndef hop2_safe() -> int:\n    return h3.hop3_safe()\n",
+            encoding="utf-8",
+        )
+
+        inter_path = pkg_dir / "inter.py"
+        if inter_import_mode == "from-alias-reexport":
+            inter_path.write_text(
+                data=(
+                    "from pkg.changed import safe_fn\n"
+                    "from pkg.hop2 import h3\n\n"
+                    "def inter_fn() -> int:\n"
+                    "    return safe_fn() + h3.hop3_mod()\n"
+                ),
+                encoding="utf-8",
+            )
+            intermediate_syms: dict[Path, set[str]] = {changed_file: {"safe_fn"}, hop2_path: {"h3"}}
+            intermediate_opaque_deps: set[Path] = set()
+        else:
+            inter_path.write_text(
+                data=(
+                    "from pkg.changed import safe_fn\n"
+                    "import pkg.hop2 as hop2_mod\n\n"
+                    "def inter_fn() -> int:\n"
+                    "    return safe_fn() + hop2_mod.h3.hop3_mod()\n"
+                ),
+                encoding="utf-8",
+            )
+            intermediate_syms = {changed_file: {"safe_fn"}}
+            intermediate_opaque_deps = {hop2_path}
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / "test_hop3_alias_reexport.py"
+        test_file.write_text(
+            data=(
+                "from pkg.inter import inter_fn\n\ndef test_hop3_alias_reexport() -> None:\n    assert inter_fn() > 0\n"
+            ),
+            encoding="utf-8",
+        )
+
+        hop2_resolved_hop3 = _resolve_intermediate_accessed_symbols(
+            intermediate_path=hop2_path,
+            changed_file=hop3_path,
+            repo_root=tmp_path,
+        )
+        assert hop2_resolved_hop3 is not None, "expected clean bare-module access resolution on hop2 -> hop3"
+        assert hop2_resolved_hop3.alias_root_names == frozenset({"h3"}), (
+            f"expected alias_root_names={{'h3'}}, got {hop2_resolved_hop3.alias_root_names}"
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        hop2_result = _evaluate_hop2_candidates(
+            caller_path=test_file,
+            caller_imported_syms={"inter_fn"},
+            intermediate_path=inter_path,
+            intermediate_syms=intermediate_syms,
+            intermediate_opaque_deps=intermediate_opaque_deps,
+            changed_file=changed_file,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert hop2_result.found_path is True, f"expected depth-3 bare-alias re-export path detected, got {hop2_result}"
+        assert hop2_result.fail_closed is True, (
+            f"expected depth-3 bare-alias re-export ({inter_import_mode}) to fail closed, got {hop2_result}"
+        )
+        assert hop2_result.fail_reason is not None and "depth > 2" in hop2_result.fail_reason, (
+            f"expected depth > 2 fail_reason, got {hop2_result.fail_reason}"
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_hop3_alias_reexport",
+            node_id="tests/test_hop3_alias_reexport.py::test_hop3_alias_reexport",
+            dependencies={inter_path, hop2_path, hop3_path, changed_file},
+            test_file_dependencies={inter_path, hop2_path, hop3_path, changed_file},
+            transitive_test_file_dependencies={hop2_path, hop3_path, changed_file},
+            symbol_imports={inter_path: {"inter_fn"}},
+        )
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"depth-3 bare-alias re-export ({inter_import_mode}) must select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("conftest_source", "expected_selected"),
+        argvalues=[
+            pytest.param(
+                "import pkg.changed as ch\n\nCONFIG = ch.modified_fn()\n",
+                True,
+                id="direct-opaque-import-time",
+            ),
+            pytest.param(
+                "import pkg.changed\n",
+                False,
+                id="direct-opaque-unused",
+            ),
+            pytest.param(
+                "from pkg.changed import modified_fn\n\nCONFIG = modified_fn()\n",
+                True,
+                id="direct-symbol-import-time",
+            ),
+            pytest.param(
+                "from pkg.inter import helper\n\nCONFIG = helper()\n",
+                True,
+                id="1hop-symbol-intermediate-import-time",
+            ),
+            pytest.param(
+                "import pkg.inter as inter\n\nCONFIG = inter.helper()\n",
+                True,
+                id="1hop-opaque-intermediate-symbol-changed-import-time",
+            ),
+        ],
+    )
+    def test_conftest_pathway_import_time_execution_across_guarded_branches(
+        self,
+        git_repo: Path,
+        conftest_source: str,
+        expected_selected: bool,
+    ) -> None:
+        """All 4 newly guarded _check_conftest_pathway branches flag fixtureless tests on import-time execution, while unused bare import does not."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": ("def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 2\n"),
+            "pkg/inter.py": ("from pkg.changed import modified_fn\n\ndef helper() -> int:\n    return modified_fn()\n"),
+            "tests/conftest_guarded/conftest.py": conftest_source,
+            "tests/conftest_guarded/test_fixtureless.py": "def test_fixtureless() -> None:\n    assert True\n",
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def modified_fn() -> int:\n    return 42\n\ndef unrelated_fn() -> int:\n    return 2\n"
+                ),
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        node_id = "tests/conftest_guarded/test_fixtureless.py::test_fixtureless"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/conftest_guarded/test_fixtureless.py"].resolve(),
+                test_name="test_fixtureless",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+
+        assert analyzer.marked_tests[node_id].fixtures == set(), (
+            f"test should use no fixtures, got {analyzer.marked_tests[node_id].fixtures}"
+        )
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is expected_selected, (
+            f"expected should_run_tests={expected_selected} for conftest={conftest_source!r}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expected_selected else set()
+        assert {entry["node_id"] for entry in impact.affected_tests} == expected_node_ids, (
+            f"expected affected tests {expected_node_ids}, got {impact.affected_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="source",
+        argvalues=[
+            pytest.param(
+                "TYPE_CHECKING = True\nif TYPE_CHECKING:\n    from pkg.changed import modified_fn\n",
+                id="top-level-rebound-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "TYPE_CHECKING = True\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pkg.changed import modified_fn\n"
+                ),
+                id="top-level-imported-then-rebound-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "def loader() -> None:\n"
+                    "    if TYPE_CHECKING:\n"
+                    "        from pkg.changed import modified_fn\n"
+                ),
+                id="nested-function-type-checking",
+            ),
+        ],
+    )
+    def test_import_visitor_collects_unsafe_and_nested_type_checking_imports(self, source: str) -> None:
+        """ImportVisitor collects imports inside unsafe top-level and nested if TYPE_CHECKING: blocks."""
+        visitor = ImportVisitor()
+        visitor.visit(node=ast.parse(source=source))
+        assert "pkg.changed" in visitor.imports, f"expected pkg.changed in visitor.imports, got {visitor.imports}"
+        assert visitor.symbol_imports.get("pkg.changed") == {"modified_fn"}, (
+            f"expected modified_fn collected from pkg.changed, got {visitor.symbol_imports}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="source",
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "if True:\n"
+                    "    import typing as t\n"
+                    "    t.TYPE_CHECKING = True\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from pkg.changed import modified_fn\n"
+                ),
+                id="from-typing-guard-with-nested-typing-alias-mutation",
+            ),
+            pytest.param(
+                (
+                    "import typing\n\n"
+                    "if True:\n"
+                    "    import typing as t\n"
+                    "    t.TYPE_CHECKING = True\n\n"
+                    "if typing.TYPE_CHECKING:\n"
+                    "    from pkg.changed import modified_fn\n"
+                ),
+                id="typing-attr-guard-with-nested-typing-alias-mutation",
+            ),
+        ],
+    )
+    def test_nested_typing_import_disables_safe_type_checking_exemption(self, source: str) -> None:
+        """Nested `if True: import typing as t; t.TYPE_CHECKING = True` disables safe TYPE_CHECKING exemption."""
+        parsed = ast.parse(source=source)
+        assert _safe_type_checking_stmt_indices(body=parsed.body) == set(), (
+            "nested typing import must disable safe TYPE_CHECKING exemption (allow_orelse=False)"
+        )
+        assert _safe_type_checking_stmt_indices(body=parsed.body, allow_orelse=True) == set(), (
+            "nested typing import must disable safe TYPE_CHECKING exemption (allow_orelse=True)"
+        )
+
+        visitor = ImportVisitor()
+        visitor.visit(node=parsed)
+        assert "pkg.changed" in visitor.imports, f"expected pkg.changed in visitor.imports, got {visitor.imports}"
+        assert visitor.symbol_imports.get("pkg.changed") == {"modified_fn"}, (
+            f"expected modified_fn collected when safe TYPE_CHECKING exemption is disabled, got {visitor.symbol_imports}"
+        )
+
+    def test_inspect_caller_ancestor_access_top_level_star_import_fails_closed(self, tmp_path: Path) -> None:
+        """Top-level `from other_pkg import *` in caller fails closed (returns True) in _inspect_caller_ancestor_access."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        pkg_init = pkg_dir / "__init__.py"
+        pkg_init.write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        other_pkg_dir = tmp_path / "other_pkg"
+        other_pkg_dir.mkdir(parents=True, exist_ok=True)
+        (other_pkg_dir / "__init__.py").write_text(data="import pkg\n", encoding="utf-8")
+
+        caller_path = tmp_path / "tests" / "test_star_caller.py"
+        caller_path.parent.mkdir(parents=True, exist_ok=True)
+        caller_path.write_text(
+            data="from other_pkg import *\n\ndef test_star() -> None:\n    assert True\n",
+            encoding="utf-8",
+        )
+
+        assert (
+            _inspect_caller_ancestor_access(
+                caller_path=caller_path,
+                changed_file=changed_file,
+                ancestor_inits=frozenset({pkg_init}),
+                repo_root=tmp_path,
+            )
+            is True
+        ), "top-level star import from other_pkg must fail closed (True) in _inspect_caller_ancestor_access"
+
+
+class TestRound4SoundnessRegressions:
+    """Regression tests for Round-4 soundness and precision fixes."""
+
+    @pytest.mark.parametrize(
+        argnames=("conftest_source", "opaque_target_key"),
+        argvalues=[
+            pytest.param(
+                ("import pkg.changed as ch\nfrom pkg.changed import modified_fn\n\nCONFIG = modified_fn()\n"),
+                "pkg/changed.py",
+                id="direct-opaque-plus-explicit",
+            ),
+            pytest.param(
+                ("import pkg.inter as inter\nfrom pkg.inter import helper\n\nCONFIG = helper()\n"),
+                "pkg/inter.py",
+                id="1hop-opaque-intermediate-plus-explicit",
+            ),
+        ],
+    )
+    def test_conftest_mixed_bare_and_explicit_import_time_selects_fixtureless_test(
+        self,
+        git_repo: Path,
+        conftest_source: str,
+        opaque_target_key: str,
+    ) -> None:
+        """Mixed bare + explicit `from ... import` in conftest.py flags fixtureless tests on import-time execution."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": ("def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 2\n"),
+            "pkg/inter.py": ("from pkg.changed import modified_fn\n\ndef helper() -> int:\n    return modified_fn()\n"),
+            "tests/conftest_mixed/conftest.py": conftest_source,
+            "tests/conftest_mixed/test_fixtureless.py": "def test_fixtureless() -> None:\n    assert True\n",
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def modified_fn() -> int:\n    return 42\n\ndef unrelated_fn() -> int:\n    return 2\n"
+                ),
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        conftest_path = base_paths["tests/conftest_mixed/conftest.py"].resolve()
+        opaque_target = base_paths[opaque_target_key].resolve()
+        test_file = base_paths["tests/conftest_mixed/test_fixtureless.py"].resolve()
+        node_id = "tests/conftest_mixed/test_fixtureless.py::test_fixtureless"
+
+        # Direct unit check isolating the opaque branch (conftest_symbol_imports empty)
+        direct_marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_fixtureless",
+            node_id=node_id,
+            dependencies={conftest_path, opaque_target, changed_path},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_path,
+            marked_test=direct_marked_test,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={conftest_path: {opaque_target}},
+            modified_symbols_cache={changed_path: classification},
+            fixtures_dict={},
+            repo_root=git_repo,
+        )
+        assert is_affected is True, (
+            f"expected opaque branch to catch mixed bare+explicit import-time call, got ({is_affected}, {matching_deps})"
+        )
+        assert matching_deps, "expected non-empty matching_deps for mixed bare+explicit conftest import-time call"
+
+        # End-to-end MarkerTestAnalyzer check
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_file,
+                test_name="test_fixtureless",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        assert analyzer.marked_tests[node_id].fixtures == set(), (
+            f"expected fixtureless test, got fixtures={analyzer.marked_tests[node_id].fixtures}"
+        )
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is True, f"expected fixtureless test selected, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+            f"expected {node_id} selected, got {impact.affected_tests}"
+        )
+
+    def test_conftest_clean_zero_access_hop2_does_not_false_positive(self, tmp_path: Path) -> None:
+        """Clean zero-access `import pkg.inter` in conftest.py -> `import pkg.hop2` -> unrelated symbol returns (False, [])."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        hop2_path = pkg_dir / "hop2.py"
+        hop2_path.write_text(
+            data="from pkg.changed import unrelated_fn\n\ndef hop2_helper() -> int:\n    return unrelated_fn()\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data="import pkg.hop2\n\ndef inter_helper() -> int:\n    return pkg.hop2.hop2_helper()\n",
+            encoding="utf-8",
+        )
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        conftest_path = tests_dir / "conftest.py"
+        conftest_path.write_text(data="import pkg.inter\n", encoding="utf-8")
+        test_file = tests_dir / "test_zero_access_hop2.py"
+        test_file.write_text(data="def test_zero_access_hop2() -> None:\n    assert True\n", encoding="utf-8")
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_zero_access_hop2",
+            node_id="tests/test_zero_access_hop2.py::test_zero_access_hop2",
+            dependencies={conftest_path, inter_path, hop2_path, changed_file},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={conftest_path: {inter_path}},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict={},
+            repo_root=tmp_path,
+        )
+        assert (is_affected, matching_deps) == (False, []), (
+            f"clean zero-access conftest hop-2 must not false-positive, got ({is_affected}, {matching_deps})"
+        )
+
+    def test_conftest_zero_access_hop2_import_time_execution_selects_test(self, tmp_path: Path) -> None:
+        """Negative soundness control: hop-2 executing modified_fn() at import time STILL selects test via zero-access conftest import."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        hop2_path = pkg_dir / "hop2.py"
+        hop2_path.write_text(
+            data=(
+                "from pkg.changed import modified_fn\n\n"
+                "HOP2_CONFIG = modified_fn()\n\n"
+                "def hop2_helper() -> int:\n"
+                "    return HOP2_CONFIG\n"
+            ),
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data="import pkg.hop2\n\ndef inter_helper() -> int:\n    return pkg.hop2.hop2_helper()\n",
+            encoding="utf-8",
+        )
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        conftest_path = tests_dir / "conftest.py"
+        conftest_path.write_text(data="import pkg.inter\n", encoding="utf-8")
+        test_file = tests_dir / "test_zero_access_hop2_side_effect.py"
+        test_file.write_text(
+            data="def test_zero_access_hop2_side_effect() -> None:\n    assert True\n",
+            encoding="utf-8",
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_zero_access_hop2_side_effect",
+            node_id="tests/test_zero_access_hop2_side_effect.py::test_zero_access_hop2_side_effect",
+            dependencies={conftest_path, inter_path, hop2_path, changed_file},
+        )
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+
+        is_affected, matching_deps = _check_conftest_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={conftest_path: {inter_path}},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict={},
+            repo_root=tmp_path,
+        )
+        assert is_affected is True, (
+            f"hop-2 import-time execution of modified_fn() must still select test, got ({is_affected}, {matching_deps})"
+        )
+        assert matching_deps, "expected non-empty matching_deps when hop-2 executes modified_fn() at import time"
+
+    def test_hop2_depth3_ancestor_root_reexport_without_hop3_overlap_fails_closed(self, tmp_path: Path) -> None:
+        """hop3 imports unrelated symbol (attaching pkg.changed), hop2 binds pkg via `import pkg.hop3`, inter does `from hop2 import pkg; pkg.changed.modified_fn()` -> fails closed and selects test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef unrelated() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        hop3_path = pkg_dir / "hop3.py"
+        hop3_path.write_text(
+            data="from pkg.changed import unrelated\n\ndef h3() -> int:\n    return unrelated()\n",
+            encoding="utf-8",
+        )
+        hop2_path = tmp_path / "hop2.py"
+        hop2_path.write_text(
+            data="import pkg.hop3\n\ndef hop2_fn() -> int:\n    return pkg.hop3.h3()\n",
+            encoding="utf-8",
+        )
+        inter_path = tmp_path / "inter.py"
+        inter_path.write_text(
+            data="from hop2 import pkg\n\ndef inter_fn() -> int:\n    return pkg.changed.modified_fn()\n",
+            encoding="utf-8",
+        )
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / "test_depth3_ancestor_reexport.py"
+        test_file.write_text(
+            data="from inter import inter_fn\n\ndef test_depth3_ancestor_reexport() -> None:\n    assert inter_fn() == 1\n",
+            encoding="utf-8",
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+
+        assert (
+            _hop2_has_unsafe_depth3_path(
+                hop2_path=hop2_path,
+                hop2_syms={},
+                hop2_opaque_deps={hop3_path},
+                hop3_candidates={hop3_path},
+                changed_file=changed_file,
+                classification=classification,
+                repo_root=tmp_path,
+                intermediate_accessed_hop2={"pkg"},
+            )
+            is True
+        ), "hop2_ancestor_roots re-export (`from hop2 import pkg`) must fail closed even without hop3 overlap"
+
+        hop2_result = _evaluate_hop2_candidates(
+            caller_path=test_file,
+            caller_imported_syms={"inter_fn"},
+            intermediate_path=inter_path,
+            intermediate_syms={hop2_path: {"pkg"}},
+            intermediate_opaque_deps=set(),
+            changed_file=changed_file,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert hop2_result.found_path is True, f"expected depth-3 ancestor re-export detected, got {hop2_result}"
+        assert hop2_result.fail_closed is True, f"expected fail_closed=True, got {hop2_result}"
+        assert hop2_result.fail_reason is not None and "depth > 2" in hop2_result.fail_reason, (
+            f"expected depth > 2 fail_reason, got {hop2_result.fail_reason}"
+        )
+
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_depth3_ancestor_reexport",
+            node_id="tests/test_depth3_ancestor_reexport.py::test_depth3_ancestor_reexport",
+            dependencies={inter_path, hop2_path, hop3_path, changed_file},
+            test_file_dependencies={inter_path, hop2_path, hop3_path, changed_file},
+            transitive_test_file_dependencies={hop2_path, hop3_path, changed_file},
+            symbol_imports={inter_path: {"inter_fn"}},
+        )
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, f"depth-3 hop2_ancestor_roots re-export must select test, got {impact_entry}"
+
+    @pytest.mark.parametrize(
+        argnames=("source", "expected_contains_exported"),
+        argvalues=[
+            pytest.param(
+                (
+                    "TYPE_CHECKING = True\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    def exported() -> int:\n"
+                    "        return helper()\n"
+                ),
+                True,
+                id="unsafe-top-level-rebound-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n\n"
+                    "if True:\n"
+                    "    if TYPE_CHECKING:\n"
+                    "        def exported() -> int:\n"
+                    "            return helper()\n"
+                ),
+                True,
+                id="nested-if-type-checking",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n\n"
+                    "def helper() -> int:\n"
+                    "    return 1\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    def exported() -> int:\n"
+                    "        return helper()\n"
+                ),
+                False,
+                id="safe-top-level-type-checking-control",
+            ),
+        ],
+    )
+    def test_expand_intra_module_callers_unsafe_and_nested_type_checking(
+        self,
+        source: str,
+        expected_contains_exported: bool,
+    ) -> None:
+        """_expand_intra_module_callers includes callers inside unsafe top-level and nested if TYPE_CHECKING: blocks."""
+        expanded_symbols, _ = _expand_intra_module_callers(
+            new_module=ast.parse(source=source),
+            modified_symbols={"helper"},
+            excluded_symbols=set(),
+            modified_members={},
+            class_members_map={},
+            allow_member_narrowing=True,
+        )
+        assert ("exported" in expanded_symbols) is expected_contains_exported, (
+            f"expected ('exported' in expanded_symbols) == {expected_contains_exported}, got {expanded_symbols}"
+        )
+
+    def test_caller_has_unsafe_ancestor_access_star_import_from_other_pkg_fails_closed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Caller with `from other_pkg import *` (disjoint ancestor from `pkg`) fails closed via caller_star_deps."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        other_pkg_dir = tmp_path / "other_pkg"
+        other_pkg_dir.mkdir(parents=True, exist_ok=True)
+        other_pkg_init = other_pkg_dir / "__init__.py"
+        other_pkg_init.write_text(data="import pkg\n", encoding="utf-8")
+
+        caller_path = tmp_path / "tests" / "test_disjoint_star.py"
+        caller_path.parent.mkdir(parents=True, exist_ok=True)
+        caller_path.write_text(
+            data="from other_pkg import *\n\ndef test_disjoint_star() -> None:\n    assert pkg.changed.modified_fn() == 1\n",
+            encoding="utf-8",
+        )
+
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps={other_pkg_init},
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                caller_star_deps={other_pkg_init},
+            )
+            is True
+        ), "explicit caller_star_deps from disjoint other_pkg must fail closed"
+
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps=set(),
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                caller_star_deps={other_pkg_init},
+            )
+            is True
+        ), "explicit caller_star_deps must fail closed even when caller_opaque_deps is empty"
+
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps={other_pkg_init},
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                caller_star_deps=None,
+            )
+            is True
+        ), "inferred star import from disjoint other_pkg must also fail closed when caller_star_deps=None"
+
+    def test_inspect_caller_ancestor_access_nested_conditional_star_import_fails_closed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Nested conditional star import (`if cond: from pkg.reexport import *`) fails closed in _inspect_caller_ancestor_access."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        pkg_init = pkg_dir / "__init__.py"
+        pkg_init.write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+        reexport_path = pkg_dir / "reexport.py"
+        reexport_path.write_text(data="import pkg\n", encoding="utf-8")
+
+        caller_path = tmp_path / "tests" / "test_nested_star_caller.py"
+        caller_path.parent.mkdir(parents=True, exist_ok=True)
+        caller_path.write_text(
+            data=(
+                "cond = True\n"
+                "if cond:\n"
+                "    from pkg.reexport import *\n\n"
+                "def test_nested_star() -> None:\n"
+                "    assert True\n"
+            ),
+            encoding="utf-8",
+        )
+
+        assert (
+            _inspect_caller_ancestor_access(
+                caller_path=caller_path,
+                changed_file=changed_file,
+                ancestor_inits=frozenset({pkg_init}),
+                repo_root=tmp_path,
+            )
+            is True
+        ), "nested conditional star import must fail closed in _inspect_caller_ancestor_access"
+
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps={reexport_path},
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                caller_star_deps=set(),
+            )
+            is True
+        ), "nested conditional star import via _caller_has_unsafe_ancestor_access must fail closed"
+
+    def test_transitive_pathway_opaque_direct_candidate_ancestor_access_fails_closed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Test with `import pkg.opaque_sneaky as osn` (doing `import pkg; pkg.changed.modified_fn()`) + clean `from pkg.inter import safe_fn` fails closed and selects test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data="from pkg.changed import safe_fn\n\n__all__ = ['safe_fn']\n",
+            encoding="utf-8",
+        )
+        opaque_sneaky_path = pkg_dir / "opaque_sneaky.py"
+        opaque_sneaky_path.write_text(
+            data="import pkg\n\ndef sneaky_call() -> int:\n    return pkg.changed.modified_fn()\n",
+            encoding="utf-8",
+        )
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / "test_opaque_sneaky_ancestor.py"
+        test_file.write_text(
+            data=(
+                "import pkg.opaque_sneaky as osn\n"
+                "from pkg.inter import safe_fn\n\n"
+                "def test_opaque_sneaky_ancestor() -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert osn.sneaky_call() == 1\n"
+            ),
+            encoding="utf-8",
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_opaque_sneaky_ancestor",
+            node_id="tests/test_opaque_sneaky_ancestor.py::test_opaque_sneaky_ancestor",
+            dependencies={inter_path, opaque_sneaky_path, changed_file},
+            test_file_dependencies={inter_path, opaque_sneaky_path, changed_file},
+            transitive_test_file_dependencies={changed_file},
+            symbol_imports={inter_path: {"safe_fn"}},
+            direct_opaque_imports={opaque_sneaky_path},
+        )
+
+        is_affected, matching_deps = _check_test_transitive_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert is_affected is True, (
+            f"opaque direct candidate with ancestor-package access must fail closed, got ({is_affected}, {matching_deps})"
+        )
+        assert any("opaque_sneaky.py" in dep for dep in matching_deps), (
+            f"expected ancestor package access via pkg/opaque_sneaky.py in matching_deps, got {matching_deps}"
+        )
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"opaque direct candidate with ancestor-package access must select test, got {impact_entry}"
+        )
+
+
+class TestRound5SoundnessRegressions:
+    """Regression tests for Round-5 soundness fixes."""
+
+    @pytest.mark.parametrize(
+        argnames="failure_mode",
+        argvalues=[
+            pytest.param("missing-file", id="missing-file"),
+            pytest.param("git-read-failure", id="git-read-failure"),
+            pytest.param("syntax-error", id="syntax-error"),
+        ],
+    )
+    def test_caller_has_unsafe_ancestor_access_fails_closed_on_star_import_extraction_none(
+        self,
+        tmp_path: Path,
+        failure_mode: str,
+    ) -> None:
+        """Unreadable or SyntaxError caller with non-ancestor opaque deps fails closed and caches True."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        other_dir = tmp_path / "other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        other_dep = other_dir / "dep.py"
+        other_dep.write_text(data="VALUE = 1\n", encoding="utf-8")
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        caller_path = tests_dir / f"test_caller_{failure_mode.replace('-', '_')}.py"
+
+        local_head_ref: str | None = None
+        expected_ref_key = "disk"
+        if failure_mode == "git-read-failure":
+            # Valid clean file on disk confirms the git read failure itself drives fail-closed behavior.
+            caller_path.write_text(
+                data="import other.dep as dep\n\ndef test_clean() -> None:\n    assert dep.VALUE == 1\n",
+                encoding="utf-8",
+            )
+            local_head_ref = "deadbeef" * 5
+            expected_ref_key = f"git:{local_head_ref}"
+        elif failure_mode == "syntax-error":
+            caller_path.write_text(
+                data="from other.dep import *\ndef broken(:\n",
+                encoding="utf-8",
+            )
+
+        ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
+        first_result = _caller_has_unsafe_ancestor_access(
+            caller_path=caller_path,
+            caller_opaque_deps={other_dep},
+            changed_file=changed_file,
+            repo_root=tmp_path,
+            local_head_ref=local_head_ref,
+            ancestor_access_cache=ancestor_access_cache,
+            caller_star_deps=None,
+            caller_has_relative_imports=False,
+        )
+        cache_key = (caller_path, changed_file, expected_ref_key)
+        assert first_result is True, f"expected fail-closed True for {failure_mode}, got {first_result}"
+        assert ancestor_access_cache.get(cache_key) is True, (
+            f"expected True cached at {cache_key} for {failure_mode}, got {ancestor_access_cache}"
+        )
+
+        cached_result = _caller_has_unsafe_ancestor_access(
+            caller_path=caller_path,
+            caller_opaque_deps={other_dep},
+            changed_file=changed_file,
+            repo_root=tmp_path,
+            local_head_ref=local_head_ref,
+            ancestor_access_cache=ancestor_access_cache,
+            caller_star_deps=None,
+            caller_has_relative_imports=False,
+        )
+        assert cached_result is True, f"expected cached fail-closed True for {failure_mode}, got {cached_result}"
+
+    @pytest.mark.parametrize(
+        argnames="hop_depth",
+        argvalues=[
+            pytest.param(2, id="hop2-ancestor-access"),
+            pytest.param(3, id="hop3-ancestor-access"),
+        ],
+    )
+    def test_transitive_pathway_opaque_direct_candidate_multi_hop_ancestor_access_fails_closed(
+        self,
+        tmp_path: Path,
+        hop_depth: int,
+    ) -> None:
+        """Hop-2 and hop-3 ancestor-package access behind opaque_direct_candidates fails closed and selects test."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data="from pkg.changed import safe_fn\n\n__all__ = ['safe_fn']\n",
+            encoding="utf-8",
+        )
+
+        other_dir = tmp_path / "other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        opaque_dep_path = other_dir / "opaque_dep.py"
+
+        extra_deps: set[Path] = set()
+        if hop_depth == 2:
+            hop2_sneaky_path = other_dir / "hop2_sneaky.py"
+            hop2_sneaky_path.write_text(
+                data="import pkg\n\ndef sneaky_call() -> int:\n    return pkg.changed.modified_fn()\n",
+                encoding="utf-8",
+            )
+            opaque_dep_path.write_text(
+                data="from other.hop2_sneaky import sneaky_call\n\ndef wrapper() -> int:\n    return sneaky_call()\n",
+                encoding="utf-8",
+            )
+            extra_deps.add(hop2_sneaky_path)
+            expected_sneaky_module = "other/hop2_sneaky.py"
+        else:
+            hop3_sneaky_path = other_dir / "hop3_sneaky.py"
+            hop3_sneaky_path.write_text(
+                data="import pkg\n\ndef sneaky_call() -> int:\n    return pkg.changed.modified_fn()\n",
+                encoding="utf-8",
+            )
+            hop2_path = other_dir / "hop2.py"
+            hop2_path.write_text(
+                data="from other.hop3_sneaky import sneaky_call\n\ndef hop2_call() -> int:\n    return sneaky_call()\n",
+                encoding="utf-8",
+            )
+            opaque_dep_path.write_text(
+                data="from other.hop2 import hop2_call\n\ndef wrapper() -> int:\n    return hop2_call()\n",
+                encoding="utf-8",
+            )
+            extra_deps.update({hop2_path, hop3_sneaky_path})
+            expected_sneaky_module = "other/hop3_sneaky.py"
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / f"test_opaque_hop{hop_depth}_sneaky.py"
+        test_file.write_text(
+            data=(
+                "import other.opaque_dep as od\n"
+                "from pkg.inter import safe_fn\n\n"
+                f"def test_opaque_hop{hop_depth}_sneaky() -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert od.wrapper() == 1\n"
+            ),
+            encoding="utf-8",
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        all_deps = {inter_path, opaque_dep_path, changed_file} | extra_deps
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name=f"test_opaque_hop{hop_depth}_sneaky",
+            node_id=f"tests/test_opaque_hop{hop_depth}_sneaky.py::test_opaque_hop{hop_depth}_sneaky",
+            dependencies=all_deps,
+            test_file_dependencies=all_deps,
+            transitive_test_file_dependencies={changed_file} | extra_deps,
+            symbol_imports={inter_path: {"safe_fn"}},
+            direct_opaque_imports={opaque_dep_path},
+        )
+
+        is_affected, matching_deps = _check_test_transitive_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert is_affected is True, (
+            f"hop-{hop_depth} ancestor access behind opaque_direct_candidates must fail closed, "
+            f"got ({is_affected}, {matching_deps})"
+        )
+        assert any(expected_sneaky_module in dep for dep in matching_deps), (
+            f"expected {expected_sneaky_module} in matching_deps, got {matching_deps}"
+        )
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"hop-{hop_depth} ancestor access behind opaque_direct_candidates must select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="hop_depth",
+        argvalues=[
+            pytest.param(2, id="clean-hop2"),
+            pytest.param(3, id="clean-hop3"),
+        ],
+    )
+    def test_transitive_pathway_opaque_direct_candidate_clean_multi_hop_does_not_false_positive(
+        self,
+        tmp_path: Path,
+        hop_depth: int,
+    ) -> None:
+        """Clean hop-2 and hop-3 behind opaque_direct_candidates (no unsafe ancestor access) do not false-positive."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+        inter_path = pkg_dir / "inter.py"
+        inter_path.write_text(
+            data="from pkg.changed import safe_fn\n\n__all__ = ['safe_fn']\n",
+            encoding="utf-8",
+        )
+
+        other_dir = tmp_path / "other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        opaque_dep_path = other_dir / "opaque_dep.py"
+
+        extra_deps: set[Path] = set()
+        if hop_depth == 2:
+            hop2_clean_path = other_dir / "hop2_clean.py"
+            hop2_clean_path.write_text(data="def clean_call() -> int:\n    return 3\n", encoding="utf-8")
+            opaque_dep_path.write_text(
+                data="from other.hop2_clean import clean_call\n\ndef wrapper() -> int:\n    return clean_call()\n",
+                encoding="utf-8",
+            )
+            extra_deps.add(hop2_clean_path)
+        else:
+            hop3_clean_path = other_dir / "hop3_clean.py"
+            hop3_clean_path.write_text(data="def clean_call() -> int:\n    return 3\n", encoding="utf-8")
+            hop2_path = other_dir / "hop2.py"
+            hop2_path.write_text(
+                data="from other.hop3_clean import clean_call\n\ndef hop2_call() -> int:\n    return clean_call()\n",
+                encoding="utf-8",
+            )
+            opaque_dep_path.write_text(
+                data="from other.hop2 import hop2_call\n\ndef wrapper() -> int:\n    return hop2_call()\n",
+                encoding="utf-8",
+            )
+            extra_deps.update({hop2_path, hop3_clean_path})
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / f"test_opaque_hop{hop_depth}_clean.py"
+        test_file.write_text(
+            data=(
+                "import other.opaque_dep as od\n"
+                "from pkg.inter import safe_fn\n\n"
+                f"def test_opaque_hop{hop_depth}_clean() -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert od.wrapper() == 3\n"
+            ),
+            encoding="utf-8",
+        )
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        all_deps = {inter_path, opaque_dep_path, changed_file} | extra_deps
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name=f"test_opaque_hop{hop_depth}_clean",
+            node_id=f"tests/test_opaque_hop{hop_depth}_clean.py::test_opaque_hop{hop_depth}_clean",
+            dependencies=all_deps,
+            test_file_dependencies=all_deps,
+            transitive_test_file_dependencies={changed_file} | extra_deps,
+            symbol_imports={inter_path: {"safe_fn"}},
+            direct_opaque_imports={opaque_dep_path},
+        )
+
+        is_affected, matching_deps = _check_test_transitive_pathway(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            classification=classification,
+            repo_root=tmp_path,
+        )
+        assert (is_affected, matching_deps) == (False, []), (
+            f"clean hop-{hop_depth} behind opaque_direct_candidates must not false-positive, "
+            f"got ({is_affected}, {matching_deps})"
+        )
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is None, (
+            f"clean hop-{hop_depth} behind opaque_direct_candidates must not select test, got {impact_entry}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="caller_source",
+        argvalues=[
+            pytest.param("from .reexport import *\n", id="relative-star-import"),
+            pytest.param("from .. import pkg\n", id="relative-ancestor-import"),
+        ],
+    )
+    def test_relative_import_with_empty_opaque_deps_sets_flag_and_fails_closed(
+        self,
+        tmp_path: Path,
+        caller_source: str,
+    ) -> None:
+        """Caller with only a relative star/ancestor import sets has_relative_imports=True and fails closed."""
+        visitor = ImportVisitor()
+        visitor.visit(node=ast.parse(source=caller_source))
+        assert visitor.has_relative_imports is True, (
+            f"expected ImportVisitor.has_relative_imports=True for {caller_source!r}"
+        )
+        assert visitor.opaque_imports == set(), f"expected empty opaque_imports, got {visitor.opaque_imports}"
+        assert visitor.star_imports == set(), f"expected empty star_imports, got {visitor.star_imports}"
+
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        caller_dir = tmp_path / "tests" / "sub"
+        caller_dir.mkdir(parents=True, exist_ok=True)
+        caller_path = caller_dir / "test_relative_caller.py"
+        caller_path.write_text(data=caller_source, encoding="utf-8")
+
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps=set(),
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                caller_star_deps=set(),
+                caller_has_relative_imports=True,
+            )
+            is True
+        ), f"caller_has_relative_imports=True must fail closed for {caller_source!r}"
+
+        ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps=set(),
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                ancestor_access_cache=ancestor_access_cache,
+                caller_star_deps=set(),
+                caller_has_relative_imports=None,
+            )
+            is True
+        ), f"caller_has_relative_imports=None fallback must fail closed for {caller_source!r}"
+        assert ancestor_access_cache.get((caller_path, changed_file, "disk")) is True, (
+            f"expected fallback result cached as True, got {ancestor_access_cache}"
+        )
+
+    def test_relative_import_inside_safe_type_checking_keeps_flag_false(self, tmp_path: Path) -> None:
+        """Relative imports inside a safe top-level if TYPE_CHECKING: block keep has_relative_imports=False."""
+        caller_source = (
+            "from typing import TYPE_CHECKING\n\n"
+            "if TYPE_CHECKING:\n"
+            "    from .. import pkg\n"
+            "    from .reexport import Helper\n"
+        )
+        visitor = ImportVisitor()
+        visitor.visit(node=ast.parse(source=caller_source))
+        assert visitor.has_relative_imports is False, (
+            "relative imports inside safe top-level if TYPE_CHECKING: must keep has_relative_imports=False"
+        )
+        assert visitor.opaque_imports == set(), f"expected empty opaque_imports, got {visitor.opaque_imports}"
+        assert visitor.star_imports == set(), f"expected empty star_imports, got {visitor.star_imports}"
+
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        caller_dir = tmp_path / "tests" / "sub"
+        caller_dir.mkdir(parents=True, exist_ok=True)
+        caller_path = caller_dir / "test_type_checking_relative.py"
+        caller_path.write_text(data=caller_source, encoding="utf-8")
+
+        assert (
+            _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps=set(),
+                changed_file=changed_file,
+                repo_root=tmp_path,
+                caller_star_deps=set(),
+                caller_has_relative_imports=None,
+            )
+            is False
+        ), "relative imports inside safe top-level if TYPE_CHECKING: must not fail closed"
+
+
+class TestRound6SoundnessRegressions:
+    """Regression tests for Round-6 soundness fixes."""
+
+    def test_syntax_error_caller_without_star_or_relative_import_fails_closed(self, tmp_path: Path) -> None:
+        """Broken Python caller without `import *` or `from .` returns None from star extractor and fails closed."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(data="def modified_fn() -> int:\n    return 1\n", encoding="utf-8")
+
+        other_dir = tmp_path / "other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        other_dep = other_dir / "dep.py"
+        other_dep.write_text(data="VALUE = 1\n", encoding="utf-8")
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        caller_path = tests_dir / "test_broken_caller.py"
+        caller_path.write_text(data="import other.dep as dep\ndef broken(:\n", encoding="utf-8")
+
+        star_imports = _extract_file_star_imports(file_path=caller_path, repo_root=tmp_path)
+        assert star_imports is None, (
+            f"SyntaxError caller without star/relative import must return None, got {star_imports}"
+        )
+
+        ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
+        is_unsafe = _caller_has_unsafe_ancestor_access(
+            caller_path=caller_path,
+            caller_opaque_deps={other_dep},
+            changed_file=changed_file,
+            repo_root=tmp_path,
+            ancestor_access_cache=ancestor_access_cache,
+            caller_star_deps=None,
+            caller_has_relative_imports=False,
+        )
+        assert is_unsafe is True, (
+            f"SyntaxError caller without star/relative import must fail closed (True), got {is_unsafe}"
+        )
+        assert ancestor_access_cache.get((caller_path, changed_file, "disk")) is True, (
+            f"expected fail-closed True cached for SyntaxError caller, got {ancestor_access_cache}"
+        )
+
+    def test_broken_conftest_without_star_or_relative_import_selects_test_end_to_end(self, git_repo: Path) -> None:
+        """SyntaxError conftest.py (`import pkg` + broken syntax) fails closed in _check_test_impact and analyzer."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": "def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            "tests/broken_conftest/conftest.py": "import pkg\ndef broken(:\n",
+            "tests/broken_conftest/test_sample.py": (
+                "from pkg.changed import safe_fn\n\ndef test_sample() -> None:\n    assert safe_fn() == 2\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": "def modified_fn() -> int:\n    return 42\n\ndef safe_fn() -> int:\n    return 2\n",
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        conftest_path = base_paths["tests/broken_conftest/conftest.py"].resolve()
+        test_file = base_paths["tests/broken_conftest/test_sample.py"].resolve()
+        node_id = "tests/broken_conftest/test_sample.py::test_sample"
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        direct_marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_sample",
+            node_id=node_id,
+            dependencies={conftest_path, changed_path},
+            test_file_dependencies={changed_path},
+            symbol_imports={changed_path: {"safe_fn"}},
+        )
+        impact_entry = _check_test_impact(
+            node_id=node_id,
+            marked_test=direct_marked_test,
+            changed_set={changed_path},
+            repo_root=git_repo,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_path: classification},
+            conftest_symbol_imports={conftest_path: {}},
+            conftest_opaque_deps={conftest_path: set()},
+            conftest_has_relative_imports={conftest_path: None},
+        )
+        assert impact_entry is not None, (
+            f"broken conftest.py must fail closed and select test in _check_test_impact, got {impact_entry}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_file,
+                test_name="test_sample",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        assert analyzer.conftest_has_relative_imports.get(conftest_path) is None, (
+            f"expected None conftest_has_relative_imports for broken conftest, got {analyzer.conftest_has_relative_imports}"
+        )
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is True, f"broken conftest.py must fail closed in analyzer, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+            f"expected {node_id} selected for broken conftest.py, got {impact.affected_tests}"
+        )
+
+    def test_caller_has_relative_imports_none_empty_opaque_deps_inspects_pinned_ancestor_import(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """caller_has_relative_imports=None with empty opaque_deps inspects pinned `import pkg` via AST inspector."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": "def modified_fn() -> int:\n    return 1\n",
+            "tests/pinned_caller.py": "import pkg\n\ndef helper() -> int:\n    return pkg.changed.modified_fn()\n",
+        }
+        committed_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        pinned_head_sha = _resolve_local_head_sha(repo_root=git_repo)
+        assert pinned_head_sha is not None, "expected non-None local HEAD SHA in git_repo"
+
+        changed_path = committed_paths["pkg/changed.py"].resolve()
+        caller_path = committed_paths["tests/pinned_caller.py"].resolve()
+        # Clean worktree copy proves the pinned revision (`import pkg`) is what drives inspection.
+        caller_path.write_text(data="def helper() -> int:\n    return 0\n", encoding="utf-8")
+
+        ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
+        with patch(
+            target="scripts.tests_analyzer.pytest_marker_analyzer._inspect_caller_ancestor_access",
+            wraps=_inspect_caller_ancestor_access,
+        ) as mock_inspect:
+            is_unsafe = _caller_has_unsafe_ancestor_access(
+                caller_path=caller_path,
+                caller_opaque_deps=set(),
+                changed_file=changed_path,
+                repo_root=git_repo,
+                local_head_ref=pinned_head_sha,
+                ancestor_access_cache=ancestor_access_cache,
+                caller_star_deps=set(),
+                caller_has_relative_imports=None,
+            )
+
+        assert mock_inspect.call_count == 1, (
+            f"expected _inspect_caller_ancestor_access called once, got {mock_inspect.call_count}"
+        )
+        assert is_unsafe is True, f"expected True for pinned `import pkg` caller, got {is_unsafe}"
+        assert ancestor_access_cache.get((caller_path, changed_path, f"git:{pinned_head_sha}")) is True, (
+            f"expected True cached for pinned revision, got {ancestor_access_cache}"
+        )
+
+    def test_direct_unmodified_symbol_import_conftest_ancestor_bypass_selects_test(self, git_repo: Path) -> None:
+        """Direct unmodified symbol import in test_a.py still selects test when conftest.py accesses changed via `import pkg`."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": "def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            "tests/conftest.py": (
+                "import pytest\n"
+                "import pkg\n\n"
+                "@pytest.fixture\n"
+                "def ancestor_fixture() -> int:\n"
+                "    return pkg.changed.modified_fn()\n"
+            ),
+            "tests/test_a.py": (
+                "from pkg.changed import safe_fn\n\n"
+                "def test_a(ancestor_fixture: int) -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert ancestor_fixture == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": "def modified_fn() -> int:\n    return 42\n\ndef safe_fn() -> int:\n    return 2\n",
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        pkg_init_path = base_paths["pkg/__init__.py"].resolve()
+        conftest_path = base_paths["tests/conftest.py"].resolve()
+        test_file = base_paths["tests/test_a.py"].resolve()
+        node_id = "tests/test_a.py::test_a"
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        direct_marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_a",
+            node_id=node_id,
+            dependencies={conftest_path, pkg_init_path, changed_path},
+            test_file_dependencies={changed_path},
+            conftest_dependencies=frozenset({conftest_path, pkg_init_path}),
+            fixtures={"ancestor_fixture"},
+            symbol_imports={changed_path: {"safe_fn"}},
+        )
+        fallback_affected, fallback_deps = _check_transitive_and_conftest_fallback(
+            changed_file=changed_path,
+            marked_test=direct_marked_test,
+            classification=classification,
+            conftest_symbol_imports={conftest_path: {}},
+            conftest_opaque_deps={conftest_path: {pkg_init_path}},
+            modified_symbols_cache={changed_path: classification},
+            fixtures_dict={},
+            repo_root=git_repo,
+            conftest_has_relative_imports={conftest_path: False},
+        )
+        assert fallback_affected is True, (
+            f"conftest ancestor access must not be bypassed by direct unmodified symbol import, "
+            f"got ({fallback_affected}, {fallback_deps})"
+        )
+        assert any("tests/conftest.py" in dep_entry for dep_entry in fallback_deps), (
+            f"expected tests/conftest.py in fallback_deps, got {fallback_deps}"
+        )
+
+        impact_entry = _check_test_impact(
+            node_id=node_id,
+            marked_test=direct_marked_test,
+            changed_set={changed_path},
+            repo_root=git_repo,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_path: classification},
+            conftest_symbol_imports={conftest_path: {}},
+            conftest_opaque_deps={conftest_path: {pkg_init_path}},
+            conftest_has_relative_imports={conftest_path: False},
+        )
+        assert impact_entry is not None, (
+            f"_check_test_impact must select test_a.py on conftest ancestor access, got {impact_entry}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_file,
+                test_name="test_a",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        analyzed_test = analyzer.marked_tests[node_id]
+        assert changed_path not in analyzed_test.conftest_dependencies, (
+            f"expected changed_path absent from conftest_dependencies, got {analyzed_test.conftest_dependencies}"
+        )
+        assert pkg_init_path in analyzed_test.conftest_dependencies, (
+            f"expected pkg/__init__.py in conftest_dependencies, got {analyzed_test.conftest_dependencies}"
+        )
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is True, f"expected test_a selected in analyzer, got {impact}"
+        assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+            f"expected {node_id} selected in analyzer, got {impact.affected_tests}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("import_style", "hop_depth"),
+        argvalues=[
+            pytest.param("opaque", 1, id="opaque-direct-hop1"),
+            pytest.param("opaque", 3, id="opaque-direct-hop3"),
+            pytest.param("symbol", 1, id="symbol-direct-hop1"),
+            pytest.param("symbol", 2, id="symbol-direct-hop2"),
+            pytest.param("symbol", 3, id="symbol-direct-hop3"),
+        ],
+    )
+    def test_direct_unmodified_symbol_import_other_direct_import_ancestor_bypass_selects_test(
+        self,
+        tmp_path: Path,
+        import_style: str,
+        hop_depth: int,
+    ) -> None:
+        """Other direct import (opaque or symbol) reaching ancestor `import pkg` at hop 1-3 selects test_a.py."""
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        changed_file = pkg_dir / "changed.py"
+        changed_file.write_text(
+            data="def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            encoding="utf-8",
+        )
+
+        other_dir = tmp_path / "other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "__init__.py").write_text(data="", encoding="utf-8")
+        entry_module_name = "opaque_dep" if import_style == "opaque" else "inter"
+        entry_module_path = other_dir / f"{entry_module_name}.py"
+
+        extra_deps: set[Path] = set()
+        if hop_depth == 1:
+            entry_module_path.write_text(
+                data="import pkg\n\ndef helper() -> int:\n    return pkg.changed.modified_fn()\n",
+                encoding="utf-8",
+            )
+            expected_sneaky_module = f"other/{entry_module_name}.py"
+        elif hop_depth == 2:
+            hop2_sneaky = other_dir / "hop2_sneaky.py"
+            hop2_sneaky.write_text(
+                data="import pkg\n\ndef sneaky_call() -> int:\n    return pkg.changed.modified_fn()\n",
+                encoding="utf-8",
+            )
+            entry_module_path.write_text(
+                data="from other.hop2_sneaky import sneaky_call\n\ndef helper() -> int:\n    return sneaky_call()\n",
+                encoding="utf-8",
+            )
+            extra_deps.add(hop2_sneaky)
+            expected_sneaky_module = "other/hop2_sneaky.py"
+        else:
+            hop3_sneaky = other_dir / "hop3_sneaky.py"
+            hop3_sneaky.write_text(
+                data="import pkg\n\ndef sneaky_call() -> int:\n    return pkg.changed.modified_fn()\n",
+                encoding="utf-8",
+            )
+            hop2_bridge = other_dir / "hop2_bridge.py"
+            hop2_bridge.write_text(
+                data="from other.hop3_sneaky import sneaky_call\n\ndef hop2_call() -> int:\n    return sneaky_call()\n",
+                encoding="utf-8",
+            )
+            entry_module_path.write_text(
+                data="from other.hop2_bridge import hop2_call\n\ndef helper() -> int:\n    return hop2_call()\n",
+                encoding="utf-8",
+            )
+            extra_deps.update({hop2_bridge, hop3_sneaky})
+            expected_sneaky_module = "other/hop3_sneaky.py"
+
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        test_file = tests_dir / "test_a.py"
+        if import_style == "opaque":
+            test_source = (
+                "import other.opaque_dep as opaque_dep\n"
+                "from pkg.changed import safe_fn\n\n"
+                "def test_a() -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert opaque_dep.helper() == 1\n"
+            )
+            symbol_imports: dict[Path, set[str]] = {changed_file: {"safe_fn"}}
+            direct_opaque_imports: set[Path] = {entry_module_path}
+        else:
+            test_source = (
+                "from other.inter import helper\n"
+                "from pkg.changed import safe_fn\n\n"
+                "def test_a() -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert helper() == 1\n"
+            )
+            symbol_imports = {changed_file: {"safe_fn"}, entry_module_path: {"helper"}}
+            direct_opaque_imports = set()
+        test_file.write_text(data=test_source, encoding="utf-8")
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        all_deps = {changed_file, entry_module_path} | extra_deps
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_a",
+            node_id="tests/test_a.py::test_a",
+            dependencies=all_deps,
+            test_file_dependencies=all_deps,
+            transitive_test_file_dependencies=extra_deps,
+            symbol_imports=symbol_imports,
+            direct_opaque_imports=direct_opaque_imports,
+        )
+
+        fallback_affected, fallback_deps = _check_transitive_and_conftest_fallback(
+            changed_file=changed_file,
+            marked_test=marked_test,
+            classification=classification,
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+            modified_symbols_cache={changed_file: classification},
+            fixtures_dict={},
+            repo_root=tmp_path,
+        )
+        assert fallback_affected is True, (
+            f"{import_style} direct import hop-{hop_depth} ancestor access must fail closed, "
+            f"got ({fallback_affected}, {fallback_deps})"
+        )
+        assert any(expected_sneaky_module in dep_entry for dep_entry in fallback_deps), (
+            f"expected {expected_sneaky_module} in fallback_deps, got {fallback_deps}"
+        )
+
+        impact_entry = _check_test_impact(
+            node_id=marked_test.node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+            conftest_symbol_imports={},
+            conftest_opaque_deps={},
+        )
+        assert impact_entry is not None, (
+            f"{import_style} direct import hop-{hop_depth} ancestor access must select test_a.py, got {impact_entry}"
+        )
+
+    def test_direct_unmodified_symbol_import_clean_conftest_and_other_imports_not_selected(
+        self, git_repo: Path
+    ) -> None:
+        """Negative control: direct unmodified symbol import + clean conftest.py + clean other.inter returns None."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": "def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n",
+            "other/__init__.py": "",
+            "other/inter.py": "def helper() -> int:\n    return 3\n",
+            "other/opaque_dep.py": "VALUE = 4\n",
+            "tests/conftest.py": (
+                "import pytest\n"
+                "from other.inter import helper\n\n"
+                "@pytest.fixture\n"
+                "def clean_fixture() -> int:\n"
+                "    return helper()\n"
+            ),
+            "tests/test_a.py": (
+                "import other.opaque_dep as opaque_dep\n"
+                "from other.inter import helper\n"
+                "from pkg.changed import safe_fn\n\n"
+                "def test_a(clean_fixture: int) -> None:\n"
+                "    assert safe_fn() == 2\n"
+                "    assert helper() == 3\n"
+                "    assert opaque_dep.VALUE == 4\n"
+                "    assert clean_fixture == 3\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": "def modified_fn() -> int:\n    return 42\n\ndef safe_fn() -> int:\n    return 2\n",
+            },
+            message="modify modified_fn",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        inter_path = base_paths["other/inter.py"].resolve()
+        opaque_dep_path = base_paths["other/opaque_dep.py"].resolve()
+        conftest_path = base_paths["tests/conftest.py"].resolve()
+        test_file = base_paths["tests/test_a.py"].resolve()
+        node_id = "tests/test_a.py::test_a"
+
+        classification = SymbolClassification(modified_symbols={"modified_fn"}, new_symbols=set())
+        direct_marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_a",
+            node_id=node_id,
+            dependencies={conftest_path, changed_path, inter_path, opaque_dep_path},
+            test_file_dependencies={changed_path, inter_path, opaque_dep_path},
+            conftest_dependencies=frozenset({conftest_path, inter_path}),
+            fixtures={"clean_fixture"},
+            symbol_imports={changed_path: {"safe_fn"}, inter_path: {"helper"}},
+            direct_opaque_imports={opaque_dep_path},
+        )
+        fallback_affected, fallback_deps = _check_transitive_and_conftest_fallback(
+            changed_file=changed_path,
+            marked_test=direct_marked_test,
+            classification=classification,
+            conftest_symbol_imports={conftest_path: {inter_path: {"helper"}}},
+            conftest_opaque_deps={conftest_path: set()},
+            modified_symbols_cache={changed_path: classification},
+            fixtures_dict={},
+            repo_root=git_repo,
+            conftest_has_relative_imports={conftest_path: False},
+        )
+        assert (fallback_affected, fallback_deps) == (False, []), (
+            f"clean conftest and clean other imports must not false-positive, "
+            f"got ({fallback_affected}, {fallback_deps})"
+        )
+
+        impact_entry = _check_test_impact(
+            node_id=node_id,
+            marked_test=direct_marked_test,
+            changed_set={changed_path},
+            repo_root=git_repo,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_path: classification},
+            conftest_symbol_imports={conftest_path: {inter_path: {"helper"}}},
+            conftest_opaque_deps={conftest_path: set()},
+            conftest_has_relative_imports={conftest_path: False},
+        )
+        assert impact_entry is None, (
+            f"clean conftest and clean other imports must return None from _check_test_impact, got {impact_entry}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_file,
+                test_name="test_a",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+        assert impact.should_run_tests is False, (
+            f"clean conftest and clean other imports must not select test_a in analyzer, got {impact}"
+        )
+        assert impact.affected_tests == [], f"expected empty affected_tests, got {impact.affected_tests}"
