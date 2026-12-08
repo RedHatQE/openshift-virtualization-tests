@@ -16,7 +16,7 @@ from utilities.constants import HOTPLUG_DISK_SCSI_BUS, HOTPLUG_DISK_SERIAL, HOTP
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.storage import (
     assert_disk_serial,
-    assert_hotplugvolume_nonexist,
+    assert_persisted_hotplug_volume,
     create_dv,
     data_volume_template_with_source_ref_dict,
     virtctl_volume,
@@ -171,7 +171,11 @@ class TestHotPlugWithPersist:
         wait_for_vm_volume_ready(
             vm=fedora_vm_for_hotplug_scope_class, volume_name=blank_disk_dv_multi_storage_scope_class.name
         )
-        assert_hotplugvolume_nonexist(vm=fedora_vm_for_hotplug_scope_class)
+        # --persist keeps the volume hotplugged; do not expect the hotplugVolume marker to disappear.
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+        )
         assert_disk_bus(
             vm=fedora_vm_for_hotplug_scope_class,
             volume=blank_disk_dv_multi_storage_scope_class,
@@ -215,7 +219,11 @@ class TestHotPlugWithSerialPersist:
             vm=fedora_vm_for_hotplug_scope_class, volume_name=blank_disk_dv_multi_storage_scope_class.name
         )
         assert_disk_serial(vm=fedora_vm_for_hotplug_scope_class)
-        assert_hotplugvolume_nonexist(vm=fedora_vm_for_hotplug_scope_class)
+        # --persist keeps the volume hotplugged; do not expect the hotplugVolume marker to disappear.
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+        )
 
     @pytest.mark.polarion("CNV-6425b")
     @pytest.mark.dependency(depends=["test_hotplug_volume_with_persist"])
@@ -256,7 +264,11 @@ class TestHotPlugWindows:
             command=shlex.split("wmic diskdrive get SerialNumber"),
             vm=vm_instance_multi_storage_scope_class,
         )
-        assert_hotplugvolume_nonexist(vm=vm_instance_multi_storage_scope_class)
+        # --persist keeps the volume hotplugged; do not expect the hotplugVolume marker to disappear.
+        assert_persisted_hotplug_volume(
+            vm=vm_instance_multi_storage_scope_class,
+            volume_name=blank_disk_dv_multi_storage_scope_class.name,
+        )
 
     @pytest.mark.polarion("CNV-11391")
     @pytest.mark.dependency(depends=["test_windows_hotplug"])

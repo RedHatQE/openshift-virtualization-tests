@@ -802,10 +802,30 @@ def assert_disk_serial(vm, command=shlex.split("sudo ls /dev/disk/by-id")):
     ), f"hotplug disk serial id {HOTPLUG_DISK_SERIAL} is not in VM"
 
 
-def assert_hotplugvolume_nonexist(vm):
-    volume_status = vm.vmi.instance.status.volumeStatus[0]
-    assert HOTPLUG_VOLUME not in volume_status, (
-        f"{HOTPLUG_VOLUME} in {volume_status}, hotplug disk should become a regular disk for VM"
+def get_vmi_volume_status(vm, volume_name):
+    """Return the VMI volumeStatus entry for volume_name, or None if missing."""
+    for volume_status in vm.vmi.instance.status.volumeStatus:
+        if volume_status.get("name") == volume_name:
+            return volume_status
+    return None
+
+
+def assert_persisted_hotplug_volume(vm, volume_name):
+    """Assert a --persist hotplugged volume is still attached and still hotplugged.
+
+    CNV-63002 / product behavior with HotplugVolumes:
+    virtctl addvolume --persist keeps the volume on the VM as hotpluggable.
+    So after attach (and after restart), the disk is still there and
+    volumeStatus still has the hotplugVolume marker.
+
+    Old helper assert_hotplugvolume_nonexist expected the opposite (marker gone /
+    "became a regular disk"). That was wrong for this model.
+    """
+    volume_status = get_vmi_volume_status(vm=vm, volume_name=volume_name)
+    assert volume_status, f"Persisted hotplug volume {volume_name} is missing from VMI status"
+    # Use .get(): on ResourceField, `key in status` is unreliable (false negatives).
+    assert volume_status.get(HOTPLUG_VOLUME) is not None, (
+        f"Persisted volume {volume_name} should remain hotplugged (still unpluggable); status={volume_status}"
     )
 
 

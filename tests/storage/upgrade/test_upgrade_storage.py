@@ -20,7 +20,7 @@ from tests.upgrade_params import (
 from utilities.constants import DEPENDENCY_SCOPE_SESSION, HOTPLUG_DISK_VIRTIO_BUS, QUARANTINED
 from utilities.storage import (
     assert_disk_serial,
-    assert_hotplugvolume_nonexist,
+    assert_persisted_hotplug_volume,
     run_command_on_vm_and_check_output,
     wait_for_vm_volume_ready,
 )
@@ -110,7 +110,11 @@ class TestUpgradeStorage:
             volume=blank_disk_dv_with_default_sc,
             expected_bus=HOTPLUG_DISK_VIRTIO_BUS,
         )
-        assert_hotplugvolume_nonexist(vm=fedora_vm_for_hotplug_upg)
+        # --persist keeps the volume hotplugged; do not expect the hotplugVolume marker to disappear.
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_upg,
+            volume_name=blank_disk_dv_with_default_sc.name,
+        )
 
     """ Post-upgrade tests """
 
@@ -210,5 +214,9 @@ class TestUpgradeStorage:
             volume=blank_disk_dv_with_default_sc,
             expected_bus=HOTPLUG_DISK_VIRTIO_BUS,
         )
-        assert_hotplugvolume_nonexist(vm=fedora_vm_for_hotplug_upg)
+        # --persist keeps the volume hotplugged; do not expect the hotplugVolume marker to disappear.
+        assert_persisted_hotplug_volume(
+            vm=fedora_vm_for_hotplug_upg,
+            volume_name=blank_disk_dv_with_default_sc.name,
+        )
         migrate_vm_and_verify(vm=fedora_vm_for_hotplug_upg, check_ssh_connectivity=True)
