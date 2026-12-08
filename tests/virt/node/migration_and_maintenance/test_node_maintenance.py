@@ -13,10 +13,8 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 from tests.os_params import (
     RHEL_LATEST,
     RHEL_LATEST_LABELS,
-    RHEL_LATEST_OS,
     WINDOWS_LATEST,
     WINDOWS_LATEST_LABELS,
-    WINDOWS_LATEST_OS,
 )
 from tests.virt.utils import running_sleep_in_linux
 from utilities.constants import OS_PROC_NAME, TIMEOUT_30SEC
@@ -83,10 +81,10 @@ def get_migration_job(dyn_client, namespace):
 
 
 @pytest.fixture()
-def no_migration_job(admin_client, golden_image_vm_instance_from_template_multi_storage_scope_class):
+def no_migration_job(admin_client, vm_for_test_from_template_scope_class):
     migration_job = get_migration_job(
         dyn_client=admin_client,
-        namespace=golden_image_vm_instance_from_template_multi_storage_scope_class.namespace,
+        namespace=vm_for_test_from_template_scope_class.namespace,
     )
     if migration_job:
         migration_job.delete(wait=True)
@@ -117,15 +115,10 @@ def test_node_drain_using_console_fedora(
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_multi_storage_scope_class,"
-    "golden_image_vm_instance_from_template_multi_storage_scope_class",
+    "golden_image_data_source_for_test_scope_class, vm_for_test_from_template_scope_class",
     [
         pytest.param(
-            {
-                "dv_name": RHEL_LATEST_OS,
-                "image": RHEL_LATEST["image_path"],
-                "dv_size": RHEL_LATEST["dv_size"],
-            },
+            {"os_dict": RHEL_LATEST},
             {
                 "vm_name": "rhel8-template-node-maintenance",
                 "template_labels": RHEL_LATEST_LABELS,
@@ -134,30 +127,25 @@ def test_node_drain_using_console_fedora(
     ],
     indirect=True,
 )
-@pytest.mark.usefixtures("cluster_cpu_model_scope_class", "golden_image_data_volume_multi_storage_scope_class")
+@pytest.mark.usefixtures("cluster_cpu_model_scope_class")
 @pytest.mark.ibm_bare_metal
 @pytest.mark.usefixtures("no_migration_job")
 class TestNodeMaintenanceRHEL:
     @pytest.mark.polarion("CNV-2292")
     def test_node_drain_using_console_rhel(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         admin_client,
     ):
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         drain_using_console(admin_client=admin_client, source_node=vm.privileged_vmi.virt_launcher_pod.node, vm=vm)
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_multi_storage_scope_class,"
-    "golden_image_vm_instance_from_template_multi_storage_scope_class",
+    "golden_image_data_source_for_test_scope_class, vm_for_test_from_template_scope_class",
     [
         pytest.param(
-            {
-                "dv_name": WINDOWS_LATEST_OS,
-                "image": WINDOWS_LATEST.get("image_path"),
-                "dv_size": WINDOWS_LATEST.get("dv_size"),
-            },
+            {"os_dict": WINDOWS_LATEST},
             {
                 "vm_name": "wind-template-node-cordon-and-drain",
                 "template_labels": WINDOWS_LATEST_LABELS,
@@ -167,17 +155,17 @@ class TestNodeMaintenanceRHEL:
     ],
     indirect=True,
 )
-@pytest.mark.usefixtures("cluster_modern_cpu_model_scope_class", "golden_image_data_volume_multi_storage_scope_class")
+@pytest.mark.usefixtures("cluster_modern_cpu_model_scope_class")
 @pytest.mark.ibm_bare_metal
 @pytest.mark.usefixtures("no_migration_job")
 class TestNodeCordonAndDrain:
     @pytest.mark.polarion("CNV-2048")
     def test_node_drain_template_windows(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         admin_client,
     ):
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         drain_using_console_windows(
             admin_client=admin_client, source_node=vm.privileged_vmi.virt_launcher_pod.node, vm=vm
         )
@@ -185,10 +173,10 @@ class TestNodeCordonAndDrain:
     @pytest.mark.polarion("CNV-4906")
     def test_node_cordon_template_windows(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         admin_client,
     ):
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         with node_mgmt_console(
             admin_client=admin_client,
             node=vm.privileged_vmi.virt_launcher_pod.node,
