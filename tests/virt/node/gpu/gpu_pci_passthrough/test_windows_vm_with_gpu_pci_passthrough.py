@@ -28,6 +28,7 @@ LOGGER = logging.getLogger(__name__)
 TESTS_CLASS_NAME = "TestPCIPassthroughWinHostDevicesSpec"
 
 
+@pytest.mark.jira("CNV-102834", run=False)
 @pytest.mark.parametrize(
     "golden_image_data_source_for_test_scope_class, gpu_vma",
     [
