@@ -88,6 +88,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _narrow_intermediate_affected_symbols,
     _nodes_behaviorally_equal,
     _non_behavioral_class_members,
+    _parse_diff_for_changed_lines,
     _parse_diff_for_functions,
     _prefetch_pr_diffs,
     _read_intermediate_source,
@@ -101,6 +102,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _scope_entry_depends_on_items,
     _source_comment_and_blank_lines,
     _statement_skeleton,
+    _static_top_level_defined_names,
     _unchanged_import_binding_names,
     _unsafe_type_checking_guard_dumps,
     get_pr_file_diff,
@@ -4981,13 +4983,6 @@ class TestAstBehavioralEquivalence:
 class TestFetchOldFileSourceRevision:
     """The old file must come from the revision the diff was computed against."""
 
-    @staticmethod
-    def _json_response(payload: dict) -> MagicMock:
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.read.return_value = json.dumps(payload).encode()
-        return response
-
     def test_local_mode_reads_the_merge_base(self, tmp_path: Path) -> None:
         """``git diff main...HEAD`` is relative to the merge base, not to main's tip."""
         file_path = tmp_path / "module.py"
@@ -5039,15 +5034,15 @@ class TestFetchOldFileSourceRevision:
         """The pull-request patch is relative to the merge base, so the Contents API must use it."""
         file_path = tmp_path / "module.py"
         file_path.write_text(data="def helper():\n    return True\n", encoding="utf-8")
-        compare_response = self._json_response(payload={"merge_base_commit": {"sha": "mergebasesha"}})
-        contents_response = self._json_response(
+        compare_response = build_json_response(payload={"merge_base_commit": {"sha": "mergebasesha"}})
+        contents_response = build_json_response(
             payload={
                 "type": "file",
                 "encoding": "base64",
                 "content": base64.b64encode(b"def helper():\n    return False\n").decode(),
             }
         )
-        tree_response = self._json_response(payload={"tree": [{"path": "module.py", "mode": "100644", "type": "blob"}]})
+        tree_response = build_json_response(payload={"tree": [{"path": "module.py", "mode": "100644", "type": "blob"}]})
 
         with (
             patch(
@@ -21006,7 +21001,11 @@ class TestCodeRabbitRound8Regressions:
     ) -> None:
         """Non-Name receiver calls, local receiver aliases, and receiver-containing args keep read impacted."""
         base_reader_source = (
-            "class Reader:\n"
+            "class BaseReader:\n"
+            "    @staticmethod\n"
+            "    def read_value(instance) -> int:\n"
+            "        return instance.value\n\n"
+            "class Reader(BaseReader):\n"
             "    @property\n"
             "    def value(self) -> int:\n"
             "        return 1\n\n"
@@ -21507,7 +21506,11 @@ class TestCodeRabbitRound8Regressions:
     ) -> None:
         """Local aliases of type(self), super(), self.clone(), and conditional expressions keep read impacted."""
         base_reader_source = (
-            "class Reader:\n"
+            "class BaseReader:\n"
+            "    @staticmethod\n"
+            "    def read_value(instance) -> int:\n"
+            "        return instance.value\n\n"
+            "class Reader(BaseReader):\n"
             "    @property\n"
             "    def value(self) -> int:\n"
             "        return 1\n\n"
@@ -24632,10 +24635,10 @@ class TestRound2SoundnessRegressions:
             "import typing\n\n"
             "typing.TYPE_CHECKING = True\n"
             "from typing import TYPE_CHECKING\n\n"
-            "if TYPE_CHECKING:\n"
-            "    run()\n\n"
             "def run() -> int:\n"
             "    return 1\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n\n"
             "def helper() -> int:\n"
             "    return 2\n"
         )
@@ -24643,11 +24646,11 @@ class TestRound2SoundnessRegressions:
             "import typing\n\n"
             "typing.TYPE_CHECKING = True\n"
             "from typing import TYPE_CHECKING\n\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
             "if TYPE_CHECKING:\n"
             "    run()\n"
             "    run()\n\n"
-            "def run() -> int:\n"
-            "    return 1\n\n"
             "def helper() -> int:\n"
             "    return 2\n"
         )
@@ -26768,3 +26771,1338 @@ class TestRound6SoundnessRegressions:
             f"clean conftest and clean other imports must not select test_a in analyzer, got {impact}"
         )
         assert impact.affected_tests == [], f"expected empty affected_tests, got {impact.affected_tests}"
+
+
+class TestCodeRabbitRound9Regressions:
+    """Regression tests for CodeRabbit Round-9 findings (1, 3, 4, 5, 6, 9)."""
+
+    @pytest.mark.parametrize(
+        argnames=("hop_four_symbol", "expect_selected"),
+        argvalues=[
+            pytest.param("modified_fn", True, id="deep-chain-calls-modified"),
+            pytest.param("safe_fn", False, id="deep-chain-calls-only-safe-control"),
+        ],
+    )
+    def test_shallow_safe_import_does_not_clear_deeper_affected_path(
+        self,
+        git_repo: Path,
+        hop_four_symbol: str,
+        expect_selected: bool,
+    ) -> None:
+        """Finding 1: shallow import of leaf.safe_fn must not hide deeper hop_two->hop_three->hop_four->leaf path."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/leaf.py": ("def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n"),
+            "pkg/hop_four.py": (
+                f"from pkg.leaf import {hop_four_symbol}\n\ndef run_four() -> int:\n    return {hop_four_symbol}()\n"
+            ),
+            "pkg/hop_three.py": (
+                "from pkg.hop_four import run_four\n\ndef run_three() -> int:\n    return run_four()\n"
+            ),
+            "pkg/hop_two.py": (
+                "from pkg.hop_three import run_three\n\ndef run_two() -> int:\n    return run_three()\n"
+            ),
+            "pkg/inter.py": (
+                "from pkg.hop_two import run_two\n"
+                "from pkg.leaf import safe_fn\n\n"
+                "def entry() -> int:\n"
+                "    return safe_fn() + run_two()\n"
+            ),
+            "tests/test_deep_chain.py": (
+                "import pytest\n"
+                "from pkg.inter import entry\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_deep_chain() -> None:\n"
+                "    assert entry() > 0\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/leaf.py": ("def modified_fn() -> int:\n    return 99\n\ndef safe_fn() -> int:\n    return 2\n"),
+            },
+            message="modify leaf.modified_fn",
+        )
+        leaf_path = feature_paths["pkg/leaf.py"].resolve()
+        test_path = base_paths["tests/test_deep_chain.py"].resolve()
+        node_id = "tests/test_deep_chain.py::test_deep_chain"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=test_path,
+                test_name="test_deep_chain",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[leaf_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"hop_four calling {hop_four_symbol} expected should_run_tests={expect_selected}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"hop_four calling {hop_four_symbol} expected {expected_node_ids}, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("sys_prelude", "expect_safe_exemption"),
+        argvalues=[
+            pytest.param(
+                'import sys\n\nsys.modules["typing"].TYPE_CHECKING = True\n',
+                False,
+                id="sys-modules-typing-mutation",
+            ),
+            pytest.param(
+                'from sys import modules\n\nmodules["typing"].TYPE_CHECKING = True\n',
+                False,
+                id="from-sys-import-modules-mutation",
+            ),
+            pytest.param(
+                'import sys as runtime_sys\n\nruntime_sys.modules["typing"].TYPE_CHECKING = True\n',
+                False,
+                id="aliased-sys-modules-mutation",
+            ),
+            pytest.param(
+                "import sys\n\nIS_MODERN = sys.version_info >= (3, 11)\n",
+                True,
+                id="safe-sys-version-info-control",
+            ),
+        ],
+    )
+    def test_sys_modules_typing_mutation_disables_type_checking_exemption(
+        self,
+        git_repo: Path,
+        sys_prelude: str,
+        expect_safe_exemption: bool,
+    ) -> None:
+        """Finding 3: sys.modules['typing'] mutation disables safe TYPE_CHECKING exemption; sys.version_info keeps it."""
+        base_source = (
+            f"{sys_prelude}"
+            "from typing import TYPE_CHECKING\n\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n\n"
+            "def helper() -> int:\n"
+            "    return 2\n"
+        )
+        updated_source = (
+            f"{sys_prelude}"
+            "from typing import TYPE_CHECKING\n\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n"
+            "    run()\n\n"
+            "def helper() -> int:\n"
+            "    return 2\n"
+        )
+        parsed_base = ast.parse(source=base_source)
+        safe_indices = _safe_type_checking_stmt_indices(body=parsed_base.body)
+        unsafe_dumps = _unsafe_type_checking_guard_dumps(module=parsed_base)
+
+        commit_repo_files(repo_path=git_repo, files={"sys_guard.py": base_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"sys_guard.py": updated_source},
+            message="edit TYPE_CHECKING block",
+        )
+        classification = _extract_modified_symbols(
+            file_path=feature_paths["sys_guard.py"].resolve(),
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        if expect_safe_exemption:
+            assert len(safe_indices) == 1, f"safe sys.version_info must preserve exemption, got {safe_indices}"
+            assert unsafe_dumps == [], f"safe sys.version_info must have no unsafe guard dumps, got {unsafe_dumps}"
+            assert classification == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+                f"editing inert TYPE_CHECKING block with sys.version_info must return empty classification, "
+                f"got {classification}"
+            )
+        else:
+            assert safe_indices == set(), f"sys.modules mutation must disable exemption, got {safe_indices}"
+            assert len(unsafe_dumps) == 1, f"sys.modules mutation must flag guard as unsafe, got {unsafe_dumps}"
+            assert classification is None, (
+                f"editing TYPE_CHECKING block after sys.modules mutation must fail closed (None), got {classification}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("previous_rel_path", "new_rel_path", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "tests/old/test_case.py",
+                "tests/new/test_case.py",
+                True,
+                id="cross-directory-byte-identical-move",
+            ),
+            pytest.param(
+                "tests/same/test_old.py",
+                "tests/same/test_new.py",
+                False,
+                id="same-directory-byte-identical-rename-control",
+            ),
+        ],
+    )
+    def test_byte_identical_renamed_test_file_fixture_scope_change(
+        self,
+        tmp_path: Path,
+        previous_rel_path: str,
+        new_rel_path: str,
+        expect_selected: bool,
+    ) -> None:
+        """Finding 4: cross-directory move of byte-identical test file fails closed; same-dir rename stays empty."""
+        identical_test_source = (
+            "import pytest\n\n"
+            "@pytest.mark.smoke\n"
+            "def test_case(shared_fixture: int) -> None:\n"
+            "    assert shared_fixture == 1\n"
+        )
+        previous_path = tmp_path / previous_rel_path
+        new_path = tmp_path / new_rel_path
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        new_path.write_text(data=identical_test_source, encoding="utf-8")
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=None,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=identical_test_source,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=identical_test_source,
+            ),
+        ):
+            classification = _extract_modified_symbols(
+                file_path=new_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=previous_path,
+            )
+
+        if expect_selected:
+            assert classification is None, (
+                f"moving test file across directories ({previous_rel_path} -> {new_rel_path}) "
+                f"must fail closed (None), got {classification}"
+            )
+        else:
+            assert classification == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+                f"renaming byte-identical test file in same directory ({previous_rel_path} -> {new_rel_path}) "
+                f"must return empty SymbolClassification, got {classification}"
+            )
+
+        node_id = f"{new_rel_path}::test_case"
+        analyzer = MarkerTestAnalyzer(
+            marker_expression="smoke",
+            repo_root=tmp_path,
+            base_branch="main",
+            github_pr_info={"repo": "owner/repo", "pr_number": 9, "token": "token"},
+        )
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=new_path.resolve(),
+                test_name="test_case",
+                node_id=node_id,
+                dependencies={new_path.resolve()},
+                fixtures={"shared_fixture"},
+            ),
+        }
+
+        pr_files_response = build_pr_files_response(
+            files_payload=[
+                {
+                    "filename": new_rel_path,
+                    "previous_filename": previous_rel_path,
+                    "status": "renamed",
+                    "contents_url": f"https://api.github.com/repos/owner/repo/contents/{new_rel_path}?ref=head-sha",
+                }
+            ]
+        )
+        encoded_source = base64.b64encode(identical_test_source.encode()).decode()
+        urlopen_responses: list[MagicMock] = [pr_files_response]
+        if not expect_selected:
+            prev_parts = Path(previous_rel_path).parts
+            new_parts = Path(new_rel_path).parts
+            urlopen_responses.extend([
+                build_json_response(payload={"type": "file", "encoding": "base64", "content": encoded_source}),
+                build_json_response(
+                    payload={
+                        "tree": [{"path": prev_parts[0], "mode": "040000", "type": "tree", "sha": "old-tests-sha"}]
+                    }
+                ),
+                build_json_response(
+                    payload={"tree": [{"path": prev_parts[1], "mode": "040000", "type": "tree", "sha": "old-same-sha"}]}
+                ),
+                build_json_response(
+                    payload={"tree": [{"path": prev_parts[2], "mode": "100644", "type": "blob", "sha": "old-blob-sha"}]}
+                ),
+                build_json_response(payload={"type": "file", "encoding": "base64", "content": encoded_source}),
+                build_json_response(
+                    payload={"tree": [{"path": new_parts[0], "mode": "040000", "type": "tree", "sha": "new-tests-sha"}]}
+                ),
+                build_json_response(
+                    payload={"tree": [{"path": new_parts[1], "mode": "040000", "type": "tree", "sha": "new-same-sha"}]}
+                ),
+                build_json_response(
+                    payload={"tree": [{"path": new_parts[2], "mode": "100644", "type": "blob", "sha": "new-blob-sha"}]}
+                ),
+            ])
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_pr_head_and_base_shas",
+                return_value=("head-sha", "base-sha"),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_merge_base_sha",
+                return_value="merge-base-sha",
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.urllib.request.urlopen",
+                side_effect=urlopen_responses,
+            ),
+        ):
+            impact = analyzer.analyze_impact(changed_files=[new_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"rename {previous_rel_path} -> {new_rel_path} expected should_run_tests={expect_selected}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"rename {previous_rel_path} -> {new_rel_path} expected {expected_node_ids}, got {actual_node_ids}"
+        )
+
+    def test_modified_module_getattr_selects_dynamic_callers_and_excludes_static_control(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Finding 5: modified module __getattr__ selects direct, intermediate, and conftest dynamic callers only."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": (
+                "def static_ok() -> int:\n"
+                "    return 1\n\n"
+                "def __getattr__(name: str) -> int:\n"
+                '    if name == "DYNAMIC_VAL":\n'
+                "        return 10\n"
+                "    raise AttributeError(name)\n"
+            ),
+            "pkg/inter_dyn.py": (
+                "from pkg.changed import DYNAMIC_VAL\n\ndef read_dynamic() -> int:\n    return DYNAMIC_VAL\n"
+            ),
+            "pkg/inter_static.py": (
+                "from pkg.changed import static_ok\n\ndef read_static() -> int:\n    return static_ok()\n"
+            ),
+            "tests/direct/test_direct_from.py": (
+                "import pytest\n"
+                "from pkg.changed import DYNAMIC_VAL\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_direct_from() -> None:\n"
+                "    assert DYNAMIC_VAL == 20\n"
+            ),
+            "tests/direct/test_direct_attr.py": (
+                "import pytest\n"
+                "from pkg import changed\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_direct_attr() -> None:\n"
+                "    assert changed.DYNAMIC_VAL == 20\n"
+            ),
+            "tests/inter/test_inter_dyn.py": (
+                "import pytest\n"
+                "from pkg.inter_dyn import read_dynamic\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_inter_dyn() -> None:\n"
+                "    assert read_dynamic() == 20\n"
+            ),
+            "tests/conf_dyn/conftest.py": (
+                "import pytest\n"
+                "from pkg.changed import DYNAMIC_VAL\n\n"
+                "@pytest.fixture\n"
+                "def dynamic_fixture() -> int:\n"
+                "    return DYNAMIC_VAL\n"
+            ),
+            "tests/conf_dyn/test_conf_dyn.py": (
+                "import pytest\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_conf_dyn(dynamic_fixture: int) -> None:\n"
+                "    assert dynamic_fixture == 20\n"
+            ),
+            "tests/static_ctrl/conftest.py": (
+                "import pytest\n"
+                "from pkg.changed import static_ok\n\n"
+                "@pytest.fixture\n"
+                "def static_fixture() -> int:\n"
+                "    return static_ok()\n"
+            ),
+            "tests/static_ctrl/test_static_only.py": (
+                "import pytest\n"
+                "from pkg.changed import static_ok\n"
+                "from pkg.inter_static import read_static\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_static_only(static_fixture: int) -> None:\n"
+                "    assert static_ok() == 1\n"
+                "    assert read_static() == 1\n"
+                "    assert static_fixture == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 20\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="modify module __getattr__",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=changed_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for modified __getattr__, got None"
+        assert "__getattr__" in classification.modified_symbols, (
+            f"expected '__getattr__' in modified_symbols, got {classification.modified_symbols}"
+        )
+        assert classification.static_defined_symbols == frozenset({"static_ok", "__getattr__"}), (
+            f"expected static_defined_symbols to contain static_ok and __getattr__, "
+            f"got {classification.static_defined_symbols}"
+        )
+
+        test_entries = [
+            ("tests/direct/test_direct_from.py", "test_direct_from"),
+            ("tests/direct/test_direct_attr.py", "test_direct_attr"),
+            ("tests/inter/test_inter_dyn.py", "test_inter_dyn"),
+            ("tests/conf_dyn/test_conf_dyn.py", "test_conf_dyn"),
+            ("tests/static_ctrl/test_static_only.py", "test_static_only"),
+        ]
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            f"{rel_path}::{test_name}": MarkedTest(
+                file_path=base_paths[rel_path].resolve(),
+                test_name=test_name,
+                node_id=f"{rel_path}::{test_name}",
+            )
+            for rel_path, test_name in test_entries
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+
+        assert impact.should_run_tests is True, f"expected dynamic __getattr__ callers to be selected, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        expected_node_ids = {
+            "tests/direct/test_direct_from.py::test_direct_from",
+            "tests/direct/test_direct_attr.py::test_direct_attr",
+            "tests/inter/test_inter_dyn.py::test_inter_dyn",
+            "tests/conf_dyn/test_conf_dyn.py::test_conf_dyn",
+        }
+        assert actual_node_ids == expected_node_ids, (
+            f"expected all dynamic __getattr__ callers selected and static control excluded, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_conftest", "new_conftest", "expect_structural"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "import pytest\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from collections.abc import Sequence\n\n"
+                    "@pytest.fixture\n"
+                    "def sample_fixture() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "import pytest\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from collections.abc import Sequence\n"
+                    "    from pathlib import Path\n\n"
+                    "@pytest.fixture\n"
+                    "def sample_fixture() -> int:\n"
+                    "    return 1\n"
+                ),
+                False,
+                id="safe-type-checking-import-edit",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "import pytest\n\n"
+                    "TYPE_CHECKING = True\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from collections.abc import Sequence\n\n"
+                    "@pytest.fixture\n"
+                    "def sample_fixture() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "import pytest\n\n"
+                    "TYPE_CHECKING = True\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from collections.abc import Sequence\n"
+                    "    from pathlib import Path\n\n"
+                    "@pytest.fixture\n"
+                    "def sample_fixture() -> int:\n"
+                    "    return 1\n"
+                ),
+                True,
+                id="unsafe-rebound-type-checking-guard",
+            ),
+            pytest.param(
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "import pytest\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from collections.abc import Sequence\n"
+                    "else:\n"
+                    "    RUNTIME_FLAG = 1\n\n"
+                    "@pytest.fixture\n"
+                    "def sample_fixture() -> int:\n"
+                    "    return 1\n"
+                ),
+                (
+                    "from typing import TYPE_CHECKING\n"
+                    "import pytest\n\n"
+                    "if TYPE_CHECKING:\n"
+                    "    from collections.abc import Sequence\n"
+                    "    from pathlib import Path\n"
+                    "else:\n"
+                    "    RUNTIME_FLAG = 1\n\n"
+                    "@pytest.fixture\n"
+                    "def sample_fixture() -> int:\n"
+                    "    return 1\n"
+                ),
+                True,
+                id="else-bearing-type-checking-guard",
+            ),
+        ],
+    )
+    def test_conftest_structural_check_strips_only_safe_type_checking_blocks(
+        self,
+        git_repo: Path,
+        old_conftest: str,
+        new_conftest: str,
+        expect_structural: bool,
+    ) -> None:
+        """Finding 6: safe TYPE_CHECKING edits in conftest avoid structural fallback; unsafe/else guards trigger it."""
+        has_structural = _has_structural_module_level_change(
+            old_tree=ast.parse(source=old_conftest),
+            new_tree=ast.parse(source=new_conftest),
+            strip_docstrings=True,
+        )
+        assert has_structural is expect_structural, (
+            f"expected _has_structural_module_level_change={expect_structural}, got {has_structural}"
+        )
+
+        modified_fixtures, modified_functions = extract_conftest_from_git_repo(
+            git_repo=git_repo,
+            old_source=old_conftest,
+            new_source=new_conftest,
+            extractor=_extract_modified_items_from_conftest,
+        )
+        if expect_structural:
+            assert (modified_fixtures, modified_functions) == (None, None), (
+                f"unsafe or else-bearing TYPE_CHECKING edit must trigger structural fallback (None, None), "
+                f"got ({modified_fixtures}, {modified_functions})"
+            )
+        else:
+            assert (modified_fixtures, modified_functions) == (set(), set()), (
+                f"safe TYPE_CHECKING import edit in conftest must not trigger structural fallback, "
+                f"got ({modified_fixtures}, {modified_functions})"
+            )
+
+    def test_git_diff_with_literal_form_feeds_preserves_changed_line_attribution(
+        self,
+        git_repo: Path,
+    ) -> None:
+        r"""Finding 9: literal form feeds (\x0c) in git diff must not shift line numbers or symbol attribution."""
+        old_source = (
+            'HEADER = "a\x0cb\x0cc"\n'
+            "UNCHANGED_ONE = 10\n"
+            "UNCHANGED_TWO = 20\n"
+            "TARGET = 1\n"
+            "TRAILING = 99\n"
+            "AFTER_TRAILING = 100\n"
+        )
+        new_source = (
+            'HEADER = "a\x0cb\x0cd"\n'
+            "UNCHANGED_ONE = 10\n"
+            "UNCHANGED_TWO = 20\n"
+            "TARGET = 2\n"
+            "TRAILING = 99\n"
+            "AFTER_TRAILING = 100\n"
+        )
+        commit_repo_files(repo_path=git_repo, files={"form_feed_mod.py": old_source}, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"form_feed_mod.py": new_source},
+            message="modify form-feed header and target",
+        )
+        module_path = feature_paths["form_feed_mod.py"].resolve()
+
+        diff_content = _get_diff_content(
+            file_path=module_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert diff_content is not None, "expected real git diff content for modified form_feed_mod.py"
+        assert "\x0c" in diff_content, "expected literal form-feed characters inside git diff output"
+
+        changed_lines = _parse_diff_for_changed_lines(diff_content=diff_content)
+        assert changed_lines == {1, 4}, (
+            f"literal form feeds must not shift diff line numbers; expected {{1, 4}}, got {changed_lines}"
+        )
+
+        classification = _extract_modified_symbols(
+            file_path=module_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for form-feed diff, got None"
+        assert classification.modified_symbols == {"HEADER", "TARGET"}, (
+            f"expected HEADER and TARGET attributed without line shift, got {classification.modified_symbols}"
+        )
+        assert "TRAILING" not in classification.modified_symbols, (
+            f"TRAILING must not be falsely attributed, got {classification.modified_symbols}"
+        )
+        assert "AFTER_TRAILING" not in classification.modified_symbols, (
+            f"AFTER_TRAILING must not be falsely attributed by form-feed line shift, "
+            f"got {classification.modified_symbols}"
+        )
+
+
+class TestCodeRabbitRound9Cycle1Regressions:
+    """Focused regression tests for CodeRabbit Round-9 Cycle 1 soundness fixes."""
+
+    def test_newly_added_getattr_stays_modified_with_old_and_new_static_intersection(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Newly added __getattr__ stays in modified_symbols with static_defined_symbols = old & new."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": "KEEP = 1\n",
+            "tests/test_dynamic.py": (
+                "import pytest\n"
+                "from pkg.changed import DYNAMIC_VAL\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_dynamic() -> None:\n"
+                "    assert DYNAMIC_VAL == 10\n"
+            ),
+            "tests/test_keep.py": (
+                "import pytest\n"
+                "from pkg.changed import KEEP\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_keep() -> None:\n"
+                "    assert KEEP == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "KEEP = 1\n"
+                    "NEW_STATIC = 2\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 10\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="add __getattr__ and NEW_STATIC",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=changed_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for newly added __getattr__, got None"
+        assert "__getattr__" in classification.modified_symbols, (
+            f"newly added __getattr__ must remain in modified_symbols, got {classification}"
+        )
+        assert "__getattr__" not in classification.new_symbols, (
+            f"newly added __getattr__ must not be stripped into new_symbols, got {classification}"
+        )
+        assert classification.static_defined_symbols == frozenset({"KEEP"}), (
+            f"expected static_defined_symbols = old & new == frozenset({{'KEEP'}}), "
+            f"got {classification.static_defined_symbols}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            "tests/test_dynamic.py::test_dynamic": MarkedTest(
+                file_path=base_paths["tests/test_dynamic.py"].resolve(),
+                test_name="test_dynamic",
+                node_id="tests/test_dynamic.py::test_dynamic",
+            ),
+            "tests/test_keep.py::test_keep": MarkedTest(
+                file_path=base_paths["tests/test_keep.py"].resolve(),
+                test_name="test_keep",
+                node_id="tests/test_keep.py::test_keep",
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+
+        assert impact.should_run_tests is True, f"expected dynamic caller selected, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {"tests/test_dynamic.py::test_dynamic"}, (
+            f"expected only test_dynamic selected, got {actual_node_ids}"
+        )
+
+    def test_new_static_binding_shadowing_old_getattr_selects_callers(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Adding BAR = 2 when old_module defines __getattr__ is not harmless new_symbols and selects callers."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": (
+                "KEEP = 1\n\n"
+                "def __getattr__(name: str) -> int:\n"
+                '    if name == "BAR":\n'
+                "        return 1\n"
+                "    raise AttributeError(name)\n"
+            ),
+            "tests/test_bar.py": (
+                "import pytest\n"
+                "from pkg.changed import BAR\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_bar() -> None:\n"
+                "    assert BAR == 2\n"
+            ),
+            "tests/test_keep.py": (
+                "import pytest\n"
+                "from pkg.changed import KEEP\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_keep() -> None:\n"
+                "    assert KEEP == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "KEEP = 1\n"
+                    "BAR = 2\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "BAR":\n'
+                    "        return 1\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="add BAR static binding shadowing old __getattr__",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+
+        classification = _extract_modified_symbols(
+            file_path=changed_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for BAR shadowing __getattr__, got None"
+        assert "BAR" in classification.modified_symbols, (
+            f"BAR shadowing old.__getattr__ must remain in modified_symbols, got {classification}"
+        )
+        assert "BAR" not in classification.new_symbols, (
+            f"BAR shadowing old.__getattr__ must not be classified as harmless new_symbols, got {classification}"
+        )
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            "tests/test_bar.py::test_bar": MarkedTest(
+                file_path=base_paths["tests/test_bar.py"].resolve(),
+                test_name="test_bar",
+                node_id="tests/test_bar.py::test_bar",
+            ),
+            "tests/test_keep.py::test_keep": MarkedTest(
+                file_path=base_paths["tests/test_keep.py"].resolve(),
+                test_name="test_keep",
+                node_id="tests/test_keep.py::test_keep",
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+
+        assert impact.should_run_tests is True, f"expected BAR caller selected, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {"tests/test_bar.py::test_bar"}, (
+            f"expected only test_bar selected when BAR shadows old.__getattr__, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("source_code", "expected_names"),
+        argvalues=[
+            pytest.param(
+                "x = 1\ny = 2\nkeep = 3\ndel (x, y)\n",
+                frozenset({"keep"}),
+                id="tuple-delete-removes-all-targets",
+            ),
+            pytest.param(
+                "x = 1\nkeep = 2\ndel [x]\n",
+                frozenset({"keep"}),
+                id="list-delete-removes-target",
+            ),
+        ],
+    )
+    def test_static_top_level_defined_names_removes_tuple_and_list_deleted_names(
+        self,
+        source_code: str,
+        expected_names: frozenset[str],
+    ) -> None:
+        """del (x, y) and del [x] remove deleted bindings from _static_top_level_defined_names."""
+        parsed_module = ast.parse(source=source_code)
+        actual_names = _static_top_level_defined_names(module=parsed_module)
+        assert actual_names == expected_names, (
+            f"expected static_defined_symbols={expected_names} for {source_code!r}, got {actual_names}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("intermediate_source", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "from pkg import changed\n\ndef read_value() -> int:\n    return changed.DYNAMIC_VAL\n",
+                True,
+                id="opaque-intermediate-bare-attr-dynamic",
+            ),
+            pytest.param(
+                "from pkg.changed import DYNAMIC_VAL\n\ndef read_value() -> int:\n    return DYNAMIC_VAL\n",
+                True,
+                id="opaque-intermediate-from-import-dynamic",
+            ),
+            pytest.param(
+                "from pkg.changed import static_ok\n\ndef read_value() -> int:\n    return static_ok()\n",
+                False,
+                id="opaque-intermediate-static-only-control",
+            ),
+        ],
+    )
+    def test_conftest_opaque_intermediate_getattr_completeness(
+        self,
+        git_repo: Path,
+        intermediate_source: str,
+        expect_selected: bool,
+    ) -> None:
+        """conftest -> opaque_intermediate -> changed_file selects tests when changed_file modifies __getattr__."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": (
+                "def static_ok() -> int:\n"
+                "    return 1\n\n"
+                "def __getattr__(name: str) -> int:\n"
+                '    if name == "DYNAMIC_VAL":\n'
+                "        return 10\n"
+                "    raise AttributeError(name)\n"
+            ),
+            "pkg/opaque_inter.py": intermediate_source,
+            "tests/conf_opaque/conftest.py": (
+                "import pytest\n"
+                "from pkg import opaque_inter\n\n"
+                "@pytest.fixture\n"
+                "def opaque_fixture() -> int:\n"
+                "    return opaque_inter.read_value()\n"
+            ),
+            "tests/conf_opaque/test_conf_opaque.py": (
+                "import pytest\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_conf_opaque(opaque_fixture: int) -> None:\n"
+                "    assert opaque_fixture > 0\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 20\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="modify __getattr__",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        node_id = "tests/conf_opaque/test_conf_opaque.py::test_conf_opaque"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/conf_opaque/test_conf_opaque.py"].resolve(),
+                test_name="test_conf_opaque",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"conftest -> opaque_inter expected should_run_tests={expect_selected}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, f"expected {expected_node_ids}, got {actual_node_ids}"
+
+    def test_direct_opaque_conftest_fixture_calling_local_helper_with_dynamic_getattr(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Direct opaque conftest where a used fixture calls a local helper accessing changed.DYNAMIC_VAL selects test."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": (
+                "def static_ok() -> int:\n"
+                "    return 1\n\n"
+                "def __getattr__(name: str) -> int:\n"
+                '    if name == "DYNAMIC_VAL":\n'
+                "        return 10\n"
+                "    raise AttributeError(name)\n"
+            ),
+            "tests/conf_helper/conftest.py": (
+                "import pytest\n"
+                "from pkg import changed\n\n"
+                "def read_dynamic_helper() -> int:\n"
+                "    return changed.DYNAMIC_VAL\n\n"
+                "@pytest.fixture\n"
+                "def helper_fixture() -> int:\n"
+                "    return read_dynamic_helper()\n\n"
+                "@pytest.fixture\n"
+                "def unrelated_fixture() -> int:\n"
+                "    return 1\n"
+            ),
+            "tests/conf_helper/test_helper_fixture.py": (
+                "import pytest\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_uses_helper_fixture(helper_fixture: int) -> None:\n"
+                "    assert helper_fixture == 20\n"
+            ),
+            "tests/conf_helper/test_unrelated_fixture.py": (
+                "import pytest\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_uses_unrelated_fixture(unrelated_fixture: int) -> None:\n"
+                "    assert unrelated_fixture == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 20\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="modify __getattr__",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            "tests/conf_helper/test_helper_fixture.py::test_uses_helper_fixture": MarkedTest(
+                file_path=base_paths["tests/conf_helper/test_helper_fixture.py"].resolve(),
+                test_name="test_uses_helper_fixture",
+                node_id="tests/conf_helper/test_helper_fixture.py::test_uses_helper_fixture",
+            ),
+            "tests/conf_helper/test_unrelated_fixture.py::test_uses_unrelated_fixture": MarkedTest(
+                file_path=base_paths["tests/conf_helper/test_unrelated_fixture.py"].resolve(),
+                test_name="test_uses_unrelated_fixture",
+                node_id="tests/conf_helper/test_unrelated_fixture.py::test_uses_unrelated_fixture",
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+
+        assert impact.should_run_tests is True, f"expected helper_fixture caller selected, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {"tests/conf_helper/test_helper_fixture.py::test_uses_helper_fixture"}, (
+            f"expected only test_uses_helper_fixture selected, got {actual_node_ids}"
+        )
+
+    def test_mixed_bare_and_explicit_from_import_getattr_selects_test(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Intermediate with both import pkg.changed as ch (ch.static_ok()) and from pkg.changed import DYNAMIC_VAL selects test."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": (
+                "def static_ok() -> int:\n"
+                "    return 1\n\n"
+                "def __getattr__(name: str) -> int:\n"
+                '    if name == "DYNAMIC_VAL":\n'
+                "        return 10\n"
+                "    raise AttributeError(name)\n"
+            ),
+            "pkg/mixed_inter.py": (
+                "import pkg.changed as ch\n"
+                "from pkg.changed import DYNAMIC_VAL\n\n"
+                "def call_static() -> int:\n"
+                "    return ch.static_ok()\n\n"
+                "def call_dynamic() -> int:\n"
+                "    return DYNAMIC_VAL\n"
+            ),
+            "tests/test_mixed_getattr.py": (
+                "import pytest\n"
+                "from pkg.mixed_inter import call_static\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_mixed_getattr() -> None:\n"
+                "    assert call_static() == 1\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/changed.py": (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 20\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="modify __getattr__",
+        )
+        changed_path = feature_paths["pkg/changed.py"].resolve()
+        mixed_inter_path = base_paths["pkg/mixed_inter.py"].resolve()
+        local_head = _resolve_local_head_sha(repo_root=git_repo)
+
+        resolved = _resolve_intermediate_accessed_symbols(
+            intermediate_path=mixed_inter_path,
+            changed_file=changed_path,
+            repo_root=git_repo,
+            local_head_ref=local_head,
+        )
+        assert isinstance(resolved, _ResolvedIntermediateAccess), (
+            f"expected _ResolvedIntermediateAccess for mixed bare+from intermediate, got {resolved}"
+        )
+        assert resolved.explicit_from_symbols == frozenset({"DYNAMIC_VAL"}), (
+            f"expected explicit_from_symbols={{'DYNAMIC_VAL'}}, got {resolved.explicit_from_symbols}"
+        )
+        assert "static_ok" in resolved.accessed_symbols, (
+            f"expected 'static_ok' in accessed_symbols, got {resolved.accessed_symbols}"
+        )
+
+        node_id = "tests/test_mixed_getattr.py::test_mixed_getattr"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_mixed_getattr.py"].resolve(),
+                test_name="test_mixed_getattr",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[changed_path])
+
+        assert impact.should_run_tests is True, f"mixed bare+from dynamic __getattr__ must select test, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {node_id}, f"expected {node_id} selected, got {actual_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("intermediate_accessed_hop2", "expect_unsafe"),
+        argvalues=[
+            pytest.param(None, True, id="opaque-caller-fails-closed-on-ancestor-root"),
+            pytest.param({"use_sibling"}, False, id="narrow-non-ancestor-caller-control"),
+        ],
+    )
+    def test_hop2_depth3_monotonic_parent_ancestor_roots_via_sibling_import(
+        self,
+        git_repo: Path,
+        intermediate_accessed_hop2: set[str] | None,
+        expect_unsafe: bool,
+    ) -> None:
+        """Opaque caller of parent binding ancestor root pkg via import pkg.sibling fails closed in depth3 BFS."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/changed.py": "def target_fn() -> int:\n    return 1\n",
+            "pkg/sibling.py": "def sibling_fn() -> int:\n    return 2\n",
+            "pkg/parent.py": ("import pkg.sibling\n\ndef use_sibling() -> int:\n    return pkg.sibling.sibling_fn()\n"),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        local_head = _resolve_local_head_sha(repo_root=git_repo)
+        parent_path = base_paths["pkg/parent.py"].resolve()
+        sibling_path = base_paths["pkg/sibling.py"].resolve()
+        changed_path = base_paths["pkg/changed.py"].resolve()
+
+        classification = SymbolClassification(modified_symbols={"target_fn"}, new_symbols=set())
+        is_unsafe = _hop2_has_unsafe_depth3_path(
+            hop2_path=parent_path,
+            hop2_syms={},
+            hop2_opaque_deps={sibling_path},
+            hop3_candidates={sibling_path},
+            changed_file=changed_path,
+            classification=classification,
+            repo_root=git_repo,
+            local_head_ref=local_head,
+            intermediate_accessed_hop2=intermediate_accessed_hop2,
+        )
+        assert is_unsafe is expect_unsafe, (
+            f"intermediate_accessed_hop2={intermediate_accessed_hop2} expected {expect_unsafe}, got {is_unsafe}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("hop_four_symbol", "expect_selected"),
+        argvalues=[
+            pytest.param("modified_fn", True, id="direct-opaque-depth4-modified-selected"),
+            pytest.param("safe_fn", False, id="direct-opaque-depth4-safe-control"),
+        ],
+    )
+    def test_direct_opaque_unbounded_depth4_reachability_in_test_transitive_pathway(
+        self,
+        git_repo: Path,
+        hop_four_symbol: str,
+        expect_selected: bool,
+    ) -> None:
+        """Test with shallow safe import plus direct opaque depth-4+ chain reaching leaf.modified_fn is selected."""
+        base_files = {
+            "pkg/__init__.py": "",
+            "pkg/leaf.py": ("def modified_fn() -> int:\n    return 1\n\ndef safe_fn() -> int:\n    return 2\n"),
+            "pkg/safe_inter.py": ("from pkg.leaf import safe_fn\n\ndef ok() -> int:\n    return safe_fn()\n"),
+            "pkg/hop_four.py": (
+                f"from pkg.leaf import {hop_four_symbol}\n\ndef run_four() -> int:\n    return {hop_four_symbol}()\n"
+            ),
+            "pkg/hop_three.py": (
+                "from pkg.hop_four import run_four\n\ndef run_three() -> int:\n    return run_four()\n"
+            ),
+            "pkg/hop_two.py": (
+                "from pkg.hop_three import run_three\n\ndef run_two() -> int:\n    return run_three()\n"
+            ),
+            "pkg/deep_inter.py": ("from pkg.hop_two import run_two\n\ndef run_deep() -> int:\n    return run_two()\n"),
+            "tests/test_opaque_depth4.py": (
+                "import pytest\n"
+                "from pkg import deep_inter\n"
+                "from pkg.safe_inter import ok\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_opaque_depth4() -> None:\n"
+                "    assert ok() + deep_inter.run_deep() > 0\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=base_files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/leaf.py": ("def modified_fn() -> int:\n    return 99\n\ndef safe_fn() -> int:\n    return 2\n"),
+            },
+            message="modify leaf.modified_fn",
+        )
+        leaf_path = feature_paths["pkg/leaf.py"].resolve()
+        node_id = "tests/test_opaque_depth4.py::test_opaque_depth4"
+
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_opaque_depth4.py"].resolve(),
+                test_name="test_opaque_depth4",
+                node_id=node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[leaf_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"direct opaque depth-4 calling {hop_four_symbol} expected should_run_tests={expect_selected}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, f"expected {expected_node_ids}, got {actual_node_ids}"
+
+    def test_renamed_test_file_without_previous_filename_fails_closed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Renamed test file lacking previous_filename returns None and is flagged by _check_test_impact."""
+        rel_path = "tests/suite/test_renamed_case.py"
+        test_path = tmp_path / rel_path
+        test_path.parent.mkdir(parents=True, exist_ok=True)
+        test_source = "import pytest\n\n@pytest.mark.smoke\ndef test_renamed_case() -> None:\n    assert True\n"
+        test_path.write_text(data=test_source, encoding="utf-8")
+        resolved_test_path = test_path.resolve()
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._get_diff_content",
+                return_value=None,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._fetch_old_file_source",
+                return_value=test_source,
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer._read_new_file_source",
+                return_value=test_source,
+            ),
+        ):
+            classification = _extract_modified_symbols(
+                file_path=resolved_test_path,
+                base_branch="main",
+                repo_root=tmp_path,
+                github_pr_info=None,
+                file_status="renamed",
+                previous_file_path=None,
+            )
+        assert classification is None, (
+            f"renamed test file without previous_file_path must fail closed (None), got {classification}"
+        )
+
+        node_id = f"{rel_path}::test_renamed_case"
+        marked_test = MarkedTest(
+            file_path=resolved_test_path,
+            test_name="test_renamed_case",
+            node_id=node_id,
+            dependencies={resolved_test_path},
+        )
+        result = _check_test_impact(
+            node_id=node_id,
+            marked_test=marked_test,
+            changed_set={resolved_test_path},
+            repo_root=tmp_path,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={
+                resolved_test_path: SymbolClassification(modified_symbols=set(), new_symbols=set()),
+            },
+            pr_file_statuses={rel_path: "renamed"},
+            pr_previous_filenames={},
+        )
+        assert result is not None, "expected _check_test_impact to flag renamed test file without previous_filename"
+        assert result["node_id"] == node_id, f"expected flagged node_id={node_id}, got {result}"
+        assert any("renamed test file without previous path" in dep for dep in result["dependencies"]), (
+            f"expected missing-previous-path reason in dependencies, got {result}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("prelude", "expect_safe_exemption"),
+        argvalues=[
+            pytest.param(
+                'import os\n\nos.sys.modules["typing"].TYPE_CHECKING = True\n',
+                False,
+                id="chained-os-sys-modules-mutation",
+            ),
+            pytest.param(
+                'from helpers import sys\n\ns = sys\ns.modules["typing"].TYPE_CHECKING = True\n',
+                False,
+                id="reexported-helpers-sys-alias-modules-mutation",
+            ),
+            pytest.param(
+                "from helpers import sys\n\nPLATFORM = sys.platform\n",
+                True,
+                id="reexported-helpers-sys-safe-attr-read-control",
+            ),
+        ],
+    )
+    def test_indirect_sys_modules_mutation_variants_disable_type_checking_exemption(
+        self,
+        prelude: str,
+        expect_safe_exemption: bool,
+    ) -> None:
+        """os.sys.modules and escaped from-imported sys disable safe if TYPE_CHECKING exemption."""
+        source_code = f"{prelude}from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import pathlib\n"
+        parsed_module = ast.parse(source=source_code)
+        safe_indices = _safe_type_checking_stmt_indices(body=parsed_module.body)
+        unsafe_dumps = _unsafe_type_checking_guard_dumps(module=parsed_module)
+
+        if expect_safe_exemption:
+            assert len(safe_indices) == 1, f"safe sys attr read must preserve exemption, got {safe_indices}"
+            assert unsafe_dumps == [], f"safe sys attr read must have no unsafe guard dumps, got {unsafe_dumps}"
+        else:
+            assert safe_indices == set(), f"indirect sys.modules mutation must disable exemption, got {safe_indices}"
+            assert len(unsafe_dumps) == 1, f"indirect sys.modules mutation must flag unsafe guard, got {unsafe_dumps}"
+
+    def test_static_top_level_defined_names_removes_top_level_except_handler_name(self) -> None:
+        """Top-level except handler target is deleted after block and excluded from static defined names."""
+        source_code = "x = 1\ntry:\n    pass\nexcept Exception as x:\n    pass\n"
+        parsed_module = ast.parse(source=source_code)
+        actual_names = _static_top_level_defined_names(module=parsed_module)
+        assert "x" not in actual_names, f"expected 'x' excluded from static defined names, got {actual_names}"
+
+    def test_member_narrowing_preserves_dynamic_getattr_symbol_in_modified_members(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """_check_test_impact keeps Foo when in both dynamic_getattr_symbols and modified_members."""
+        resolved_root = tmp_path.resolve()
+        changed_file = resolved_root / "pkg/changed.py"
+        changed_file.parent.mkdir(parents=True, exist_ok=True)
+        changed_file.write_text(data="", encoding="utf-8")
+
+        test_rel_path = "tests/test_member_dynamic_getattr.py"
+        test_file = resolved_root / test_rel_path
+        test_file.parent.mkdir(parents=True, exist_ok=True)
+        test_file.write_text(
+            data=("from pkg.changed import Foo\n\ndef test_calls_untouched_baz() -> None:\n    Foo().baz()\n"),
+            encoding="utf-8",
+        )
+
+        node_id = f"{test_rel_path}::test_calls_untouched_baz"
+        marked_test = MarkedTest(
+            file_path=test_file,
+            test_name="test_calls_untouched_baz",
+            node_id=node_id,
+            dependencies={changed_file},
+            test_file_dependencies={changed_file},
+            symbol_imports={changed_file: {"Foo"}},
+        )
+        classification = SymbolClassification(
+            modified_symbols={"Foo", "__getattr__"},
+            new_symbols=set(),
+            modified_members={"Foo": {"bar"}},
+            static_defined_symbols=frozenset({"__getattr__"}),
+        )
+
+        result = _check_test_impact(
+            node_id=node_id,
+            marked_test=marked_test,
+            changed_set={changed_file},
+            repo_root=resolved_root,
+            fixtures_dict={},
+            base_branch="main",
+            github_pr_info=None,
+            modified_symbols_cache={changed_file: classification},
+        )
+        assert result is not None, (
+            "expected _check_test_impact to preserve Foo present in both dynamic_getattr_symbols and modified_members"
+        )
+        assert result["node_id"] == node_id, f"expected flagged node_id={node_id}, got {result}"
+        assert result["dependencies"] == ["pkg/changed.py (symbols: Foo)"], (
+            f"expected Foo preserved in dependencies, got {result}"
+        )

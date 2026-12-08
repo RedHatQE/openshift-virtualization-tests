@@ -36,7 +36,7 @@ import tokenize
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -913,6 +913,116 @@ class SymbolClassification:
     callers must fall back to file-level impact tracking even when no named
     symbol changed.
     """
+    static_defined_symbols: frozenset[str] | None = None
+    """Unconditional static top-level bound names in the changed module.
+
+    Populated when module-level ``__getattr__`` is in ``modified_symbols`` so
+    callers accessing attributes outside this set are treated as affected by
+    PEP 562 dynamic attribute resolution, while unaffected static bindings
+    remain narrowable.  ``None`` when ``__getattr__`` is not modified or when
+    the changed module's static bindings are unavailable (failing closed on
+    all accessed attributes if ``__getattr__`` is in ``modified_symbols``).
+    """
+
+
+def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
+    """Return names unconditionally bound at top level of ``module`` and not deleted.
+
+    Excludes conditional bindings inside control-flow blocks, bare annotations
+    without values, names deleted via ``del`` outside nested scopes, and names
+    declared ``global`` anywhere in ``module`` (which could be deleted or
+    mutated dynamically at runtime).
+
+    Args:
+        module: Parsed module AST.
+
+    Returns:
+        Frozenset of static top-level bound names that cannot trigger module
+        ``__getattr__``.
+    """
+    defined: set[str] = set()
+    unsafe_deleted: set[str] = set()
+
+    def collect_non_scope_deletes(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for child in ast.walk(node=node):
+                if isinstance(child, ast.Global):
+                    unsafe_deleted.update(child.names)
+            return
+        if isinstance(node, ast.Delete):
+            for target in node.targets:
+                unsafe_deleted.update(_binding_target_names(target=target))
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            unsafe_deleted.add(node.name)
+        for child in ast.iter_child_nodes(node=node):
+            collect_non_scope_deletes(node=child)
+
+    for stmt in module.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                defined.update(_binding_target_names(target=target))
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            defined.update(_binding_target_names(target=stmt.target))
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                defined.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(stmt, ast.ImportFrom) and not any(alias.name == "*" for alias in stmt.names):
+            for alias in stmt.names:
+                defined.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.TypeAlias) and isinstance(stmt.name, ast.Name):
+            defined.add(stmt.name.id)
+        collect_non_scope_deletes(node=stmt)
+
+    return frozenset(defined - unsafe_deleted)
+
+
+def _dynamic_getattr_overlapping(
+    accessed_symbols: set[str] | frozenset[str],
+    classification: SymbolClassification,
+) -> set[str]:
+    """Return accessed symbols that may resolve dynamically via modified ``__getattr__``.
+
+    Args:
+        accessed_symbols: Attribute or symbol names accessed on the changed file.
+        classification: Symbol classification for the changed file.
+
+    Returns:
+        Empty set when ``"__getattr__"`` is not in
+        ``classification.modified_symbols``; otherwise all symbols in
+        ``accessed_symbols`` not proven to be unconditional static top-level
+        bindings in ``classification.static_defined_symbols`` (or all of
+        ``accessed_symbols`` when ``static_defined_symbols`` is ``None``).
+    """
+    if "__getattr__" not in classification.modified_symbols:
+        return set()
+    if classification.static_defined_symbols is None:
+        return set(accessed_symbols)
+    return {sym for sym in accessed_symbols if sym not in classification.static_defined_symbols}
+
+
+def _overlapping_modified_symbols(
+    accessed_symbols: set[str] | frozenset[str],
+    classification: SymbolClassification,
+) -> set[str]:
+    """Return symbols in ``accessed_symbols`` affected by ``classification``.
+
+    Includes direct overlap with ``classification.modified_symbols`` plus any
+    accessed attribute not proven to be a static top-level binding when
+    module-level ``__getattr__`` is in ``classification.modified_symbols``.
+
+    Args:
+        accessed_symbols: Attribute or symbol names accessed on the changed file.
+        classification: Symbol classification for the changed file.
+
+    Returns:
+        Set of overlapping affected symbol names.
+    """
+    return set(accessed_symbols & classification.modified_symbols) | _dynamic_getattr_overlapping(
+        accessed_symbols=accessed_symbols,
+        classification=classification,
+    )
 
 
 @dataclass
@@ -2299,6 +2409,31 @@ def _fetch_old_file_source(
     return old_source
 
 
+def _split_lines_lf(text: str) -> list[str]:
+    r"""Split ``text`` on LF (``\n``) only so embedded control characters never shift line numbers.
+
+    Unlike ``str.splitlines()``, does not split on form feeds (``\x0c``),
+    vertical tabs (``\x0b``), NEL (``\x85``), Unicode line/paragraph
+    separators (``\u2028``/``\u2029``), or bare CR (``\r``), keeping line
+    numbers aligned with ``git diff`` and ``io.StringIO`` (note that
+    ``ast.parse`` treats bare ``\r`` as a line break).
+    A single trailing empty element produced by a terminating ``\n`` is
+    omitted, and a trailing ``\r`` before ``\n`` (CRLF) is stripped.
+
+    Args:
+        text: Diff or source text to split into lines.
+
+    Returns:
+        List of lines split strictly on ``\n``.
+    """
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
 def _parse_diff_for_changed_lines(diff_content: str) -> set[int]:
     """Parse unified diff to extract changed line numbers on the new-file side.
 
@@ -2318,7 +2453,7 @@ def _parse_diff_for_changed_lines(diff_content: str) -> set[int]:
     current_line = 0
     in_hunk = False
 
-    for line in diff_content.splitlines():
+    for line in _split_lines_lf(text=diff_content):
         if line.startswith("diff --git "):
             in_hunk = False
             continue
@@ -2365,7 +2500,7 @@ def _diff_has_deletions(diff_content: str) -> bool:
         ``True`` if the diff contains at least one deletion line.
     """
     in_hunk = False
-    for line in diff_content.splitlines():
+    for line in _split_lines_lf(text=diff_content):
         if line.startswith("diff --git "):
             in_hunk = False
             continue
@@ -2413,7 +2548,7 @@ def _iter_diff_statements(diff_content: str) -> Iterator[tuple[str, str, int, in
         ``("", "", old_line_number, new_line_number)`` so callers can tell where
         a run of changed statements ends.
     """
-    lines = diff_content.splitlines()
+    lines = _split_lines_lf(text=diff_content)
     old_line_number = 0
     new_line_number = 0
     in_hunk = False
@@ -2525,7 +2660,7 @@ def _extract_deleted_symbols_from_diff(
     deleted_symbols: set[str] = set()
     old_line_number = 0
     in_hunk = False
-    for diff_line in diff_content.splitlines():
+    for diff_line in _split_lines_lf(text=diff_content):
         if diff_line.startswith("diff --git "):
             in_hunk = False
             continue
@@ -2589,7 +2724,7 @@ def _extract_imported_names(line: str) -> set[str] | None:
     """
     # Strip comments per line so a multi-line import keeps the names that
     # follow a trailing comment.
-    statement = "\n".join(part.split("#")[0] for part in line.splitlines()).strip()
+    statement = "\n".join(part.split("#")[0] for part in line.split("\n")).strip()
     if statement.startswith("import "):
         operands = statement.removeprefix("import ")
     else:
@@ -2858,7 +2993,7 @@ def _collect_removal_symbols(
             # Grouping may have joined lines (unbalanced parenthesis), so each
             # line is attributed on its own: a deleted def is recognised wherever
             # it starts, and its body is skipped by indentation.
-            for offset, line in enumerate(statement.splitlines()):
+            for offset, line in enumerate(statement.split("\n")):
                 indentation = len(line) - len(line.lstrip())
                 if deleted_definition_indent is not None and (
                     not line.strip() or indentation > deleted_definition_indent
@@ -3976,13 +4111,17 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
       ``from typing_extensions import TYPE_CHECKING`` without being rebound,
       deleted, star-imported, or declared ``global`` anywhere in ``body``, and
       without ``typing`` or ``typing_extensions`` being aliased, escaped, or
-      mutated anywhere in ``body``;
+      mutated (including via ``sys.modules``, ``from sys import modules``,
+      chained ``*.sys.modules``, or an escaped ``sys`` alias from ``import sys``
+      or ``from ... import sys``) anywhere in ``body``;
     - for ``if typing.TYPE_CHECKING:``, ``typing`` was imported earlier in
       ``body`` via ``import typing`` without being rebound, deleted,
       star-imported, declared ``global``, aliased/escaped outside direct
       non-dunder ``ast.Attribute(value=Name("typing"), ctx=Load)`` reads (such
       as ``t = typing``, ``import typing as t``, or ``setattr(typing, ...)``),
-      or mutated anywhere in ``body``.
+      or mutated (including via ``sys.modules``, ``from sys import modules``,
+      chained ``*.sys.modules``, or an escaped ``sys`` alias from ``import sys``
+      or ``from ... import sys``) anywhere in ``body``.
 
     Args:
         body: Sequence of statements (typically ``module.body``).
@@ -3996,6 +4135,29 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
     """
     type_checking_rebound = False
     typing_rebound = False
+    sys_aliases: set[str] = {"sys"}
+    imported_sys_aliases: set[str] = set()
+    sys_modules_aliases: set[str] = set()
+
+    for stmt in body:
+        for child in ast.walk(node=stmt):
+            if isinstance(child, ast.Import):
+                for alias in child.names:
+                    root_module = alias.name.split(".")[0]
+                    if root_module == "sys":
+                        bound_name = alias.asname or root_module
+                        sys_aliases.add(bound_name)
+                        imported_sys_aliases.add(bound_name)
+            elif isinstance(child, ast.ImportFrom):
+                if child.level == 0 and child.module == "sys":
+                    for alias in child.names:
+                        if alias.name == "modules":
+                            sys_modules_aliases.add(alias.asname or alias.name)
+                for alias in child.names:
+                    if alias.name == "sys":
+                        bound_name = alias.asname or alias.name
+                        sys_aliases.add(bound_name)
+                        imported_sys_aliases.add(bound_name)
 
     for stmt in body:
         if isinstance(stmt, ast.ImportFrom):
@@ -4033,15 +4195,31 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
         if "typing" in bound_names:
             typing_rebound = True
         safe_typing_name_ids: set[int] = set()
+        safe_sys_name_ids: set[int] = set()
         for child in ast.walk(node=stmt):
-            if (
+            if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name):
+                if (
+                    child.value.id == "typing"
+                    and isinstance(child.ctx, ast.Load)
+                    and not _is_dunder_attr(attr_name=child.attr)
+                ):
+                    safe_typing_name_ids.add(id(child.value))
+                elif child.value.id in sys_aliases:
+                    if child.attr == "modules":
+                        typing_rebound = True
+                    elif (
+                        child.value.id in imported_sys_aliases
+                        and isinstance(child.ctx, ast.Load)
+                        and not _is_dunder_attr(attr_name=child.attr)
+                    ):
+                        safe_sys_name_ids.add(id(child.value))
+            elif (
                 isinstance(child, ast.Attribute)
-                and isinstance(child.value, ast.Name)
-                and child.value.id == "typing"
-                and isinstance(child.ctx, ast.Load)
-                and not _is_dunder_attr(attr_name=child.attr)
+                and child.attr == "modules"
+                and isinstance(child.value, ast.Attribute)
+                and child.value.attr == "sys"
             ):
-                safe_typing_name_ids.add(id(child.value))
+                typing_rebound = True
         for child in ast.walk(node=stmt):
             if isinstance(child, ast.Global):
                 if "TYPE_CHECKING" in child.names:
@@ -4067,8 +4245,13 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
                             type_checking_rebound = True
                         if bound_name == "typing" or alias.name in {"typing", "typing_extensions"}:
                             typing_rebound = True
-            elif isinstance(child, ast.Name) and child.id == "typing" and id(child) not in safe_typing_name_ids:
-                typing_rebound = True
+            elif isinstance(child, ast.Name):
+                if child.id == "typing" and id(child) not in safe_typing_name_ids:
+                    typing_rebound = True
+                elif child.id in sys_modules_aliases:
+                    typing_rebound = True
+                elif child.id in imported_sys_aliases and id(child) not in safe_sys_name_ids:
+                    typing_rebound = True
 
     if typing_rebound:
         type_checking_rebound = True
@@ -4130,11 +4313,14 @@ def _type_checking_only_lines(module: ast.Module) -> set[int]:
     ``from typing import TYPE_CHECKING`` or
     ``from typing_extensions import TYPE_CHECKING`` without being rebound,
     deleted, star-imported, or declared ``global``, and without ``typing`` or
-    ``typing_extensions`` being aliased, escaped, or mutated anywhere in
-    ``module.body``.  A top-level ``if typing.TYPE_CHECKING:`` block is
-    included only when ``typing`` is imported via ``import typing`` without
+    ``typing_extensions`` being aliased, escaped, or mutated (including via
+    ``sys.modules``, ``from sys import modules``, chained ``*.sys.modules``, or
+    an escaped ``sys`` alias from ``import sys`` or ``from ... import sys``)
+    anywhere in ``module.body``.  A top-level ``if typing.TYPE_CHECKING:`` block
+    is included only when ``typing`` is imported via ``import typing`` without
     being rebound, aliased/escaped outside direct non-dunder attribute reads,
-    or mutated anywhere in ``module.body``.
+    or mutated (including via ``sys.modules`` or escaped ``sys`` aliases)
+    anywhere in ``module.body``.
 
     Args:
         module: Parsed module AST.
@@ -5825,7 +6011,7 @@ def _infer_file_status_from_diff(diff_content: str) -> str | None:
     saw_new_file_mode = False
     saw_deleted_file_mode = False
 
-    for diff_line in diff_content.splitlines():
+    for diff_line in _split_lines_lf(text=diff_content):
         if diff_line.startswith("diff --git "):
             in_hunk = False
             continue
@@ -6566,13 +6752,20 @@ def _extract_modified_symbols(
             revisions.
         previous_file_path: Optional previous repository path for renamed files
             used to verify exact content identity against the base revision
-            when no diff patch is present.
+            when no diff patch is present and to detect cross-directory test
+            file renames (failing closed when a renamed test file moved
+            directories or lacks ``previous_file_path``).
 
     Returns:
         ``SymbolClassification`` with modified and new symbol sets, or
-        ``None`` when symbol-level analysis is not possible (diff failure
-        or parse errors).  A ``None`` return signals the
-        caller to fall back to file-level dependency tracking.
+        ``None`` when symbol-level analysis is not possible (diff failure,
+        parse errors, or a cross-directory / unverified test-file rename).
+        A ``None`` return signals the caller to fall back to file-level
+        dependency tracking.  When module-level ``__getattr__`` is in
+        ``modified_symbols``, ``static_defined_symbols`` is populated with the
+        intersection of static top-level defined names across ``old_module``
+        and ``new_module`` (or ``frozenset()`` when ``old_module`` is
+        unavailable) so dynamic attribute accesses fail closed.
 
         When ``strip_docstrings`` is ``False``,
         ``has_runtime_docstring_change=True`` is set on the returned
@@ -6681,6 +6874,16 @@ def _extract_modified_symbols(
                 )
             )
         return cached_sources["new"]
+
+    # A test file moved across directories (or renamed without previous_file_path
+    # to prove its directory did not change) may change its ancestor conftest.py
+    # fixture scope even when byte-identical; fail closed so its tests run.
+    if (
+        effective_file_status == "renamed"
+        and (file_path.name.startswith("test_") or file_path.stem.endswith("_test"))
+        and (previous_file_path is None or previous_file_path.parent.resolve() != file_path.parent.resolve())
+    ):
+        return None
 
     if diff_content is None:
         if effective_file_status == "renamed" and previous_file_path is not None:
@@ -6840,12 +7043,21 @@ def _extract_modified_symbols(
                     class_members_map=new_class_members_map,
                     allow_member_narrowing=not has_unattributed,
                 )
+            removal_static_defined_symbols: frozenset[str] | None = None
+            if "__getattr__" in removal_symbols:
+                if old_parsed is not None and new_parsed is not None:
+                    removal_static_defined_symbols = _static_top_level_defined_names(
+                        module=old_parsed
+                    ) & _static_top_level_defined_names(module=new_parsed)
+                elif old_parsed is None and new_parsed is not None:
+                    removal_static_defined_symbols = frozenset()
             return SymbolClassification(
                 modified_symbols=removal_symbols,
                 new_symbols=set(),
                 modified_members=expanded_removal_members,
                 has_unattributed_changes=has_unattributed,
                 has_runtime_docstring_change=has_runtime_docstring_change,
+                static_defined_symbols=removal_static_defined_symbols,
             )
         return SymbolClassification(modified_symbols=set(), new_symbols=set())
 
@@ -6895,7 +7107,7 @@ def _extract_modified_symbols(
         )
         return None
 
-    source_lines = source.splitlines()
+    source_lines = _split_lines_lf(text=source)
     is_added_file = effective_file_status == "added"
     new_module_docstring_range = (
         _module_docstring_range(module=new_module) if (strip_docstrings and not is_added_file) else None
@@ -7134,14 +7346,26 @@ def _extract_modified_symbols(
             else:
                 unchanged_binding_names.update(overlapping_names)
 
-    candidate_new: set[str] = {
-        symbol_name
-        for symbol_name, ranges in symbol_ranges.items()
-        if symbol_name not in unchanged_binding_names
-        and all(
-            line_num in changed_lines for start_line, end_line in ranges for line_num in range(start_line, end_line + 1)
-        )
-    }
+    old_defines_getattr = (
+        any("__getattr__" in _bound_names_in_scope(statement=stmt) for stmt in old_module.body)
+        if old_module is not None
+        else (has_deletions or any("__getattr__" in _bound_names_in_scope(statement=stmt) for stmt in new_module.body))
+    )
+    candidate_new: set[str] = (
+        set()
+        if old_defines_getattr
+        else {
+            symbol_name
+            for symbol_name, ranges in symbol_ranges.items()
+            if symbol_name != "__getattr__"
+            and symbol_name not in unchanged_binding_names
+            and all(
+                line_num in changed_lines
+                for start_line, end_line in ranges
+                for line_num in range(start_line, end_line + 1)
+            )
+        }
+    )
 
     truly_new: set[str] = set()
     truly_modified: set[str] = modified_symbols
@@ -7199,12 +7423,20 @@ def _extract_modified_symbols(
     for class_name in class_scope_deletions:
         modified_members.pop(class_name, None)
 
+    static_defined_symbols: frozenset[str] | None = None
+    if "__getattr__" in truly_modified:
+        static_defined_symbols = (
+            _static_top_level_defined_names(module=old_module) & _static_top_level_defined_names(module=new_module)
+            if old_module is not None
+            else frozenset()
+        )
     return SymbolClassification(
         modified_symbols=truly_modified,
         new_symbols=truly_new,
         modified_members=modified_members,
         has_unattributed_changes=has_unattributed,
         has_runtime_docstring_change=has_runtime_docstring_change,
+        static_defined_symbols=static_defined_symbols,
     )
 
 
@@ -7665,11 +7897,14 @@ class _ResolvedIntermediateAccess:
         sibling_attr_chains: Full attribute-name chains rooted at an
             ``alias_root_names`` identifier that diverged onto a sibling
             submodule/attribute rather than matching ``changed_file``.
+        explicit_from_symbols: Symbol names explicitly imported at runtime via
+            ``from changed_file import name`` in the intermediate module.
     """
 
     accessed_symbols: frozenset[str]
     alias_root_names: frozenset[str]
     sibling_attr_chains: frozenset[tuple[str, ...]] = frozenset()
+    explicit_from_symbols: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -8578,6 +8813,7 @@ def _resolve_intermediate_accessed_symbols(
                     accessed_symbols=bare_accesses.accessed_attrs | explicit_symbols,
                     alias_root_names=bare_accesses.alias_root_names,
                     sibling_attr_chains=bare_accesses.sibling_attr_chains,
+                    explicit_from_symbols=explicit_symbols,
                 )
 
     if bare_module_access_cache is not None:
@@ -9523,6 +9759,26 @@ def _caller_has_unsafe_ancestor_access(
     if skip_when_direct_opaque and changed_file in caller_opaque_deps:
         return False
 
+    ref_key = _pinned_read_cache_key(
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+    )
+    cache_key: tuple[Path, Path, str] | None = (caller_path, changed_file, ref_key) if ref_key is not None else None
+    if (
+        ancestor_access_cache is not None
+        and cache_key is not None
+        and not caller_star_deps
+        and caller_has_relative_imports is not True
+    ):
+        if ancestor_access_lock is not None:
+            with ancestor_access_lock:
+                if cache_key in ancestor_access_cache:
+                    return ancestor_access_cache[cache_key]
+        elif cache_key in ancestor_access_cache:
+            return ancestor_access_cache[cache_key]
+
     ancestor_inits = _ancestor_package_init_paths(changed_file=changed_file, repo_root=repo_root)
     if not ancestor_inits:
         return False
@@ -9547,27 +9803,12 @@ def _caller_has_unsafe_ancestor_access(
     ):
         return False
 
-    ref_key = _pinned_read_cache_key(
-        github_pr_info=github_pr_info,
-        pr_head_ref=pr_head_ref,
-        is_checkout=is_checkout,
-        local_head_ref=local_head_ref,
-    )
-    if ref_key is None:
+    if ref_key is None or cache_key is None:
         logger.warning(
             msg="Cannot resolve pinned ref for ancestor package access check — failing closed",
             extra={"caller": str(caller_path), "changed_file": str(changed_file)},
         )
         return True
-
-    cache_key = (caller_path, changed_file, ref_key)
-    if ancestor_access_cache is not None:
-        if ancestor_access_lock is not None:
-            with ancestor_access_lock:
-                if cache_key in ancestor_access_cache:
-                    return ancestor_access_cache[cache_key]
-        elif cache_key in ancestor_access_cache:
-            return ancestor_access_cache[cache_key]
 
     if not has_ancestor_related_opaque and caller_has_relative_imports is False:
         inferred_star_deps = _extract_file_star_imports(
@@ -9627,27 +9868,28 @@ def _hop2_has_unsafe_depth3_path(
     intermediate_accessed_hop2: set[str] | frozenset[str] | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
 ) -> bool:
-    """Return whether any ``hop3_path`` exposes modified or opaque symbols of ``changed_file`` to ``hop2_path``.
+    """Return whether any reachable depth >= 3 path from ``hop2_path`` exposes modified or opaque symbols of ``changed_file``.
 
-    Inspects direct ``changed_file`` imports of each module in
-    ``hop3_candidates`` without recursing unconditionally to depth 4+.  Fails
-    closed (returns ``True``) when a ``hop3_path`` is unreadable/unparsable,
-    when ``hop3_path`` unsafely exposes ``changed_file`` via an ancestor package
-    binding, when ``classification`` is unavailable or has unattributed/docstring
-    changes, when ``hop3_path``'s bare import of ``changed_file`` is opaque or
-    escaped, when ``hop3_path`` exposes a bare alias root of ``changed_file``
-    to ``hop2_path`` or ``hop2_path`` re-exports its bare alias root for
-    ``hop3_path`` to ``intermediate``, or when ``hop3_path``'s modified-symbol
-    overlap cannot be narrowed away from ``hop2_path``'s accessed symbols (or
-    executes at import time).
+    Runs a cycle-safe BFS starting from ``hop3_candidates`` across all reachable
+    downstream modules at depth >= 3 (``hop2_path -> hop3 -> ... -> changed_file``).
+    Fails closed (returns ``True``) when any visited downstream module is
+    unreadable/unparsable, unsafely exposes ``changed_file`` via an ancestor
+    package binding, has a missing/unattributed/docstring-changed
+    ``classification``, has an opaque or escaped bare import of ``changed_file``,
+    imports a dynamic ``__getattr__`` symbol explicitly via ``from``, exposes a
+    bare alias root of ``changed_file`` or an ancestor package root to its
+    parent, or has modified-symbol overlap that cannot be narrowed away from its
+    parent's accessed symbols (or executes at import time).
 
     Args:
         hop2_path: Hop-2 intermediate module path.
         hop2_syms: Direct symbol imports of ``hop2_path``.
         hop2_opaque_deps: Direct opaque imports of ``hop2_path``.
-        hop3_candidates: Direct import paths of ``hop2_path`` to inspect for
-            direct ``changed_file`` dependencies.
+        hop3_candidates: Direct import paths of ``hop2_path`` seeding the
+            reachable downstream BFS at depth >= 3.
         changed_file: Target changed module path.
         classification: Symbol classification for ``changed_file`` (or ``None``).
         repo_root: Repository root path.
@@ -9673,10 +9915,14 @@ def _hop2_has_unsafe_depth3_path(
         ancestor_access_cache: Optional per-run cache mapping
             ``(caller_path, changed_file, ref_key)`` to the unsafe-ancestor result.
         ancestor_access_lock: Optional lock synchronizing ``ancestor_access_cache``.
+        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
+            results across callers sharing the same pinned revision and inputs.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
 
     Returns:
-        ``True`` if any ``hop3_path`` has an unsafe depth-3 dependency on
-        ``changed_file``; ``False`` if every ``hop3_path`` is proven safe.
+        ``True`` if any reachable depth >= 3 downstream path from ``hop2_path``
+        has an unsafe dependency on ``changed_file``; ``False`` if every
+        reachable downstream path is proven safe.
     """
     is_clean_additive_change = (
         classification is not None
@@ -9685,54 +9931,102 @@ def _hop2_has_unsafe_depth3_path(
         and not classification.modified_symbols
     )
     ancestor_inits = _ancestor_package_init_paths(changed_file=changed_file, repo_root=repo_root)
-    for hop3_path in sorted(hop3_candidates):
-        if hop3_path.suffix != ".py":
-            continue
-        extracted_hop3 = _extract_file_imports(
-            file_path=hop3_path,
-            repo_root=repo_root,
+    initial_caller_access = frozenset(intermediate_accessed_hop2) if intermediate_accessed_hop2 is not None else None
+    depth3_cache_key: tuple[Any, ...] | None = None
+    if depth3_path_cache is not None:
+        ref_key = _pinned_read_cache_key(
             github_pr_info=github_pr_info,
             pr_head_ref=pr_head_ref,
             is_checkout=is_checkout,
             local_head_ref=local_head_ref,
-            pinned_file_cache=pinned_file_cache,
-            pinned_file_lock=pinned_file_lock,
-            file_imports_cache=file_imports_cache,
-            file_imports_lock=file_imports_lock,
         )
-        if extracted_hop3 is None:
-            return True
-        hop3_syms, hop3_opaque_deps = extracted_hop3
-        if not is_clean_additive_change and _caller_has_unsafe_ancestor_access(
-            caller_path=hop3_path,
-            caller_opaque_deps=hop3_opaque_deps,
-            changed_file=changed_file,
-            repo_root=repo_root,
-            github_pr_info=github_pr_info,
-            pr_head_ref=pr_head_ref,
-            is_checkout=is_checkout,
-            local_head_ref=local_head_ref,
-            pinned_file_cache=pinned_file_cache,
-            pinned_file_lock=pinned_file_lock,
-            ancestor_access_cache=ancestor_access_cache,
-            ancestor_access_lock=ancestor_access_lock,
-        ):
-            return True
-        hop3_is_opaque_on_changed = changed_file in hop3_opaque_deps
-        hop3_has_sym_on_changed = changed_file in hop3_syms
-        if not hop3_is_opaque_on_changed and not hop3_has_sym_on_changed:
+        if ref_key is not None:
+            cls_key = (
+                None
+                if classification is None
+                else (
+                    frozenset(classification.modified_symbols),
+                    classification.has_unattributed_changes,
+                    classification.has_runtime_docstring_change,
+                    classification.static_defined_symbols,
+                )
+            )
+            hop2_syms_key = frozenset((dep_path, frozenset(syms)) for dep_path, syms in hop2_syms.items())
+            depth3_cache_key = (
+                repo_root,
+                hop2_path,
+                hop2_syms_key,
+                frozenset(hop2_opaque_deps),
+                changed_file,
+                frozenset(hop3_candidates),
+                initial_caller_access,
+                ref_key,
+                cls_key,
+            )
+            if depth3_path_lock is not None:
+                with depth3_path_lock:
+                    if depth3_cache_key in depth3_path_cache:
+                        return depth3_path_cache[depth3_cache_key]
+            elif depth3_cache_key in depth3_path_cache:
+                return depth3_path_cache[depth3_cache_key]
+
+    def cache_and_return(result: bool) -> bool:
+        if depth3_path_cache is not None and depth3_cache_key is not None:
+            if depth3_path_lock is not None:
+                with depth3_path_lock:
+                    depth3_path_cache[depth3_cache_key] = result
+            else:
+                depth3_path_cache[depth3_cache_key] = result
+        return result
+
+    queue: deque[tuple[Path, dict[Path, set[str]], set[Path], frozenset[str] | None, Path]] = deque(
+        (hop2_path, hop2_syms, hop2_opaque_deps, initial_caller_access, hop3_path)
+        for hop3_path in sorted(hop3_candidates)
+    )
+    checked_node_imports: dict[Path, tuple[dict[Path, set[str]], set[Path]]] = {}
+    checked_edge_caller_syms: dict[tuple[Path, Path], set[str] | None] = {}
+    expanded_access: dict[Path, set[str] | None] = {}
+
+    while queue:
+        parent_path, parent_syms, parent_opaque_deps, caller_accessed_parent, child_path = queue.popleft()
+        if child_path.suffix != ".py":
             continue
 
-        if (
-            classification is None
-            or classification.has_runtime_docstring_change
-            or classification.has_unattributed_changes
-        ):
-            return True
+        edge_key = (parent_path, child_path)
+        if edge_key in checked_edge_caller_syms:
+            prev_caller_syms = checked_edge_caller_syms[edge_key]
+            if prev_caller_syms is None:
+                continue
+            if caller_accessed_parent is not None and caller_accessed_parent.issubset(prev_caller_syms):
+                continue
+            checked_edge_caller_syms[edge_key] = (
+                None if caller_accessed_parent is None else (prev_caller_syms | set(caller_accessed_parent))
+            )
+        else:
+            checked_edge_caller_syms[edge_key] = None if caller_accessed_parent is None else set(caller_accessed_parent)
 
-        if hop3_is_opaque_on_changed:
-            hop3_resolved = _resolve_intermediate_accessed_symbols(
-                intermediate_path=hop3_path,
+        if child_path in checked_node_imports:
+            child_syms, child_opaque_deps = checked_node_imports[child_path]
+        else:
+            extracted_child = _extract_file_imports(
+                file_path=child_path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+                file_imports_cache=file_imports_cache,
+                file_imports_lock=file_imports_lock,
+            )
+            if extracted_child is None:
+                return cache_and_return(result=True)
+            child_syms, child_opaque_deps = extracted_child
+            checked_node_imports[child_path] = extracted_child
+            if not is_clean_additive_change and _caller_has_unsafe_ancestor_access(
+                caller_path=child_path,
+                caller_opaque_deps=child_opaque_deps,
                 changed_file=changed_file,
                 repo_root=repo_root,
                 github_pr_info=github_pr_info,
@@ -9741,65 +10035,21 @@ def _hop2_has_unsafe_depth3_path(
                 local_head_ref=local_head_ref,
                 pinned_file_cache=pinned_file_cache,
                 pinned_file_lock=pinned_file_lock,
-                bare_module_access_cache=bare_module_access_cache,
-                bare_module_access_lock=bare_module_access_lock,
-            )
-            if hop3_resolved is None:
-                return True
-            hop3_accessed_changed = hop3_resolved.accessed_symbols
-            hop3_alias_roots = hop3_resolved.alias_root_names
-        else:
-            hop3_accessed_changed = frozenset(hop3_syms[changed_file])
-            hop3_alias_roots = frozenset()
-
-        hop3_overlapping = set(hop3_accessed_changed & classification.modified_symbols)
-        hop2_resolved_hop3: _ResolvedIntermediateAccess | None = None
-        hop2_resolved_hop3_checked = False
-        if not is_clean_additive_change and hop3_path in hop2_opaque_deps:
-            hop2_resolved_hop3 = _resolve_intermediate_accessed_symbols(
-                intermediate_path=hop2_path,
-                changed_file=hop3_path,
-                repo_root=repo_root,
-                github_pr_info=github_pr_info,
-                pr_head_ref=pr_head_ref,
-                is_checkout=is_checkout,
-                local_head_ref=local_head_ref,
-                pinned_file_cache=pinned_file_cache,
-                pinned_file_lock=pinned_file_lock,
-                bare_module_access_cache=bare_module_access_cache,
-                bare_module_access_lock=bare_module_access_lock,
-            )
-            hop2_resolved_hop3_checked = True
-            if hop2_resolved_hop3 is None or (
-                changed_file not in hop2_opaque_deps
-                and _has_sibling_ancestor_access(
-                    resolved_access=hop2_resolved_hop3,
-                    target_file=changed_file,
-                    repo_root=repo_root,
-                )
+                ancestor_access_cache=ancestor_access_cache,
+                ancestor_access_lock=ancestor_access_lock,
             ):
-                return True
-            hop2_ancestor_roots = {
-                root_name
-                for root_name in hop2_resolved_hop3.alias_root_names
-                if _is_ancestor_init_path(
-                    resolved_path=_resolve_module_to_path(module=root_name, repo_root=repo_root),
-                    ancestor_inits=ancestor_inits,
-                )
-            }
-            if hop2_ancestor_roots and (
-                intermediate_accessed_hop2 is None or bool(intermediate_accessed_hop2 & hop2_ancestor_roots)
-            ):
-                return True
+                return cache_and_return(result=True)
 
-        if not hop3_overlapping and not hop3_alias_roots:
-            continue
+        child_is_opaque_on_changed = changed_file in child_opaque_deps
+        child_has_sym_on_changed = changed_file in child_syms
 
-        if hop3_path in hop2_opaque_deps:
-            if not hop2_resolved_hop3_checked:
-                hop2_resolved_hop3 = _resolve_intermediate_accessed_symbols(
-                    intermediate_path=hop2_path,
-                    changed_file=hop3_path,
+        parent_resolved_child: _ResolvedIntermediateAccess | None = None
+        parent_accessed_child: frozenset[str] | None
+        if child_path in parent_opaque_deps:
+            if not is_clean_additive_change:
+                parent_resolved_child = _resolve_intermediate_accessed_symbols(
+                    intermediate_path=parent_path,
+                    changed_file=child_path,
                     repo_root=repo_root,
                     github_pr_info=github_pr_info,
                     pr_head_ref=pr_head_ref,
@@ -9810,51 +10060,130 @@ def _hop2_has_unsafe_depth3_path(
                     bare_module_access_cache=bare_module_access_cache,
                     bare_module_access_lock=bare_module_access_lock,
                 )
-                if hop2_resolved_hop3 is None or (
-                    changed_file not in hop2_opaque_deps
-                    and _has_sibling_ancestor_access(
-                        resolved_access=hop2_resolved_hop3,
+                if parent_resolved_child is not None:
+                    if changed_file not in parent_opaque_deps and _has_sibling_ancestor_access(
+                        resolved_access=parent_resolved_child,
                         target_file=changed_file,
                         repo_root=repo_root,
+                    ):
+                        return cache_and_return(result=True)
+                    parent_ancestor_roots = {
+                        root_name
+                        for root_name in parent_resolved_child.alias_root_names
+                        if _is_ancestor_init_path(
+                            resolved_path=_resolve_module_to_path(module=root_name, repo_root=repo_root),
+                            ancestor_inits=ancestor_inits,
+                        )
+                    }
+                    if parent_ancestor_roots and (
+                        caller_accessed_parent is None or bool(caller_accessed_parent & parent_ancestor_roots)
+                    ):
+                        return cache_and_return(result=True)
+                    reexports_child_alias = bool(parent_resolved_child.alias_root_names) and (
+                        caller_accessed_parent is None
+                        or bool(caller_accessed_parent & parent_resolved_child.alias_root_names)
                     )
-                ):
-                    return True
-            if hop2_resolved_hop3 is None:
-                return True
-            if hop2_resolved_hop3.alias_root_names and (
-                intermediate_accessed_hop2 is None
-                or bool(intermediate_accessed_hop2 & hop2_resolved_hop3.alias_root_names)
-            ):
-                return True
-            hop2_accessed_hop3 = set(hop2_resolved_hop3.accessed_symbols)
+                    parent_accessed_child = None if reexports_child_alias else parent_resolved_child.accessed_symbols
+                else:
+                    parent_accessed_child = None
+            else:
+                parent_accessed_child = frozenset()
         else:
-            hop2_accessed_hop3 = set(hop2_syms.get(hop3_path, set()))
+            parent_accessed_child = frozenset(parent_syms.get(child_path, set()))
 
-        if hop3_alias_roots and (hop2_accessed_hop3 & hop3_alias_roots):
-            return True
+        if child_is_opaque_on_changed or child_has_sym_on_changed:
+            if (
+                classification is None
+                or classification.has_runtime_docstring_change
+                or classification.has_unattributed_changes
+            ):
+                return cache_and_return(result=True)
 
-        if not hop3_overlapping:
+            if child_is_opaque_on_changed:
+                child_resolved = _resolve_intermediate_accessed_symbols(
+                    intermediate_path=child_path,
+                    changed_file=changed_file,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                    bare_module_access_cache=bare_module_access_cache,
+                    bare_module_access_lock=bare_module_access_lock,
+                )
+                if child_resolved is None:
+                    return cache_and_return(result=True)
+                child_accessed_changed = child_resolved.accessed_symbols
+                child_alias_roots = child_resolved.alias_root_names
+                child_explicit_from_symbols = child_resolved.explicit_from_symbols | frozenset(
+                    child_syms.get(changed_file, set())
+                )
+            else:
+                child_accessed_changed = frozenset(child_syms[changed_file])
+                child_alias_roots = frozenset()
+                child_explicit_from_symbols = frozenset(child_syms[changed_file])
+
+            if not is_clean_additive_change and child_path in parent_opaque_deps and parent_resolved_child is None:
+                return cache_and_return(result=True)
+
+            child_overlapping = _overlapping_modified_symbols(
+                accessed_symbols=child_accessed_changed,
+                classification=classification,
+            )
+            if _dynamic_getattr_overlapping(
+                accessed_symbols=child_explicit_from_symbols,
+                classification=classification,
+            ):
+                return cache_and_return(result=True)
+            if child_alias_roots and (parent_accessed_child is None or bool(parent_accessed_child & child_alias_roots)):
+                return cache_and_return(result=True)
+            if child_overlapping:
+                if parent_accessed_child is None:
+                    return cache_and_return(result=True)
+                child_import_time_clean, child_affected_in_parent = _narrow_intermediate_with_import_safety(
+                    intermediate_path=child_path,
+                    changed_file=changed_file,
+                    overlapping=child_overlapping,
+                    conftest_imported=set(parent_accessed_child),
+                    repo_root=repo_root,
+                    narrowing_cache=intermediate_narrowing_cache,
+                    narrowing_cache_lock=intermediate_narrowing_lock,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                )
+                if not child_import_time_clean or child_affected_in_parent:
+                    return cache_and_return(result=True)
+
+        if is_clean_additive_change:
             continue
 
-        hop3_import_time_clean, hop3_affected_in_hop2 = _narrow_intermediate_with_import_safety(
-            intermediate_path=hop3_path,
-            changed_file=changed_file,
-            overlapping=hop3_overlapping,
-            conftest_imported=hop2_accessed_hop3,
-            repo_root=repo_root,
-            narrowing_cache=intermediate_narrowing_cache,
-            narrowing_cache_lock=intermediate_narrowing_lock,
-            github_pr_info=github_pr_info,
-            pr_head_ref=pr_head_ref,
-            is_checkout=is_checkout,
-            local_head_ref=local_head_ref,
-            pinned_file_cache=pinned_file_cache,
-            pinned_file_lock=pinned_file_lock,
-        )
-        if not hop3_import_time_clean or hop3_affected_in_hop2:
-            return True
+        should_expand = False
+        if child_path not in expanded_access:
+            expanded_access[child_path] = None if parent_accessed_child is None else set(parent_accessed_child)
+            should_expand = True
+        else:
+            prev_expanded = expanded_access[child_path]
+            if prev_expanded is not None:
+                if parent_accessed_child is None:
+                    expanded_access[child_path] = None
+                    should_expand = True
+                elif not parent_accessed_child.issubset(prev_expanded):
+                    prev_expanded.update(parent_accessed_child)
+                    should_expand = True
 
-    return False
+        if should_expand:
+            next_candidates = (set(child_syms.keys()) | child_opaque_deps) - {changed_file, child_path}
+            for next_path in sorted(next_candidates):
+                if next_path.suffix == ".py":
+                    queue.append((child_path, child_syms, child_opaque_deps, parent_accessed_child, next_path))
+
+    return cache_and_return(result=False)
 
 
 def _evaluate_hop2_candidates(
@@ -9880,6 +10209,8 @@ def _evaluate_hop2_candidates(
     bare_module_access_lock: threading.Lock | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
 ) -> _Hop2EvaluationResult:
     """Evaluate bounded hop-2 paths ``caller -> intermediate_path -> hop2 -> changed_file``.
 
@@ -9890,8 +10221,8 @@ def _evaluate_hop2_candidates(
     (excluding ``changed_file``, ``intermediate_path``, and ``caller_path``):
     - fails closed if ``hop2_path`` is unreadable/unparsable or, for
       non-additive changes, reaches modified or opaque symbols of
-      ``changed_file`` via any direct import ``hop3_path`` of ``hop2_path`` at
-      depth 3 (``caller -> intermediate_path -> hop2 -> hop3 -> changed_file``),
+      ``changed_file`` via any reachable downstream route at depth >= 3
+      (``caller -> intermediate_path -> hop2 -> hop3 -> ... -> changed_file``),
     - skips ``hop2_path`` when it does not import ``changed_file`` directly,
     - resolves ``hop2_path``'s accessed symbols (explicit ``from ... import`` or
       clean bare-module ``<alias>.<attr>`` reads), always resolves
@@ -9936,6 +10267,9 @@ def _evaluate_hop2_candidates(
         ancestor_access_cache: Optional per-run cache mapping
             ``(caller_path, changed_file, ref_key)`` to the unsafe-ancestor result.
         ancestor_access_lock: Optional lock synchronizing ``ancestor_access_cache``.
+        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
+            results across callers sharing the same pinned revision and inputs.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
 
     Returns:
         ``_Hop2EvaluationResult`` describing whether any hop-2 path reached
@@ -10094,6 +10428,8 @@ def _evaluate_hop2_candidates(
                     intermediate_accessed_hop2=inter_accessed_hop2_for_depth3,
                     ancestor_access_cache=ancestor_access_cache,
                     ancestor_access_lock=ancestor_access_lock,
+                    depth3_path_cache=depth3_path_cache,
+                    depth3_path_lock=depth3_path_lock,
                 ):
                     return _Hop2EvaluationResult(
                         found_path=True,
@@ -10151,11 +10487,30 @@ def _evaluate_hop2_candidates(
                 )
             hop2_accessed_changed = hop2_resolved.accessed_symbols
             hop2_alias_roots = hop2_resolved.alias_root_names
+            hop2_explicit_from_symbols = hop2_resolved.explicit_from_symbols | frozenset(
+                hop2_syms.get(changed_file, set())
+            )
         else:
             hop2_accessed_changed = frozenset(hop2_syms[changed_file])
             hop2_alias_roots = frozenset()
+            hop2_explicit_from_symbols = frozenset(hop2_syms[changed_file])
 
-        hop2_overlapping = set(hop2_accessed_changed & classification.modified_symbols)
+        hop2_overlapping = _overlapping_modified_symbols(
+            accessed_symbols=hop2_accessed_changed,
+            classification=classification,
+        )
+        if _dynamic_getattr_overlapping(
+            accessed_symbols=hop2_explicit_from_symbols,
+            classification=classification,
+        ):
+            return _Hop2EvaluationResult(
+                found_path=True,
+                fail_closed=True,
+                fail_reason=(
+                    f"{formatted_changed} (dynamic __getattr__ hop-2 via "
+                    f"{intermediate_path.relative_to(repo_root)} -> {hop2_path.relative_to(repo_root)})"
+                ),
+            )
 
         if inter_is_opaque_on_hop2:
             if not inter_resolved_hop2_checked:
@@ -10490,6 +10845,8 @@ def _check_conftest_pathway(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
 ) -> tuple[bool, list[str]]:
     """Check if a changed file affects a test via conftest or plugin imports.
 
@@ -10557,6 +10914,10 @@ def _check_conftest_pathway(
         conftest_has_relative_imports: Optional mapping of conftest/plugin paths
             to whether they contain runtime relative imports, or ``None`` if
             read/parse failed.
+        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
+            results across callers sharing the same pinned revision and inputs.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``
+            across worker threads.
 
     Returns:
         Tuple of ``(is_affected, matching_deps)`` where ``is_affected`` is
@@ -10698,6 +11059,16 @@ def _check_conftest_pathway(
                         target_file=changed_file,
                         repo_root=repo_root,
                     )
+                    if _dynamic_getattr_overlapping(
+                        accessed_symbols=conftest_explicit_direct
+                        | frozenset(conftest_symbol_imports.get(conftest_path, {}).get(changed_file, set())),
+                        classification=classification,
+                    ):
+                        matching_deps.append(
+                            f"{changed_file.relative_to(repo_root)} "
+                            f"(dynamic __getattr__ via {conftest_path.relative_to(repo_root)})"
+                        )
+                        return True, matching_deps
                     conftest_direct_accessed = conftest_bare_accesses.accessed_attrs | conftest_explicit_direct
                     if not conftest_direct_accessed and intermediate_narrowing_cache is not None:
                         if intermediate_narrowing_lock is not None:
@@ -10705,13 +11076,42 @@ def _check_conftest_pathway(
                                 intermediate_narrowing_cache[empty_direct_key] = (True, frozenset())
                         else:
                             intermediate_narrowing_cache[empty_direct_key] = (True, frozenset())
-                    conftest_opaque_overlapping = set(conftest_direct_accessed & classification.modified_symbols)
+                    conftest_opaque_overlapping = _overlapping_modified_symbols(
+                        accessed_symbols=conftest_direct_accessed,
+                        classification=classification,
+                    )
                     if conftest_opaque_overlapping:
-                        conftest_import_clean, _ = _narrow_intermediate_with_import_safety(
+                        if "__getattr__" in classification.modified_symbols:
+                            for fixture_name, fixture in fixtures_dict.items():
+                                if (
+                                    fixture.file_path == conftest_path
+                                    and fixture_name in used_fixtures
+                                    and fixture.function_calls & conftest_opaque_overlapping
+                                ):
+                                    symbols_str = ", ".join(
+                                        sorted(fixture.function_calls & conftest_opaque_overlapping)
+                                    )
+                                    matching_deps.append(
+                                        f"{changed_file.relative_to(repo_root)} "
+                                        f"(via fixture {fixture_name}: {symbols_str})"
+                                    )
+                                    return True, matching_deps
+                        defined_fixture_funcs = {
+                            registered_name: stmt.name
+                            for stmt in conftest_tree.body
+                            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and (registered_name := _registered_fixture_name(node=stmt)[0]) is not None
+                        }
+                        used_conftest_fixture_funcs = {
+                            defined_fixture_funcs.get(fixture_name, fixture_name)
+                            for fixture_name, fixture in fixtures_dict.items()
+                            if fixture.file_path == conftest_path and fixture_name in used_fixtures
+                        }
+                        conftest_import_clean, affected_fixtures = _narrow_intermediate_with_import_safety(
                             intermediate_path=conftest_path,
                             changed_file=changed_file,
                             overlapping=conftest_opaque_overlapping,
-                            conftest_imported=set(),
+                            conftest_imported=used_conftest_fixture_funcs,
                             repo_root=repo_root,
                             narrowing_cache=intermediate_narrowing_cache,
                             narrowing_cache_lock=intermediate_narrowing_lock,
@@ -10722,11 +11122,18 @@ def _check_conftest_pathway(
                             pinned_file_cache=pinned_file_cache,
                             pinned_file_lock=pinned_file_lock,
                         )
-                        if not conftest_import_clean:
-                            matching_deps.append(
-                                f"{changed_file.relative_to(repo_root)} "
-                                f"(import-time opaque via {conftest_path.relative_to(repo_root)})"
-                            )
+                        if not conftest_import_clean or affected_fixtures:
+                            if not conftest_import_clean:
+                                matching_deps.append(
+                                    f"{changed_file.relative_to(repo_root)} "
+                                    f"(import-time opaque via {conftest_path.relative_to(repo_root)})"
+                                )
+                            else:
+                                fixtures_str = ", ".join(sorted(affected_fixtures))
+                                matching_deps.append(
+                                    f"{changed_file.relative_to(repo_root)} "
+                                    f"(via fixture {fixtures_str} in {conftest_path.relative_to(repo_root)})"
+                                )
                             return True, matching_deps
             conftest_resolved = True
 
@@ -10739,8 +11146,21 @@ def _check_conftest_pathway(
                 return True, matching_deps
 
             symbols_to_check = (
-                conftest_imported if classification is None else conftest_imported & classification.modified_symbols
+                conftest_imported
+                if classification is None
+                else _overlapping_modified_symbols(
+                    accessed_symbols=conftest_imported,
+                    classification=classification,
+                )
             )
+            if classification is not None and _dynamic_getattr_overlapping(
+                accessed_symbols=conftest_imported,
+                classification=classification,
+            ):
+                matching_deps.append(
+                    f"{changed_file.relative_to(repo_root)} (dynamic __getattr__ via {conftest_path.relative_to(repo_root)})"
+                )
+                return True, matching_deps
             if symbols_to_check:
                 for fixture_name, fixture in fixtures_dict.items():
                     if (
@@ -10819,6 +11239,8 @@ def _check_conftest_pathway(
                 bare_module_access_lock=bare_module_access_lock,
                 ancestor_access_cache=ancestor_access_cache,
                 ancestor_access_lock=ancestor_access_lock,
+                depth3_path_cache=depth3_path_cache,
+                depth3_path_lock=depth3_path_lock,
             )
             if hop2_result.fail_closed:
                 matching_deps.append(
@@ -10923,7 +11345,24 @@ def _check_conftest_pathway(
                     if resolved_bare_access is not None
                     else intermediate_syms[changed_file]
                 )
-                overlapping = set(intermediate_imported & classification.modified_symbols)
+                intermediate_explicit_from_symbols = (
+                    resolved_bare_access.explicit_from_symbols | frozenset(intermediate_syms.get(changed_file, set()))
+                    if resolved_bare_access is not None
+                    else frozenset(intermediate_syms[changed_file])
+                )
+                overlapping = _overlapping_modified_symbols(
+                    accessed_symbols=intermediate_imported,
+                    classification=classification,
+                )
+                if _dynamic_getattr_overlapping(
+                    accessed_symbols=intermediate_explicit_from_symbols,
+                    classification=classification,
+                ):
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (dynamic __getattr__ transitive via "
+                        f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
                 if not overlapping:
                     conftest_resolved = True
                     continue
@@ -11137,6 +11576,8 @@ def _check_conftest_pathway(
                 bare_module_access_lock=bare_module_access_lock,
                 ancestor_access_cache=ancestor_access_cache,
                 ancestor_access_lock=ancestor_access_lock,
+                depth3_path_cache=depth3_path_cache,
+                depth3_path_lock=depth3_path_lock,
             )
             if opaque_hop2_result.fail_closed:
                 matching_deps.append(
@@ -11244,7 +11685,20 @@ def _check_conftest_pathway(
                         f"{conftest_path.relative_to(repo_root)} -> {opaque_intermediate.relative_to(repo_root)})"
                     )
                     return True, matching_deps
-                overlapping = set(inter_on_changed.accessed_symbols & classification.modified_symbols)
+                if _dynamic_getattr_overlapping(
+                    accessed_symbols=inter_on_changed.explicit_from_symbols
+                    | frozenset(opaque_intermediate_syms.get(changed_file, set())),
+                    classification=classification,
+                ):
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (dynamic __getattr__ opaque transitive via "
+                        f"{conftest_path.relative_to(repo_root)} -> {opaque_intermediate.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
+                overlapping = _overlapping_modified_symbols(
+                    accessed_symbols=inter_on_changed.accessed_symbols,
+                    classification=classification,
+                )
                 if not overlapping:
                     conftest_resolved = True
                     continue
@@ -11301,11 +11755,23 @@ def _check_conftest_pathway(
                     return True, matching_deps
                 conftest_resolved = True
                 continue
+            if classification is not None and _dynamic_getattr_overlapping(
+                accessed_symbols=opaque_intermediate_syms[changed_file],
+                classification=classification,
+            ):
+                matching_deps.append(
+                    f"{changed_file.relative_to(repo_root)} (dynamic __getattr__ opaque transitive via "
+                    f"{conftest_path.relative_to(repo_root)} -> {opaque_intermediate.relative_to(repo_root)})"
+                )
+                return True, matching_deps
             if (
                 classification is not None
                 and not classification.has_runtime_docstring_change
                 and not classification.has_unattributed_changes
-                and not (opaque_intermediate_syms[changed_file] & classification.modified_symbols)
+                and not _overlapping_modified_symbols(
+                    accessed_symbols=opaque_intermediate_syms[changed_file],
+                    classification=classification,
+                )
             ):
                 conftest_resolved = True
                 continue
@@ -11320,7 +11786,10 @@ def _check_conftest_pathway(
                 and not classification.has_runtime_docstring_change
                 and not classification.has_unattributed_changes
             ):
-                overlapping = set(opaque_intermediate_syms[changed_file] & classification.modified_symbols)
+                overlapping = _overlapping_modified_symbols(
+                    accessed_symbols=opaque_intermediate_syms[changed_file],
+                    classification=classification,
+                )
                 empty_conftest_key: tuple[Path, Path, frozenset[str]] = (
                     conftest_path,
                     opaque_intermediate,
@@ -11487,7 +11956,7 @@ def _check_conftest_pathway(
 def _is_file_reachable_via_imports(
     start_paths: set[Path],
     target_file: Path,
-    max_depth: int,
+    max_depth: int | None,
     repo_root: Path,
     initial_visited: set[Path] | None = None,
     github_pr_info: dict[str, Any] | None = None,
@@ -11499,15 +11968,18 @@ def _is_file_reachable_via_imports(
     file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
     file_imports_lock: threading.Lock | None = None,
 ) -> bool:
-    """Return whether ``target_file`` is reachable from ``start_paths`` within ``max_depth`` hops.
+    """Return whether ``target_file`` is reachable from ``start_paths`` via imports.
 
-    Fails closed (returns ``True``) if any visited Python module cannot be read
-    or parsed via ``_extract_file_imports``.
+    Walks up to ``max_depth`` import expansion levels when ``max_depth`` is an
+    integer, or performs cycle-safe unbounded traversal when ``max_depth`` is
+    ``None``.  Fails closed (returns ``True``) if any visited Python module
+    cannot be read or parsed via ``_extract_file_imports``.
 
     Args:
         start_paths: Initial modules whose imports are searched.
         target_file: Target file path to search for.
-        max_depth: Maximum number of import expansion levels to walk.
+        max_depth: Maximum number of import expansion levels to walk, or
+            ``None`` for cycle-safe unbounded traversal.
         repo_root: Repository root path for module resolution.
         initial_visited: Optional paths already visited (excluded from expansion).
         github_pr_info: Optional GitHub PR info for API-based pinned reads.
@@ -11526,7 +11998,7 @@ def _is_file_reachable_via_imports(
     visited: set[Path] = set(initial_visited) if initial_visited is not None else set()
     frontier = list(start_paths)
     current_depth = 0
-    while frontier and current_depth < max_depth:
+    while frontier and (max_depth is None or current_depth < max_depth):
         next_frontier: list[Path] = []
         for module_path in frontier:
             if module_path in visited or module_path.suffix != ".py":
@@ -11673,6 +12145,8 @@ def _check_test_transitive_pathway(
     bare_module_access_lock: threading.Lock | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
 ) -> tuple[bool, list[str]]:
     """Narrow a test's transitive Python-import dependency on ``changed_file`` across up to 2 hops.
 
@@ -11720,6 +12194,9 @@ def _check_test_transitive_pathway(
         ancestor_access_cache: Optional per-run cache mapping
             ``(caller_path, changed_file, ref_key)`` to the unsafe-ancestor result.
         ancestor_access_lock: Optional lock synchronizing ``ancestor_access_cache``.
+        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
+            results across callers sharing the same pinned revision and inputs.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
 
     Returns:
         Tuple ``(is_affected, matching_deps)`` for the test's own transitive
@@ -11768,7 +12245,7 @@ def _check_test_transitive_pathway(
         if not _is_file_reachable_via_imports(
             start_paths={opaque_dep},
             target_file=changed_file,
-            max_depth=MAX_TRANSITIVE_IMPORT_DEPTH + 1,
+            max_depth=None,
             repo_root=repo_root,
             initial_visited={marked_test.file_path},
             github_pr_info=github_pr_info,
@@ -11865,6 +12342,8 @@ def _check_test_transitive_pathway(
             bare_module_access_lock=bare_module_access_lock,
             ancestor_access_cache=ancestor_access_cache,
             ancestor_access_lock=ancestor_access_lock,
+            depth3_path_cache=depth3_path_cache,
+            depth3_path_lock=depth3_path_lock,
         )
         if hop2_result.fail_closed:
             return True, [hop2_result.fail_reason or formatted_changed]
@@ -11900,10 +12379,24 @@ def _check_test_transitive_pathway(
                     f"{formatted_changed} (re-exported bare alias via {intermediate_path.relative_to(repo_root)})"
                 ]
             intermediate_imported: set[str] | frozenset[str] = resolved_bare_access.accessed_symbols
+            intermediate_explicit_from_symbols: frozenset[str] = resolved_bare_access.explicit_from_symbols | frozenset(
+                intermediate_syms.get(changed_file, set())
+            )
         else:
             intermediate_imported = intermediate_syms[changed_file]
+            intermediate_explicit_from_symbols = frozenset(intermediate_syms[changed_file])
 
-        overlapping = set(intermediate_imported & classification.modified_symbols)
+        overlapping = _overlapping_modified_symbols(
+            accessed_symbols=intermediate_imported,
+            classification=classification,
+        )
+        if _dynamic_getattr_overlapping(
+            accessed_symbols=intermediate_explicit_from_symbols,
+            classification=classification,
+        ):
+            return True, [
+                f"{formatted_changed} (dynamic __getattr__ transitive via {intermediate_path.relative_to(repo_root)})"
+            ]
         if not overlapping:
             continue
 
@@ -11961,6 +12454,8 @@ def _check_transitive_and_conftest_fallback(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
 ) -> tuple[bool, list[str]]:
     """Run test-file transitive narrowing followed by conftest/plugin fallback when applicable.
 
@@ -12011,6 +12506,9 @@ def _check_transitive_and_conftest_fallback(
         conftest_has_relative_imports: Optional mapping of conftest/plugin paths
             to whether they contain runtime relative imports, or ``None`` if
             read/parse failed.
+        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
+            results across callers sharing the same pinned revision and inputs.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
 
     Returns:
         Tuple ``(is_affected, matching_deps)`` from the transitive or conftest
@@ -12048,6 +12546,8 @@ def _check_transitive_and_conftest_fallback(
             bare_module_access_lock=bare_module_access_lock,
             ancestor_access_cache=ancestor_access_cache,
             ancestor_access_lock=ancestor_access_lock,
+            depth3_path_cache=depth3_path_cache,
+            depth3_path_lock=depth3_path_lock,
         )
         if transitive_affected:
             return True, transitive_deps
@@ -12116,6 +12616,8 @@ def _check_transitive_and_conftest_fallback(
             ancestor_access_cache=ancestor_access_cache,
             ancestor_access_lock=ancestor_access_lock,
             conftest_has_relative_imports=conftest_has_relative_imports,
+            depth3_path_cache=depth3_path_cache,
+            depth3_path_lock=depth3_path_lock,
         )
     return False, []
 
@@ -12168,6 +12670,9 @@ def _check_test_impact(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
+    pr_previous_filenames: dict[str, str] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
 
@@ -12255,6 +12760,14 @@ def _check_test_impact(
         conftest_has_relative_imports: Optional mapping of conftest/plugin paths
             to whether they contain runtime relative imports, or ``None`` if
             read/parse failed.
+        pr_previous_filenames: Optional mapping of renamed relative file paths
+            to their previous repository paths, used to detect cross-directory
+            test-file renames (and fail closed when a renamed test file has no
+            recorded previous path).
+        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
+            results across callers sharing the same pinned revision and inputs.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``
+            across worker threads.
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -12305,6 +12818,20 @@ def _check_test_impact(
 
         # Self-modification check: test's own file is changed
         if changed_file == marked_test.file_path:
+            rel_test_path = _format_repo_relative_path(file_path=changed_file, repo_root=repo_root)
+            if pr_file_statuses and pr_file_statuses.get(rel_test_path) == "renamed":
+                if not pr_previous_filenames or rel_test_path not in pr_previous_filenames:
+                    test_affected = True
+                    matching_deps.append(f"{rel_test_path} (renamed test file without previous path)")
+                    continue
+                prev_test_path = _normalize_repo_path(
+                    file_path=repo_root / pr_previous_filenames[rel_test_path],
+                    repo_root=repo_root,
+                )
+                if prev_test_path.parent.resolve() != changed_file.parent.resolve():
+                    test_affected = True
+                    matching_deps.append(f"{rel_test_path} (test file moved across directories)")
+                    continue
             classification = modified_symbols_cache.get(changed_file)
             if classification is None or classification.has_runtime_docstring_change:
                 # Can't determine what changed or a runtime-observable module docstring changed — flag test
@@ -12620,6 +13147,8 @@ def _check_test_impact(
                         ancestor_access_cache=ancestor_access_cache,
                         ancestor_access_lock=ancestor_access_lock,
                         conftest_has_relative_imports=conftest_has_relative_imports,
+                        depth3_path_cache=depth3_path_cache,
+                        depth3_path_lock=depth3_path_lock,
                     )
                     if is_affected:
                         test_affected = True
@@ -12634,7 +13163,14 @@ def _check_test_impact(
                     matching_deps.append(str(changed_file.relative_to(repo_root)))
                 else:
                     test_imported_symbols = marked_test.symbol_imports[changed_file]
-                    common_symbols = test_imported_symbols & classification.modified_symbols
+                    dynamic_getattr_symbols = _dynamic_getattr_overlapping(
+                        accessed_symbols=test_imported_symbols,
+                        classification=classification,
+                    )
+                    common_symbols = _overlapping_modified_symbols(
+                        accessed_symbols=test_imported_symbols,
+                        classification=classification,
+                    )
 
                     # --- Member-level narrowing ---
                     if common_symbols and classification.modified_members:
@@ -12644,7 +13180,7 @@ def _check_test_impact(
                         )
                         narrowed_symbols: set[str] = set()
                         for sym in common_symbols:
-                            if sym not in classification.modified_members:
+                            if sym in dynamic_getattr_symbols or sym not in classification.modified_members:
                                 narrowed_symbols.add(sym)
                                 continue
                             if test_attrs is None:
@@ -12667,6 +13203,9 @@ def _check_test_impact(
                             for sym in common_symbols:
                                 # Keep class symbols (already handled by member narrowing above)
                                 if sym in classification.modified_members:
+                                    narrowed_func_symbols.add(sym)
+                                elif sym in dynamic_getattr_symbols:
+                                    # Dynamic __getattr__ import executes at test module import time
                                     narrowed_func_symbols.add(sym)
                                 elif sym in test_calls:
                                     narrowed_func_symbols.add(sym)
@@ -12728,6 +13267,8 @@ def _check_test_impact(
                                 ancestor_access_cache=ancestor_access_cache,
                                 ancestor_access_lock=ancestor_access_lock,
                                 conftest_has_relative_imports=conftest_has_relative_imports,
+                                depth3_path_cache=depth3_path_cache,
+                                depth3_path_lock=depth3_path_lock,
                             )
                             if is_affected:
                                 test_affected = True
@@ -12787,6 +13328,8 @@ def _check_test_impact(
                         ancestor_access_cache=ancestor_access_cache,
                         ancestor_access_lock=ancestor_access_lock,
                         conftest_has_relative_imports=conftest_has_relative_imports,
+                        depth3_path_cache=depth3_path_cache,
+                        depth3_path_lock=depth3_path_lock,
                     )
                     if is_affected:
                         test_affected = True
@@ -12815,6 +13358,8 @@ def _check_test_impact(
                     ancestor_access_cache=ancestor_access_cache,
                     ancestor_access_lock=ancestor_access_lock,
                     conftest_has_relative_imports=conftest_has_relative_imports,
+                    depth3_path_cache=depth3_path_cache,
+                    depth3_path_lock=depth3_path_lock,
                 )
                 if is_affected:
                     test_affected = True
@@ -12909,14 +13454,16 @@ def _has_structural_module_level_change(
     """Return whether structural module-level statements differ between revisions.
 
     Non-leading bare string literals are always ignored (and the leading module
-    docstring is ignored when ``strip_docstrings`` is ``True``).  All other
-    top-level statements outside function/class definitions, plain-name
-    assignments or annotated assignments, and plain non-star imports are
-    treated as structural (e.g., star imports, module-level calls, control-flow
-    blocks including ``if TYPE_CHECKING:``, attribute/subscript mutations,
-    unpacking assignments, ``del``, augmented assignments, PEP 695 ``type``
-    aliases, or a leading module docstring when ``strip_docstrings`` is
-    ``False``).
+    docstring is ignored when ``strip_docstrings`` is ``True``), as are
+    top-level ``if TYPE_CHECKING:`` blocks proven inert by
+    ``_safe_type_checking_stmt_indices``.  All other top-level statements
+    outside function/class definitions, plain-name assignments or annotated
+    assignments, and plain non-star imports are treated as structural (e.g.,
+    star imports, module-level calls, control-flow blocks including unsafe or
+    ``else``-bearing ``if TYPE_CHECKING:`` guards, attribute/subscript
+    mutations, unpacking assignments, ``del``, augmented assignments, PEP 695
+    ``type`` aliases, or a leading module docstring when ``strip_docstrings``
+    is ``False``).
 
     Args:
         old_tree: Parsed base conftest or static ``pytest_plugins`` module, or
@@ -12934,8 +13481,11 @@ def _has_structural_module_level_change(
         return False
 
     def collect_structural(body: list[ast.stmt]) -> list[str]:
+        safe_type_checking_indices = _safe_type_checking_stmt_indices(body=body)
         structural: list[str] = []
         for index, stmt in enumerate(body):
+            if index in safe_type_checking_indices:
+                continue
             if _is_bare_string_statement(statement=stmt) and (index > 0 or strip_docstrings):
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -12967,8 +13517,9 @@ def _cross_symbol_order_changed(
 ) -> bool:
     """Return whether shared top-level statements changed relative source order.
 
-    Non-leading bare string literals are always ignored (and the leading module
-    docstring is ignored when ``strip_docstrings`` is ``True``).  Statements
+    Safe top-level ``if TYPE_CHECKING:`` blocks and non-leading bare string
+    literals are always ignored (and the leading module docstring is ignored
+    when ``strip_docstrings`` is ``True``).  Statements
     tracked by ``_collect_top_level_bindings`` (functions, classes, plain-name
     assignments/annotated assignments, non-star ``from ... import``, and
     ``import``) emit ``("name", name)`` tokens in sorted bound-name order so
@@ -12989,8 +13540,11 @@ def _cross_symbol_order_changed(
     """
 
     def build_tokens(body: list[ast.stmt]) -> list[tuple[str, str]]:
+        safe_type_checking_indices = _safe_type_checking_stmt_indices(body=body)
         tokens: list[tuple[str, str]] = []
         for index, stmt in enumerate(body):
+            if index in safe_type_checking_indices:
+                continue
             if _is_bare_string_statement(statement=stmt) and (index > 0 or strip_docstrings):
                 continue
             tracked_names: set[str] = set()
@@ -13102,7 +13656,7 @@ def _scan_deleted_conftest_diff(diff_content: str) -> tuple[bool, set[int], set[
     old_line_number = 0
     in_hunk = False
 
-    for diff_line in diff_content.splitlines():
+    for diff_line in _split_lines_lf(text=diff_content):
         if diff_line.startswith("diff --git "):
             in_hunk = False
             pending_from_import.clear()
@@ -15924,7 +16478,7 @@ def _parse_diff_for_functions_from_hunks(diff_content: str) -> set[str]:
     pending_decorator_change = False
     in_hunk = False
 
-    for line in diff_content.splitlines():
+    for line in _split_lines_lf(text=diff_content):
         if line.startswith("diff --git "):
             if current_function and (has_changes_in_function or pending_decorator_change):
                 modified.add(current_function)
@@ -16033,7 +16587,7 @@ def _parse_diff_for_functions(
     has_unmapped_deletions = False
     hunk_pattern = re.compile(pattern=r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
-    for line in diff_content.splitlines():
+    for line in _split_lines_lf(text=diff_content):
         if line.startswith("diff --git "):
             in_hunk = False
             continue
@@ -17884,6 +18438,8 @@ class MarkerTestAnalyzer:
             bare_module_access_lock = threading.Lock()
             ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
             ancestor_access_lock = threading.Lock()
+            depth3_path_cache: dict[tuple[Any, ...], bool] = {}
+            depth3_path_lock = threading.Lock()
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 # Submit all test impact check tasks
                 future_to_test = {
@@ -17919,6 +18475,9 @@ class MarkerTestAnalyzer:
                         ancestor_access_cache=ancestor_access_cache,
                         ancestor_access_lock=ancestor_access_lock,
                         conftest_has_relative_imports=self.conftest_has_relative_imports,
+                        pr_previous_filenames=pr_previous_filenames,
+                        depth3_path_cache=depth3_path_cache,
+                        depth3_path_lock=depth3_path_lock,
                     ): node_id
                     for node_id, marked_test in self.marked_tests.items()
                 }
