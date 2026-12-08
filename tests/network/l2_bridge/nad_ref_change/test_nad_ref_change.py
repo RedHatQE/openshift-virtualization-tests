@@ -74,7 +74,7 @@ class TestRunningVMLinuxBridgeVlanChange:
         bridge_nad_b,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
         Polarion: CNV-15945
 
         Test that the under-test VM remains running and its secondary network metadata is unchanged
@@ -117,7 +117,7 @@ class TestRunningVMLinuxBridgeVlanChange:
         bridge_nad_b,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
         Polarion: CNV-15972
 
         Test that the under-test VM has TCP connectivity to the reference VM on the new NAD-VLAN-B and no TCP
@@ -169,7 +169,7 @@ class TestRunningVMLinuxBridgeVlanChange:
         bridge_nad_b,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
         Polarion: CNV-15946
 
         Test that both secondary Linux bridge networks on a running VM can have their VLANs
@@ -238,7 +238,7 @@ def test_non_migratable_vm_nad_change_not_applied(
     bridge_nad_b,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
     Polarion: CNV-15947
 
     [NEGATIVE] Test that changing the NAD reference on a non-migratable VM does not
