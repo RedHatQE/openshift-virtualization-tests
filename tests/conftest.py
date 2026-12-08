@@ -1935,6 +1935,7 @@ def virtctl_binary(installing_cnv, os_path_environment, bin_directory):
     try:
         return download_file_from_cluster(get_console_spec_links_name=VIRTCTL_CLI_DOWNLOADS, dest_dir=bin_directory)
     except Exception as error:
+        LOGGER.exception(f"Failed to download virtctl binary (ConsoleCLIDownload: {VIRTCTL_CLI_DOWNLOADS})")
         exit_pytest_execution(
             message=(
                 "Failed to download virtctl from the cluster; aborting the session instead of "
@@ -1953,6 +1954,7 @@ def oc_binary(os_path_environment, bin_directory):
     try:
         return download_file_from_cluster(get_console_spec_links_name="oc-cli-downloads", dest_dir=bin_directory)
     except Exception as error:
+        LOGGER.exception("Failed to download oc binary (ConsoleCLIDownload: oc-cli-downloads)")
         exit_pytest_execution(
             message=(
                 "Failed to download oc from the cluster; aborting the session instead of "
