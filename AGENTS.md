@@ -152,7 +152,7 @@ and placeholder rules above for staged tests; its exact detection semantics
     - **Hardware requirements** (`pytest.ini`): `gpu`, `sriov`, `ibm_bare_metal`
     - **Configuration requirements** (`pytest.ini`): `dpdk`, `swap`, `cpu_manager`, `numa`, `hugepages`, `jumbo_frame`, `rwx_default_storage`, `descheduler`, `bgp`
     - **Resource requirements** (`pytest.ini`): `high_resource_vm`
-    - **Exempt** (do NOT require `special_infra`): `single_nic` (runs on minimal-NIC clusters), `vlan`, `remote_cluster`, `mixed_os_nodes`, `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`, `service_mesh`, `nmstate`)
+    - **Exempt** (do NOT require `special_infra`): `multi_nic` (standard CNV QE clusters are multi-NIC; added dynamically based on fixture dependencies), `single_nic` (legacy/deprecated; runs on minimal-NIC clusters), `vlan`, `remote_cluster`, `mixed_os_nodes`, `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`, `service_mesh`, `nmstate`)
 - **Each test verifies ONE aspect only** - single purpose, easy to understand
 - **Tests MUST be independent** - use `pytest-dependency` ONLY when test B requires side effects from test A (e.g., cluster-wide configuration).
   For resource dependencies, use shared fixtures instead. **When using `@pytest.mark.dependency`, a comment explaining WHY the dependency exists is REQUIRED.**

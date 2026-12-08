@@ -10,7 +10,7 @@ from utilities.virt import migrate_vm_and_verify
 SERVER_PORT: Final[int] = 1234
 VM_CONSOLE_CMD_TIMEOUT: Final[int] = 20
 
-pytestmark = [pytest.mark.mtv, pytest.mark.ipv4, pytest.mark.single_nic]
+pytestmark = [pytest.mark.mtv, pytest.mark.ipv4]
 
 
 @pytest.mark.polarion("CNV-12208")

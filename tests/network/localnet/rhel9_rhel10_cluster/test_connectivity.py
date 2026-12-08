@@ -6,7 +6,6 @@ https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main
 
 Markers:
     - mixed_os_nodes
-    - single_nic
     - vlan
 """
 
@@ -21,7 +20,6 @@ from utilities.virt import migrate_vm_and_verify
 
 
 @pytest.mark.mixed_os_nodes
-@pytest.mark.single_nic
 @pytest.mark.vlan
 @pytest.mark.incremental
 class TestConnectivity:
