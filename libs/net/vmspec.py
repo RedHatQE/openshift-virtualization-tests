@@ -1,4 +1,3 @@
-import ipaddress
 from collections.abc import Callable
 from typing import Any, Final
 
@@ -112,13 +111,6 @@ def add_volume_disk(vmi_spec: VMISpec, volume: Volume, disk: SpecDisk) -> VMISpe
     vmi_spec.domain.devices.disks = vmi_spec.domain.devices.disks or []
     vmi_spec.domain.devices.disks.append(disk)
     return vmi_spec
-
-
-def _lookup_first_ip_address(
-    ip_addresses: list[str],
-    ip_family: int,
-) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    return next((ip for ip_addr in ip_addresses if (ip := ipaddress.ip_address(ip_addr)).version == ip_family), None)
 
 
 def wait_for_ifaces_status(
