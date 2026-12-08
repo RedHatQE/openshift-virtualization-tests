@@ -1,9 +1,12 @@
 import logging
+from collections.abc import Generator
 
 import bitmath
 import pytest
+from kubernetes.dynamic import DynamicClient
 from ocp_resources.data_source import DataSource
 from ocp_resources.deployment import Deployment
+from ocp_resources.namespace import Namespace
 from ocp_resources.pod import Pod
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.storage_class import StorageClass
@@ -270,7 +273,7 @@ def vm_with_cpu_spec(namespace, unprivileged_client, is_s390x_cluster):
 
 
 @pytest.fixture(scope="class")
-def vm_with_panic_device(namespace, unprivileged_client):
+def vm_with_panic_device(namespace: Namespace, unprivileged_client: DynamicClient) -> Generator[VirtualMachineForTests]:
     """Creates and starts a Linux virtual machine configured with an ISA panic device.
 
     Yields:
@@ -290,7 +293,9 @@ def vm_with_panic_device(namespace, unprivileged_client):
 
 
 @pytest.fixture(scope="class")
-def windows_golden_image_data_source(admin_client, golden_images_namespace):
+def windows_golden_image_data_source(
+    admin_client: DynamicClient, golden_images_namespace: Namespace
+) -> Generator[DataSource]:
     """Retrieves or creates the golden image DataSource for the latest Windows OS.
 
     Yields:
@@ -304,7 +309,9 @@ def windows_golden_image_data_source(admin_client, golden_images_namespace):
 
 
 @pytest.fixture(scope="class")
-def windows_vm_without_panic_device(unprivileged_client, namespace, windows_golden_image_data_source):
+def windows_vm_without_panic_device(
+    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+) -> Generator[VirtualMachineForTests]:
     """Creates and starts a Windows virtual machine without a panic device.
 
     Yields:
@@ -327,7 +334,9 @@ def windows_vm_without_panic_device(unprivileged_client, namespace, windows_gold
 
 
 @pytest.fixture(scope="class")
-def windows_vm_with_panic_device_metrics_test(unprivileged_client, namespace, windows_golden_image_data_source):
+def windows_vm_with_panic_device_metrics_test(
+    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+) -> Generator[VirtualMachineForTests]:
     """Creates and starts a Windows virtual machine configured with a hyperv panic device.
 
     Yields:
