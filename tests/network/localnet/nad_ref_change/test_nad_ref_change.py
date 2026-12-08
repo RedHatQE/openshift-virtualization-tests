@@ -31,7 +31,7 @@ def test_running_vm_vlan_change(
     cudn_nad_ref_vlan_b,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
     Polarion: CNV-15948
 
     Test that a running VM can change the VLAN of its secondary localnet network, without rebooting.
