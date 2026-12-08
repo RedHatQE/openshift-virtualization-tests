@@ -2,7 +2,6 @@ import pytest
 
 pytestmark = [
     pytest.mark.ipv4,
-    pytest.mark.single_nic,
 ]
 
 

@@ -132,8 +132,10 @@ reviews:
         `dpdk`, `swap`, `cpu_manager`, `numa`, `hugepages`, `jumbo_frame`, `rwx_default_storage`,
         `descheduler`, `high_resource_vm`.
 
-        Exempt (do NOT require `special_infra`): `single_nic`, `vlan`, `remote_cluster`, `mixed_os_nodes`,
-        `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`, `service_mesh`, `nmstate`).
+        Exempt (do NOT require `special_infra`): `multi_nic` (standard CNV QE clusters are multi-NIC;
+        added dynamically based on fixture dependencies), `single_nic` (legacy/deprecated), `vlan`,
+        `remote_cluster`, `mixed_os_nodes`, `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`,
+        `service_mesh`, `nmstate`).
 
         ## Quarantine mechanism matching
         The quarantine mechanism MUST match the failure category (see the
