@@ -46,7 +46,6 @@ class TestVMWithExplicitIPAddressSpecification:
         - Base running connectivity reference VM with a primary UDN network.
     """
 
-    @pytest.mark.polarion("CNV-13120")
     def test_vm_is_started_with_successful_connectivity(
         self,
         vm_under_test: BaseVirtualMachine,
@@ -54,6 +53,9 @@ class TestVMWithExplicitIPAddressSpecification:
         ip_to_request: ipaddress.IPv4Interface | ipaddress.IPv6Interface,
     ) -> None:
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Polarion: CNV-13120
+
         Test that a VM with an explicit IP address specified is started successfully and is reachable.
 
         Preconditions:
@@ -93,9 +95,11 @@ class TestVMWithExplicitIPAddressSpecification:
         ) as (client, server):
             assert is_tcp_connection(server=server, client=client)
 
-    @pytest.mark.polarion("CNV-12582")
     def test_successful_external_connectivity(self, vm_under_test: BaseVirtualMachine) -> None:
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Polarion: CNV-12582
+
         Test that a VM with an explicit IP address specified is reaching an external IP address.
 
         Preconditions:
@@ -110,13 +114,15 @@ class TestVMWithExplicitIPAddressSpecification:
         """
         assert vm_under_test.console(commands=[f"ping -c 3 {PUBLIC_DNS_SERVER_IP}"], timeout=30)
 
-    @pytest.mark.polarion("CNV-12586")
     def test_seamless_cluster_connectivity_is_preserved_over_live_migration(
         self,
         admin_client: DynamicClient,
         client_server_tcp_connectivity_between_vms: tuple[TcpClient, TcpServer],
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Polarion: CNV-12586
+
         Test that a VM with an explicit IP address specified can preserve connectivity during live migration.
 
         Preconditions:
@@ -137,13 +143,15 @@ class TestVMWithExplicitIPAddressSpecification:
 
         assert is_tcp_connection(server=server, client=client)
 
-    @pytest.mark.polarion("CNV-12585")
     def test_ip_address_is_preserved_over_power_cycle(
         self,
         vm_under_test: BaseVirtualMachine,
         ip_to_request: ipaddress.IPv4Interface | ipaddress.IPv6Interface,
     ) -> None:
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Polarion: CNV-12585
+
         Test that a VM with an explicit IP address specified can preserve its IP address over a power cycle
         (VM is stopped and started again).
 
