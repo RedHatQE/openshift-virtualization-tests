@@ -41,12 +41,14 @@ pytestmark = [
 ]
 
 
-@pytest.mark.polarion("CNV-16258")
 @pytest.mark.order(before=IUO_UPGRADE_TEST_ORDERING_NODE_ID)
 # Post-upgrade test depends on this to skip if pre-upgrade connectivity already fails.
 @pytest.mark.dependency(name=BEFORE_UPGRADE_DEFAULT_BRIDGE_TEST_ID, scope=DEPENDENCY_SCOPE_SESSION)
 def test_default_bridge_localnet_connectivity_before_upgrade(subtests, localnet_running_vms_upgrade):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-16258
+
     Preconditions:
         - Two running VMs on different nodes with static IPs on localnet
 
@@ -69,12 +71,14 @@ def test_default_bridge_localnet_connectivity_before_upgrade(subtests, localnet_
                 assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-16332")
 @pytest.mark.order(before=IUO_UPGRADE_TEST_ORDERING_NODE_ID)
 # Post-upgrade test depends on this to skip if pre-upgrade connectivity already fails.
 @pytest.mark.dependency(name=BEFORE_UPGRADE_DEDICATED_NIC_BRIDGE_TEST_ID, scope=DEPENDENCY_SCOPE_SESSION)
 def test_dedicated_nic_bridge_localnet_connectivity_before_upgrade(subtests, localnet_running_vms_upgrade):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-16332
+
     Preconditions:
         - Two running VMs on different nodes with static IPs on localnet over dedicated NIC bridge
 
@@ -97,7 +101,6 @@ def test_dedicated_nic_bridge_localnet_connectivity_before_upgrade(subtests, loc
                 assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-16259")
 @pytest.mark.order(after=IUO_UPGRADE_TEST_ORDERING_NODE_ID)
 # Requires upgrade completion and pre-upgrade baseline connectivity.
 @pytest.mark.dependency(
@@ -109,6 +112,9 @@ def test_dedicated_nic_bridge_localnet_connectivity_before_upgrade(subtests, loc
 )
 def test_default_bridge_localnet_connectivity_after_upgrade(subtests, localnet_running_vms_upgrade):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-16259
+
     Preconditions:
         - Cluster upgraded successfully
         - Two running VMs on different nodes with static IPs on localnet
@@ -132,7 +138,6 @@ def test_default_bridge_localnet_connectivity_after_upgrade(subtests, localnet_r
                 assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-16333")
 @pytest.mark.order(after=IUO_UPGRADE_TEST_ORDERING_NODE_ID)
 # Requires upgrade completion and pre-upgrade baseline connectivity.
 @pytest.mark.dependency(
@@ -144,6 +149,9 @@ def test_default_bridge_localnet_connectivity_after_upgrade(subtests, localnet_r
 )
 def test_dedicated_nic_bridge_localnet_connectivity_after_upgrade(subtests, localnet_running_vms_upgrade):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-16333
+
     Preconditions:
         - Cluster upgraded successfully
         - Two running VMs on different nodes with static IPs on localnet over dedicated NIC bridge
