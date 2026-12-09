@@ -1,20 +1,22 @@
-import bitmath
+from copy import deepcopy
 
-VIRT_PROCESS_MEMORY_LIMITS = {
-    "virt-launcher-monitor": bitmath.MiB(25),
-    "virt-launcher": bitmath.MiB(100),
-    "virtqemud": bitmath.MiB(40),
-    "virtlogd": bitmath.MiB(25),
-}
-
+from tests.os_params import WINDOWS_10, WINDOWS_11
+from utilities.constants import Images
 
 STRESS_CPU_MEM_IO_COMMAND = (
     "nohup stress-ng --vm {workers} --vm-bytes {memory} --vm-method all "
     "--verify -t {timeout} -v --hdd 1 --io 1 --vm-keep &> /dev/null &"
 )
 
+
 # AAQ
 AAQ_NAMESPACE_LABEL = {"application-aware-quota/enable-gating": ""}
+
+WINDOWS_10_WSL = deepcopy(WINDOWS_10)
+WINDOWS_11_WSL = deepcopy(WINDOWS_11)
+WINDOWS_10_WSL["image_path"] = f"{Images.Windows.UEFI_WIN_DIR}/{Images.Windows.WIN10_WSL2_IMG}"
+WINDOWS_11_WSL["image_path"] = f"{Images.Windows.DIR}/{Images.Windows.WIN11_WSL2_IMG}"
+
 
 # ACRQ
 ACRQ_TEST = "acrq-test"

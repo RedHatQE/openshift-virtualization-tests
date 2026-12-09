@@ -8,6 +8,7 @@ from ocp_resources.template import Template
 
 from utilities.constants import (
     ARM_64,
+    DATA_SOURCE_STR,
     DV_SIZE_STR,
     EXPECTED_CLUSTER_INSTANCE_TYPE_LABELS,
     FLAVOR_STR,
@@ -71,6 +72,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel9",
         }
     },
     {
@@ -85,6 +87,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel9",
         }
     },
 ]
