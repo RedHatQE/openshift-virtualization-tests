@@ -13,7 +13,7 @@ from ocp_resources.persistent_volume import PersistentVolume
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.pod import Pod
 from ocp_resources.resource import ResourceEditor
-from timeout_sampler import TimeoutSampler
+from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from utilities.artifactory import get_http_image_url
 from utilities.constants import Images
@@ -174,7 +174,12 @@ def delete_hpp_pool_pvcs(hco_namespace):
         client=hco_namespace.client,
     )
     [pvc.delete() for pvc in pvcs]
-    [pvc.wait_deleted() for pvc in pvcs]
+    for pvc in pvcs:
+        if not pvc.wait_deleted():
+            raise TimeoutExpiredError(
+                f"{HPP_POOL} PVC {pvc.name} in namespace {hco_namespace.name} was not deleted in time; "
+                "aborting cleanup so the HPP CR is not deployed while a pool PVC is still terminating"
+            )
 
 
 def delete_hpp_pool_pvs(admin_client: DynamicClient):
