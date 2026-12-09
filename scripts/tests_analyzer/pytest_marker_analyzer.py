@@ -46,7 +46,7 @@ from pyhelper_utils.shell import run_command
 from simple_logger.logger import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from typing import Literal
 
     ScopeGraphNode = tuple[Literal["local"], int, str] | tuple[Literal["fixture"], str]
@@ -960,7 +960,7 @@ def _iter_function_header_nodes(node: ast.FunctionDef | ast.AsyncFunctionDef) ->
 
 def _propagate_name_aliases(
     alias_set: set[str],
-    name_alias_edges: dict[str, set[str]],
+    name_alias_edges: Mapping[str, set[str]],
     seeds: set[str] | frozenset[str] | None = None,
     mirror_set: set[str] | None = None,
 ) -> None:
@@ -987,6 +987,175 @@ def _propagate_name_aliases(
                 if mirror_set is not None:
                     mirror_set.add(target_name)
                 queue.append(target_name)
+
+
+def _collect_all_bound_names_and_star_import(stmts: Sequence[ast.stmt]) -> tuple[frozenset[str], bool]:
+    """Collect every name bound anywhere in ``stmts`` (all scopes) and whether a star-import exists.
+
+    Covers module-level and nested ``def``/``async def``/``class`` names,
+    function/lambda parameters, ``import``/``from ... import`` bindings,
+    assignments/augmented assignments/annotated assignments/walrus targets,
+    ``for``/``async for``/comprehension targets, ``with``/``async with`` targets,
+    ``except ... as`` bindings, ``match`` pattern captures, ``type`` aliases,
+    and PEP 695 type parameters.
+
+    Args:
+        stmts: Top-level statement sequence to inspect.
+
+    Returns:
+        Tuple ``(bound_names, has_star_import)``.
+    """
+    bound_names: set[str] = set()
+    has_star_import = False
+    for top_stmt in stmts:
+        for node in ast.walk(node=top_stmt):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound_names.add(node.name)
+            elif isinstance(node, ast.arg):
+                bound_names.add(node.arg)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                bound_names.add(node.id)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound_names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        has_star_import = True
+                    else:
+                        bound_names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+                bound_names.add(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+                bound_names.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+                bound_names.add(node.rest)
+            elif isinstance(node, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple)):
+                bound_names.add(node.name)
+    return frozenset(bound_names), has_star_import
+
+
+def _collect_namespace_written_keys(
+    stmts: Sequence[ast.stmt],
+    is_ns_dict: Callable[[ast.expr, bool], bool],
+) -> tuple[frozenset[str], bool]:
+    """Collect string keys written to a live module namespace dict in ``stmts``.
+
+    Used alongside ``_collect_all_bound_names_and_star_import`` so dynamic
+    module-global writes such as ``globals()["len"] = ...`` or
+    ``globals().update(len=...)`` prevent treating that builtin name as
+    proven unshadowed.
+
+    Args:
+        stmts: Top-level statements to scan.
+        is_ns_dict: Predicate ``(expr, in_nested_scope) -> bool`` identifying
+            live module namespace dict expressions.
+
+    Returns:
+        Tuple ``(written_keys, has_unknown_key_write)``.
+    """
+    written_keys: set[str] = set()
+    has_unknown_key_write = False
+
+    def record_dict_expr(dict_expr: ast.expr) -> None:
+        nonlocal has_unknown_key_write
+        if isinstance(dict_expr, ast.Dict) and all(
+            isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str) for dict_key in dict_expr.keys
+        ):
+            for dict_key in dict_expr.keys:
+                if isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str):
+                    written_keys.add(dict_key.value)
+        else:
+            has_unknown_key_write = True
+
+    def inspect_target(target: ast.AST, *, in_nested_scope: bool) -> None:
+        nonlocal has_unknown_key_write
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                inspect_target(target=element, in_nested_scope=in_nested_scope)
+            return
+        if isinstance(target, ast.Starred):
+            inspect_target(target=target.value, in_nested_scope=in_nested_scope)
+            return
+        if isinstance(target, ast.Subscript) and is_ns_dict(target.value, in_nested_scope):
+            if isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                written_keys.add(target.slice.value)
+            else:
+                has_unknown_key_write = True
+
+    def visit(node: ast.AST, *, in_nested_scope: bool) -> None:
+        nonlocal has_unknown_key_write
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                inspect_target(target=target, in_nested_scope=in_nested_scope)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            inspect_target(target=node.target, in_nested_scope=in_nested_scope)
+        elif isinstance(node, ast.AugAssign):
+            inspect_target(target=node.target, in_nested_scope=in_nested_scope)
+            if isinstance(node.target, ast.Name) and is_ns_dict(node.target, in_nested_scope):
+                if isinstance(node.op, ast.BitOr):
+                    record_dict_expr(dict_expr=node.value)
+                else:
+                    has_unknown_key_write = True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if is_ns_dict(node.func.value, in_nested_scope):
+                if node.func.attr in {"__setitem__", "setdefault"}:
+                    if (
+                        node.args
+                        and not isinstance(node.args[0], ast.Starred)
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and (node.func.attr == "setdefault" or not node.keywords)
+                    ):
+                        written_keys.add(node.args[0].value)
+                    else:
+                        has_unknown_key_write = True
+                elif node.func.attr == "update":
+                    for keyword in node.keywords:
+                        if keyword.arg is None:
+                            has_unknown_key_write = True
+                        else:
+                            written_keys.add(keyword.arg)
+                    for arg in node.args:
+                        record_dict_expr(dict_expr=arg)
+                elif node.func.attr == "__ior__":
+                    if len(node.args) == 1 and not node.keywords:
+                        record_dict_expr(dict_expr=node.args[0])
+                    else:
+                        has_unknown_key_write = True
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for header_node in _iter_function_header_nodes(node=node):
+                visit(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                visit(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.ClassDef):
+            class_header_nodes: list[ast.AST] = [
+                *node.decorator_list,
+                *node.bases,
+                *node.keywords,
+                *node.type_params,
+            ]
+            for header_node in class_header_nodes:
+                visit(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                visit(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.Lambda):
+            for expr_node in (
+                *node.args.defaults,
+                *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+            ):
+                visit(node=expr_node, in_nested_scope=in_nested_scope)
+            visit(node=node.body, in_nested_scope=True)
+            return
+        for child_node in ast.iter_child_nodes(node=node):
+            visit(node=child_node, in_nested_scope=in_nested_scope)
+
+    for top_stmt in stmts:
+        visit(node=top_stmt, in_nested_scope=False)
+    return frozenset(written_keys), has_unknown_key_write
 
 
 def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
@@ -1227,6 +1396,20 @@ def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
         if not in_nested_scope:
             unsafe_deleted.update(_binding_target_names(target=target))
 
+    module_bound_names, has_star_import = _collect_all_bound_names_and_star_import(stmts=module.body)
+    ns_written_keys, has_unknown_ns_write = _collect_namespace_written_keys(
+        stmts=module.body,
+        is_ns_dict=lambda expr, nested: is_module_namespace_dict(expr=expr, in_nested_scope=nested),
+    )
+
+    def is_unshadowed_builtin(name: str) -> bool:
+        return (
+            not has_star_import
+            and not has_unknown_ns_write
+            and name not in module_bound_names
+            and name not in ns_written_keys
+        )
+
     read_only_arg_builtins = frozenset({"hasattr", "isinstance", "type", "id", "dir", "len", "bool"})
     namespace_mutator_attrs = frozenset({"pop", "__delitem__", "clear", "popitem"})
     call_by_func_id: dict[int, ast.Call] = {
@@ -1348,7 +1531,7 @@ def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
                     unsafe_deleted.add(node.args[0].value)
                 else:
                     invalidate_all = True
-            elif isinstance(node.func, ast.Name) and node.func.id == "delattr":
+            elif isinstance(node.func, ast.Name) and node.func.id == "delattr" and is_unshadowed_builtin("delattr"):
                 if (
                     len(node.args) == 2
                     and not node.keywords
@@ -1363,7 +1546,7 @@ def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
                     node.args and (isinstance(node.args[0], ast.Starred) or is_current_module_object(expr=node.args[0]))
                 ) or any(is_current_module_object(expr=keyword.value) for keyword in node.keywords):
                     invalidate_all = True
-            elif isinstance(node.func, ast.Name) and node.func.id == "getattr":
+            elif isinstance(node.func, ast.Name) and node.func.id == "getattr" and is_unshadowed_builtin("getattr"):
                 if (
                     len(node.args) >= 2
                     and not node.keywords
@@ -1380,9 +1563,13 @@ def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
                     elif is_current_module_object(expr=target_arg):
                         if attr_literal not in {"__dict__", "__delattr__"}:
                             safe_live_expr_ids.add(id(target_arg))
-            elif isinstance(node.func, ast.Name) and (
-                node.func.id in read_only_arg_builtins
-                or (node.func.id == "vars" and len(node.args) == 1 and not node.keywords)
+            elif (
+                isinstance(node.func, ast.Name)
+                and (
+                    node.func.id in read_only_arg_builtins
+                    or (node.func.id == "vars" and len(node.args) == 1 and not node.keywords)
+                )
+                and is_unshadowed_builtin(node.func.id)
             ):
                 if not node.keywords:
                     for arg_expr in node.args:
@@ -2431,9 +2618,13 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
                 for scope_node in _iter_scope_nodes(node=header_node):
                     if isinstance(scope_node, ast.NamedExpr):
                         current_bindings[scope_node.target.id] = None
-            class_visible_bindings[id(top_stmt)] = {
-                class_name: class_def for class_name, class_def in current_bindings.items() if class_def is not None
-            }
+            needed_bindings: dict[str, ast.ClassDef] = {}
+            for base_expr in top_stmt.bases:
+                if isinstance(base_expr, ast.Name):
+                    resolved_base = current_bindings.get(base_expr.id)
+                    if resolved_base is not None:
+                        needed_bindings[base_expr.id] = resolved_base
+            class_visible_bindings[id(top_stmt)] = needed_bindings
             current_bindings[top_stmt.name] = top_stmt
         elif isinstance(top_stmt, ast.Assign):
             if (
@@ -4917,6 +5108,20 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
         else:
             mark_guard_key_rebound(key_name=None)
 
+    body_bound_names, body_has_star_import = _collect_all_bound_names_and_star_import(stmts=body)
+    body_ns_written_keys, body_has_unknown_ns_write = _collect_namespace_written_keys(
+        stmts=body,
+        is_ns_dict=lambda expr, nested: is_module_namespace_call(expr=expr, in_nested_scope=nested),
+    )
+
+    def is_unshadowed_builtin(name: str) -> bool:
+        return (
+            not body_has_star_import
+            and not body_has_unknown_ns_write
+            and name not in body_bound_names
+            and name not in body_ns_written_keys
+        )
+
     read_only_namespace_methods = frozenset({
         "get",
         "keys",
@@ -5057,6 +5262,7 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
             elif (
                 isinstance(node.func, ast.Name)
                 and node.func.id == "len"
+                and is_unshadowed_builtin("len")
                 and len(node.args) == 1
                 and not node.keywords
                 and not isinstance(node.args[0], ast.Starred)
@@ -7809,23 +8015,8 @@ def _collect_deletion_modified_symbols(
         for stmt_index, stmt in enumerate(module.body):
             if stmt_index in safe_tc_indices:
                 continue
-            if isinstance(
-                stmt,
-                (
-                    ast.Assign,
-                    ast.AnnAssign,
-                    ast.AugAssign,
-                    ast.FunctionDef,
-                    ast.AsyncFunctionDef,
-                    ast.ClassDef,
-                    ast.Import,
-                    ast.ImportFrom,
-                    ast.TypeAlias,
-                ),
-            ):
-                for bound_name in _bound_names_in_scope(statement=stmt):
-                    if bound_name != "*":
-                        bindings_by_name.setdefault(bound_name, []).append(stmt)
+            for bound_name in _bound_names_in_scope(statement=stmt):
+                bindings_by_name.setdefault(bound_name, []).append(stmt)
         return bindings_by_name
 
     old_bindings_by_name = collect_top_level_bindings(module=old_module)
@@ -7842,7 +8033,7 @@ def _collect_deletion_modified_symbols(
             )
             for old_stmt, new_stmt in zip(old_stmts, new_stmts, strict=True)
         ):
-            modified_names.add(name)
+            modified_names.add("__getattr__" if name == "*" else name)
 
     return modified_names
 
@@ -11174,7 +11365,7 @@ def _hop2_has_unsafe_depth3_path(
     intermediate_accessed_hop2: set[str] | frozenset[str] | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
 ) -> bool:
     """Return whether any reachable depth >= 3 path from ``hop2_path`` exposes modified or opaque symbols of ``changed_file``.
@@ -11518,7 +11709,7 @@ def _evaluate_hop2_candidates(
     bare_module_access_lock: threading.Lock | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
     resolve_safe_depth3_path: bool = False,
 ) -> _Hop2EvaluationResult:
@@ -12255,6 +12446,678 @@ def _is_conftest_symbol_import_time_clean(
     return conftest_import_clean and not affected_targets
 
 
+@dataclass
+class _ConftestImportedFixtures:
+    """Imported fixture mappings discovered in a ``conftest.py`` or plugin module."""
+
+    registered_to_local_bindings: dict[str, set[str]] = field(default_factory=dict)
+    imported_fixtures: dict[str, Fixture] = field(default_factory=dict)
+    dynamic_fixture_bindings: set[str] = field(default_factory=set)
+    potentially_fixture_bindings: set[str] = field(default_factory=set)
+    has_unmappable_star_or_opaque_import: bool = False
+
+
+def _resolve_import_from_module_path(
+    current_file: Path,
+    module: str | None,
+    level: int,
+    repo_root: Path,
+) -> Path | None:
+    """Resolve an ``ast.ImportFrom`` target (absolute or relative) to an in-repo file path."""
+    if level > 0:
+        base_dir = current_file.parent
+        for _ in range(level - 1):
+            base_dir = base_dir.parent
+        target_base = base_dir / module.replace(".", "/") if module else base_dir
+        for candidate in (target_base / "__init__.py", target_base.with_suffix(".py")):
+            if candidate.exists() and _repo_relative_path(file_path=candidate, repo_root=repo_root) is not None:
+                return candidate.resolve()
+        return None
+    if not module:
+        return None
+    resolved = _resolve_module_to_path(module=module, repo_root=repo_root)
+    if resolved is not None:
+        return resolved.resolve()
+    return None
+
+
+def _resolve_submodule_import_path(
+    current_file: Path,
+    module: str | None,
+    level: int,
+    symbol_name: str,
+    repo_root: Path,
+) -> Path | None:
+    """Resolve ``from <module> import <symbol_name>`` when ``symbol_name`` is itself a submodule."""
+    dotted = f"{module}.{symbol_name}" if module else symbol_name
+    return _resolve_import_from_module_path(
+        current_file=current_file,
+        module=dotted,
+        level=level,
+        repo_root=repo_root,
+    )
+
+
+def _extract_file_fixtures(file_path: Path) -> dict[str, Fixture]:
+    """Extract ``@pytest.fixture`` definitions from a single Python file."""
+    try:
+        source = file_path.read_text(encoding="utf-8")
+        tree = ast.parse(source=source, filename=str(file_path))
+    except (SyntaxError, UnicodeDecodeError, OSError) as parse_err:
+        logger.warning(f"Failed to parse {file_path} for fixture extraction: {parse_err}")
+        return {}
+    visitor = FixtureDefinitionVisitor()
+    visitor.file_path = file_path
+    visitor.visit(node=tree)
+    return visitor.fixtures
+
+
+def _inspect_imported_conftest_fixtures(
+    conftest_tree: ast.Module,
+    conftest_path: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+) -> _ConftestImportedFixtures:
+    """Map imported fixture objects in ``conftest_tree`` from registered names to local bindings.
+
+    Follows explicit ``from provider import original as exported`` imports,
+    ``from provider import *`` star imports, ``import provider; exported = provider.original``
+    aliases, and bounded re-export chains across in-repo provider modules.
+
+    Args:
+        conftest_tree: Parsed AST of the ``conftest.py`` or plugin module.
+        conftest_path: Path to the ``conftest.py`` or plugin module.
+        repo_root: Repository root path for resolving in-repo provider imports.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache for pinned file reads.
+        pinned_file_lock: Optional lock synchronizing ``pinned_file_cache``.
+
+    Returns:
+        ``_ConftestImportedFixtures`` summarizing imported fixture definitions,
+        registered-to-local binding maps, dynamic/opaque fixture bindings, and
+        whether any unmappable star or opaque imports were encountered.
+    """
+    result = _ConftestImportedFixtures()
+    parsed_cache: dict[Path, ast.Module | None] = {}
+    max_depth = 5
+
+    def get_parsed(module_path: Path) -> ast.Module | None:
+        resolved = module_path.resolve()
+        if resolved not in parsed_cache:
+            parsed_cache[resolved] = _parse_pinned_conftest_module(
+                conftest_path=resolved,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+            )
+        return parsed_cache[resolved]
+
+    def build_fixture_from_func(
+        func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+        registered_name: str,
+    ) -> Fixture:
+        fixture_deps = {
+            arg.arg
+            for arg in (*func_node.args.posonlyargs, *func_node.args.args, *func_node.args.kwonlyargs)
+            if arg.arg not in ("self", "request")
+        }
+        literal_gfv_names, _ = _collect_getfixturevalue_requests(node=func_node)
+        fixture_deps.update(literal_gfv_names)
+        function_calls = _collect_function_symbol_references(func_node=func_node)
+        is_autouse = any(_is_autouse_fixture_decorator(decorator=dec) for dec in func_node.decorator_list)
+        return Fixture(
+            name=registered_name,
+            file_path=conftest_path,
+            fixture_deps=fixture_deps,
+            function_calls=function_calls,
+            is_autouse=is_autouse,
+        )
+
+    def collect_module_aliases(tree: ast.Module, module_path: Path) -> dict[str, Path | None]:
+        aliases: dict[str, Path | None] = {}
+        safe_tc = _safe_type_checking_stmt_indices(body=tree.body)
+        for idx, stmt in enumerate(tree.body):
+            if idx in safe_tc:
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    local_name = alias.asname or alias.name.split(".")[0]
+                    target_mod = alias.name if alias.asname else alias.name.split(".")[0]
+                    resolved_mod = _resolve_module_to_path(module=target_mod, repo_root=repo_root)
+                    aliases[local_name] = resolved_mod.resolve() if resolved_mod is not None else None
+            elif isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    if alias.name == "*":
+                        continue
+                    submod_path = _resolve_submodule_import_path(
+                        current_file=module_path,
+                        module=stmt.module,
+                        level=stmt.level,
+                        symbol_name=alias.name,
+                        repo_root=repo_root,
+                    )
+                    if submod_path is not None:
+                        aliases[alias.asname or alias.name] = submod_path
+        return aliases
+
+    def inspect_symbol(
+        module_path: Path,
+        symbol_name: str,
+        visited: frozenset[tuple[Path, str]] = frozenset(),
+        depth: int = 0,
+    ) -> tuple[str, str | None, Fixture | None]:
+        """Classify ``symbol_name`` in ``module_path``.
+
+        Returns ``(kind, registered_name, fixture)`` where ``kind`` is one of
+        ``"fixture"``, ``"dynamic_fixture"``, ``"non_fixture"``, or ``"unknown"``.
+        """
+        resolved_path = module_path.resolve()
+        if depth > max_depth or (resolved_path, symbol_name) in visited:
+            return "unknown", None, None
+        next_visited = visited | {(resolved_path, symbol_name)}
+        tree = get_parsed(module_path=resolved_path)
+        if tree is None:
+            return "unknown", None, None
+
+        safe_tc = _safe_type_checking_stmt_indices(body=tree.body)
+        matching_stmts: list[ast.stmt] = []
+        star_import_stmts: list[ast.ImportFrom] = []
+        for idx, stmt in enumerate(tree.body):
+            if idx in safe_tc:
+                continue
+            if isinstance(stmt, ast.ImportFrom) and any(alias.name == "*" for alias in stmt.names):
+                star_import_stmts.append(stmt)
+                continue
+            bound = _bound_names_in_scope(statement=stmt)
+            if symbol_name in bound:
+                matching_stmts.append(stmt)
+
+        if not matching_stmts:
+            if len(star_import_stmts) == 1:
+                star_target = _resolve_import_from_module_path(
+                    current_file=resolved_path,
+                    module=star_import_stmts[0].module,
+                    level=star_import_stmts[0].level,
+                    repo_root=repo_root,
+                )
+                if star_target is not None:
+                    return inspect_symbol(
+                        module_path=star_target,
+                        symbol_name=symbol_name,
+                        visited=next_visited,
+                        depth=depth + 1,
+                    )
+            return "unknown", None, None
+
+        if len(matching_stmts) != 1:
+            return "unknown", None, None
+
+        stmt = matching_stmts[0]
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == symbol_name:
+            reg_name, has_dynamic = _registered_fixture_name(node=stmt)
+            if has_dynamic:
+                return "dynamic_fixture", None, None
+            if reg_name is not None:
+                return "fixture", reg_name, build_fixture_from_func(func_node=stmt, registered_name=reg_name)
+            if not stmt.decorator_list:
+                return "non_fixture", None, None
+            return "unknown", None, None
+
+        if isinstance(stmt, ast.ClassDef) and stmt.name == symbol_name and not stmt.decorator_list:
+            return "non_fixture", None, None
+
+        if isinstance(stmt, ast.Import):
+            return "non_fixture", None, None
+
+        if isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                if (alias.asname or alias.name) == symbol_name and alias.name != "*":
+                    submod_path = _resolve_submodule_import_path(
+                        current_file=resolved_path,
+                        module=stmt.module,
+                        level=stmt.level,
+                        symbol_name=alias.name,
+                        repo_root=repo_root,
+                    )
+                    if submod_path is not None:
+                        return "non_fixture", None, None
+                    target_path = _resolve_import_from_module_path(
+                        current_file=resolved_path,
+                        module=stmt.module,
+                        level=stmt.level,
+                        repo_root=repo_root,
+                    )
+                    if target_path is None:
+                        return "unknown", None, None
+                    return inspect_symbol(
+                        module_path=target_path,
+                        symbol_name=alias.name,
+                        visited=next_visited,
+                        depth=depth + 1,
+                    )
+            return "unknown", None, None
+
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            value_expr = stmt.value
+            if value_expr is None:
+                return "unknown", None, None
+            if _is_plain_non_descriptor_expr(expr=value_expr):
+                return "non_fixture", None, None
+            if isinstance(value_expr, ast.Name):
+                return inspect_symbol(
+                    module_path=resolved_path,
+                    symbol_name=value_expr.id,
+                    visited=next_visited,
+                    depth=depth + 1,
+                )
+            if isinstance(value_expr, ast.Attribute) and isinstance(value_expr.value, ast.Name):
+                mod_aliases = collect_module_aliases(tree=tree, module_path=resolved_path)
+                if value_expr.value.id in mod_aliases:
+                    attr_mod_path = mod_aliases[value_expr.value.id]
+                    if attr_mod_path is None:
+                        return "unknown", None, None
+                    return inspect_symbol(
+                        module_path=attr_mod_path,
+                        symbol_name=value_expr.attr,
+                        visited=next_visited,
+                        depth=depth + 1,
+                    )
+            return "unknown", None, None
+
+        return "unknown", None, None
+
+    def record_outcome(local_name: str, outcome: tuple[str, str | None, Fixture | None]) -> None:
+        kind, reg_name, fixture = outcome
+        if kind == "fixture" and reg_name is not None:
+            result.registered_to_local_bindings.setdefault(reg_name, set()).add(local_name)
+            if fixture is not None:
+                result.imported_fixtures[reg_name] = fixture
+        elif kind == "dynamic_fixture":
+            result.dynamic_fixture_bindings.add(local_name)
+        elif kind == "unknown":
+            result.potentially_fixture_bindings.add(local_name)
+
+    conftest_safe_tc = _safe_type_checking_stmt_indices(body=conftest_tree.body)
+    conftest_mod_aliases = collect_module_aliases(tree=conftest_tree, module_path=conftest_path)
+    locally_defined_names: set[str] = {
+        stmt.name
+        for idx, stmt in enumerate(conftest_tree.body)
+        if idx not in conftest_safe_tc and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+    for idx, stmt in enumerate(conftest_tree.body):
+        if idx in conftest_safe_tc:
+            continue
+        if isinstance(stmt, ast.ImportFrom):
+            provider_path = _resolve_import_from_module_path(
+                current_file=conftest_path,
+                module=stmt.module,
+                level=stmt.level,
+                repo_root=repo_root,
+            )
+            for alias in stmt.names:
+                if alias.name == "*":
+                    if provider_path is None:
+                        result.has_unmappable_star_or_opaque_import = True
+                        continue
+                    provider_tree = get_parsed(module_path=provider_path)
+                    if provider_tree is None:
+                        result.has_unmappable_star_or_opaque_import = True
+                        continue
+                    provider_safe_tc = _safe_type_checking_stmt_indices(body=provider_tree.body)
+                    exported_names: set[str] = set()
+                    for p_idx, p_stmt in enumerate(provider_tree.body):
+                        if p_idx in provider_safe_tc:
+                            continue
+                        p_bound = _bound_names_in_scope(statement=p_stmt)
+                        if "*" in p_bound:
+                            result.has_unmappable_star_or_opaque_import = True
+                        else:
+                            exported_names.update(name for name in p_bound if not name.startswith("_"))
+                    for sym_name in exported_names:
+                        outcome = inspect_symbol(module_path=provider_path, symbol_name=sym_name)
+                        if outcome[0] == "unknown":
+                            result.has_unmappable_star_or_opaque_import = True
+                        else:
+                            record_outcome(local_name=sym_name, outcome=outcome)
+                    continue
+
+                local_name = alias.asname or alias.name
+                if local_name in conftest_mod_aliases:
+                    continue
+                if provider_path is None:
+                    result.potentially_fixture_bindings.add(local_name)
+                else:
+                    record_outcome(
+                        local_name=local_name,
+                        outcome=inspect_symbol(module_path=provider_path, symbol_name=alias.name),
+                    )
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            target_names: list[str] = []
+            if isinstance(stmt, ast.Assign):
+                if stmt.targets and all(isinstance(target, ast.Name) for target in stmt.targets):
+                    target_names = [target.id for target in stmt.targets if isinstance(target, ast.Name)]
+            elif isinstance(stmt.target, ast.Name):
+                target_names = [stmt.target.id]
+
+            for local_name in target_names:
+                if local_name in locally_defined_names:
+                    continue
+                if isinstance(stmt.value, ast.Attribute) and isinstance(stmt.value.value, ast.Name):
+                    if stmt.value.value.id in conftest_mod_aliases:
+                        attr_mod_path = conftest_mod_aliases[stmt.value.value.id]
+                        if attr_mod_path is None:
+                            result.potentially_fixture_bindings.add(local_name)
+                        else:
+                            record_outcome(
+                                local_name=local_name,
+                                outcome=inspect_symbol(module_path=attr_mod_path, symbol_name=stmt.value.attr),
+                            )
+                    else:
+                        result.potentially_fixture_bindings.add(local_name)
+                elif isinstance(stmt.value, ast.Name):
+                    rhs_name = stmt.value.id
+                    for reg_name, bindings in list(result.registered_to_local_bindings.items()):
+                        if rhs_name in bindings:
+                            bindings.add(local_name)
+                    if rhs_name in result.dynamic_fixture_bindings:
+                        result.dynamic_fixture_bindings.add(local_name)
+                    if rhs_name in result.potentially_fixture_bindings:
+                        result.potentially_fixture_bindings.add(local_name)
+                elif not _is_plain_non_descriptor_expr(expr=stmt.value):
+                    result.potentially_fixture_bindings.add(local_name)
+
+    return result
+
+
+def _load_cached_imported_conftest_fixtures(
+    conftest_path: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
+    parsed_conftest_trees: dict[Path, ast.Module | None] | None = None,
+    local_cache: dict[tuple[Any, ...], _ConftestImportedFixtures | None] | None = None,
+) -> _ConftestImportedFixtures | None:
+    """Return memoized ``_inspect_imported_conftest_fixtures`` results for ``conftest_path``.
+
+    Caches results across worker threads in ``depth3_path_cache`` (protected by
+    ``depth3_path_lock``) under key
+    ``("imported_conftest_fixtures", repo_root, conftest_path, ref_key)``, or
+    falls back to ``local_cache`` when ``depth3_path_cache`` is ``None``.
+
+    Args:
+        conftest_path: Path to the ``conftest.py`` or plugin module.
+        repo_root: Repository root path for resolving in-repo provider imports.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache for pinned file reads.
+        pinned_file_lock: Optional lock synchronizing ``pinned_file_cache``.
+        depth3_path_cache: Optional per-run cache shared across worker threads.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
+        parsed_conftest_trees: Optional per-call parsed AST cache for conftest
+            modules to avoid redundant parsing on cache misses.
+        local_cache: Optional local fallback cache used when
+            ``depth3_path_cache`` is ``None``.
+
+    Returns:
+        Cached ``_ConftestImportedFixtures`` for ``conftest_path``, or ``None``
+        if ``conftest_path`` cannot be read or parsed at the pinned revision.
+    """
+    ref_key = _pinned_read_cache_key(
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+    )
+    cache_key: tuple[Any, ...] = ("imported_conftest_fixtures", repo_root, conftest_path, ref_key)
+    if depth3_path_cache is not None:
+        if depth3_path_lock is not None:
+            with depth3_path_lock:
+                if cache_key in depth3_path_cache:
+                    cached_entry = depth3_path_cache[cache_key]
+                    return cached_entry if isinstance(cached_entry, _ConftestImportedFixtures) else None
+        elif cache_key in depth3_path_cache:
+            cached_entry = depth3_path_cache[cache_key]
+            return cached_entry if isinstance(cached_entry, _ConftestImportedFixtures) else None
+    elif local_cache is not None and cache_key in local_cache:
+        return local_cache[cache_key]
+
+    if parsed_conftest_trees is not None and conftest_path in parsed_conftest_trees:
+        tree = parsed_conftest_trees[conftest_path]
+    else:
+        tree = _parse_pinned_conftest_module(
+            conftest_path=conftest_path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+        )
+        if parsed_conftest_trees is not None:
+            parsed_conftest_trees[conftest_path] = tree
+
+    info: _ConftestImportedFixtures | None = (
+        _inspect_imported_conftest_fixtures(
+            conftest_tree=tree,
+            conftest_path=conftest_path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+        )
+        if tree is not None
+        else None
+    )
+
+    if depth3_path_cache is not None:
+        if depth3_path_lock is not None:
+            with depth3_path_lock:
+                depth3_path_cache[cache_key] = info
+        else:
+            depth3_path_cache[cache_key] = info
+    elif local_cache is not None:
+        local_cache[cache_key] = info
+
+    return info
+
+
+def _resolve_scoped_fixtures_for_test(
+    marked_test: MarkedTest,
+    fixtures_dict: dict[str, Fixture],
+    fixtures_by_path: dict[Path, dict[str, Fixture]] | None,
+    imported_fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
+) -> tuple[set[str], dict[Path, dict[str, Fixture]], dict[str, Fixture]]:
+    """Resolve in-scope fixtures and active fixture expansion for ``marked_test``.
+
+    When ``fixtures_by_path`` is supplied (non-empty), resolves fixtures using
+    pytest's directory-scope precedence (test file -> nearest ancestor
+    ``conftest.py`` -> root ``conftest.py`` -> static ``pytest_plugins``),
+    preventing sibling ``conftest.py`` definitions from overwriting each other
+    while still honoring super-fixture overrides (``def fix(fix):``).  Falls
+    back to flat ``fixtures_dict`` when ``fixtures_by_path`` is ``None`` or
+    empty (for backward compatibility with unit tests passing only
+    ``fixtures_dict``).
+
+    Args:
+        marked_test: Test whose in-scope fixtures and dependencies are resolved.
+        fixtures_dict: Flat dictionary of all discovered fixtures used as
+            fallback when ``fixtures_by_path`` is absent or incomplete.
+        fixtures_by_path: Optional mapping of provider file paths (test files,
+            ``conftest.py`` files, and static ``pytest_plugins`` modules) to
+            locally defined fixtures.
+        imported_fixtures_by_path: Optional mapping of conftest/plugin file
+            paths to imported fixture definitions resolved from provider
+            modules.
+
+    Returns:
+        Tuple ``(used_fixtures, active_fixtures_by_path, visible_fixtures_dict)``.
+    """
+    imported_map = imported_fixtures_by_path or {}
+
+    if not fixtures_by_path:
+        merged_flat = dict(fixtures_dict)
+        imported_autouse: set[str] = set()
+        for path_imports in imported_map.values():
+            for reg_name, imp_fix in path_imports.items():
+                merged_flat.setdefault(reg_name, imp_fix)
+                if imp_fix.is_autouse:
+                    imported_autouse.add(reg_name)
+        used = _expand_used_fixtures(
+            direct_fixtures=marked_test.fixtures | imported_autouse,
+            fixtures_dict=merged_flat,
+        )
+        active_by_path: dict[Path, dict[str, Fixture]] = {}
+        for fix_name, fix in merged_flat.items():
+            if fix_name in used and fix.file_path is not None:
+                active_by_path.setdefault(fix.file_path, {})[fix_name] = fix
+        return used, active_by_path, merged_flat
+
+    # Build ordered provider chain from highest precedence (innermost) to lowest:
+    # test_file -> deepest in-scope conftest.py -> ... -> root conftest.py -> plugins
+    provider_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+
+    def add_provider_path(path: Path) -> None:
+        if path not in seen_paths:
+            seen_paths.add(path)
+            provider_paths.append(path)
+
+    test_file_candidates = [marked_test.file_path, marked_test.file_path.resolve()]
+    for test_candidate in test_file_candidates:
+        if test_candidate in fixtures_by_path:
+            add_provider_path(path=test_candidate)
+
+    all_known_paths = set(fixtures_by_path.keys()) | set(imported_map.keys())
+    in_scope_conftests = [
+        path
+        for path in all_known_paths
+        if path.name == "conftest.py"
+        and (
+            _is_conftest_in_test_scope(conftest_path=path, test_file=marked_test.file_path)
+            or path in marked_test.dependencies
+        )
+    ]
+    in_scope_conftests.sort(key=lambda fixture_path: (-len(fixture_path.parts), str(fixture_path)))
+    for conftest_p in in_scope_conftests:
+        add_provider_path(path=conftest_p)
+
+    in_scope_plugins = sorted(
+        (path for path in all_known_paths if path in marked_test.plugin_dependencies),
+        key=str,
+    )
+    for plugin_p in in_scope_plugins:
+        add_provider_path(path=plugin_p)
+
+    provider_chain: list[tuple[Path, dict[str, Fixture]]] = []
+    for path in provider_paths:
+        combined_for_path: dict[str, Fixture] = {}
+        if path in imported_map:
+            combined_for_path.update(imported_map[path])
+        if path in fixtures_by_path:
+            combined_for_path.update(fixtures_by_path[path])
+        if combined_for_path:
+            provider_chain.append((path, combined_for_path))
+
+    # Preserve any manually injected in-scope entries in fixtures_dict not in fixtures_by_path
+    fallback_entries: dict[str, Fixture] = {}
+    for fix_name, fix in fixtures_dict.items():
+        if fix.file_path is None:
+            fallback_entries[fix_name] = fix
+        elif fix.file_path not in seen_paths and (
+            fix.file_path in marked_test.plugin_dependencies
+            or fix.file_path == marked_test.file_path
+            or (
+                fix.file_path.name == "conftest.py"
+                and _is_conftest_in_test_scope(conftest_path=fix.file_path, test_file=marked_test.file_path)
+            )
+        ):
+            fallback_entries[fix_name] = fix
+    if fallback_entries:
+        by_fallback_path: dict[Path | None, dict[str, Fixture]] = {}
+        for fix_name, fix in fallback_entries.items():
+            by_fallback_path.setdefault(fix.file_path, {})[fix_name] = fix
+        for fb_path, fb_map in by_fallback_path.items():
+            if fb_path is not None:
+                provider_chain.append((fb_path, fb_map))
+
+    visible_fixtures_dict: dict[str, Fixture] = {}
+    for _, p_map in reversed(provider_chain):
+        visible_fixtures_dict.update(p_map)
+    for fix_name, fix in fallback_entries.items():
+        if fix.file_path is None:
+            visible_fixtures_dict.setdefault(fix_name, fix)
+
+    used_fixtures: set[str] = set(marked_test.fixtures)
+    active_by_path = {}
+    pending: list[tuple[str, int]] = [(fix_name, 0) for fix_name in marked_test.fixtures]
+    for provider_path, provider_fixtures in provider_chain:
+        path_imported = imported_map.get(provider_path)
+        if not path_imported:
+            continue
+        for fix_name, imp_fix in path_imported.items():
+            if imp_fix.is_autouse and provider_fixtures.get(fix_name) is imp_fix and fix_name not in used_fixtures:
+                used_fixtures.add(fix_name)
+                pending.append((fix_name, 0))
+    visited_lookups: set[tuple[str, int]] = set()
+
+    while pending:
+        fix_name, start_idx = pending.pop()
+        if (fix_name, start_idx) in visited_lookups:
+            continue
+        visited_lookups.add((fix_name, start_idx))
+
+        found_fixture: Fixture | None = None
+        found_idx = -1
+        for idx in range(start_idx, len(provider_chain)):
+            provider_path, provider_fixtures = provider_chain[idx]
+            if fix_name in provider_fixtures:
+                found_fixture = provider_fixtures[fix_name]
+                found_idx = idx
+                active_by_path.setdefault(provider_path, {})[fix_name] = found_fixture
+                break
+
+        if found_fixture is None and start_idx == 0:
+            fb_fix = fallback_entries.get(fix_name)
+            if fb_fix is not None and fb_fix.file_path is None:
+                found_fixture = fb_fix
+
+        if found_fixture is None:
+            continue
+
+        for dep_name in found_fixture.fixture_deps:
+            used_fixtures.add(dep_name)
+            next_start = found_idx + 1 if dep_name == fix_name and found_idx >= 0 else 0
+            if (dep_name, next_start) not in visited_lookups:
+                pending.append((dep_name, next_start))
+
+    return used_fixtures, active_by_path, visible_fixtures_dict
+
+
 def _check_conftest_pathway(
     changed_file: Path,
     marked_test: MarkedTest,
@@ -12279,8 +13142,9 @@ def _check_conftest_pathway(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
+    fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Check if a changed file affects a test via conftest or plugin imports.
 
@@ -12353,13 +13217,17 @@ def _check_conftest_pathway(
         conftest_has_relative_imports: Optional mapping of conftest/plugin paths
             to whether they contain runtime relative imports, or ``None`` if
             read/parse failed.
-        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
-            safety (and deep additive-risk) booleans and per-seed reachable
-            import closures (``frozenset[Path] | None``, where ``None`` marks
-            fail-closed closures) across callers sharing the same pinned
-            revision and inputs.
+        depth3_path_cache: Optional per-run cache storing hop-2 depth >= 3
+            safety (and deep additive-risk) booleans, per-seed reachable import
+            closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures), and memoized imported conftest fixture
+            inspections across callers sharing the same pinned revision and
+            inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``
             across worker threads.
+        fixtures_by_path: Optional mapping of provider file paths (test files,
+            ``conftest.py`` files, and static ``pytest_plugins`` modules) to
+            their locally defined fixtures for scope-precedence resolution.
 
     Returns:
         Tuple of ``(is_affected, matching_deps)`` where ``is_affected`` is
@@ -12369,39 +13237,75 @@ def _check_conftest_pathway(
     """
     matching_deps: list[str] = []
     conftest_resolved = False
-    used_fixtures = _expand_used_fixtures(direct_fixtures=marked_test.fixtures, fixtures_dict=fixtures_dict)
-
-    for conftest_path in marked_test.dependencies | marked_test.plugin_dependencies:
+    candidate_conftests = [
+        dep_path
+        for dep_path in marked_test.dependencies | marked_test.plugin_dependencies
         if (
-            conftest_path.name != "conftest.py"
-            and conftest_path not in marked_test.plugin_dependencies
-            and conftest_path not in conftest_symbol_imports
-            and conftest_path not in conftest_opaque_deps
-        ):
-            continue
+            dep_path.name == "conftest.py"
+            or dep_path in marked_test.plugin_dependencies
+            or dep_path in conftest_symbol_imports
+            or dep_path in conftest_opaque_deps
+        )
+    ]
 
+    local_imported_fixtures_cache: dict[tuple[Any, ...], _ConftestImportedFixtures | None] = {}
+    parsed_conftest_trees: dict[Path, ast.Module | None] = {}
+
+    def load_conftest_tree(path: Path) -> ast.Module | None:
+        if path not in parsed_conftest_trees:
+            parsed_conftest_trees[path] = _parse_pinned_conftest_module(
+                conftest_path=path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+            )
+        return parsed_conftest_trees[path]
+
+    def load_imported_fixtures_info(path: Path) -> _ConftestImportedFixtures | None:
+        return _load_cached_imported_conftest_fixtures(
+            conftest_path=path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+            depth3_path_cache=depth3_path_cache,
+            depth3_path_lock=depth3_path_lock,
+            parsed_conftest_trees=parsed_conftest_trees,
+            local_cache=local_imported_fixtures_cache,
+        )
+
+    # Load memoized imported fixture definitions unconditionally for in-scope
+    # conftest/plugin files so imported autouse fixtures and child-conftest
+    # imported overrides expand transitively.
+    imported_fixtures_by_path: dict[Path, dict[str, Fixture]] = {}
+    for candidate_path in candidate_conftests:
+        imp_info = load_imported_fixtures_info(path=candidate_path)
+        if imp_info is not None and imp_info.imported_fixtures:
+            imported_fixtures_by_path[candidate_path] = imp_info.imported_fixtures
+
+    used_fixtures, active_fixtures_by_path, visible_fixtures_dict = _resolve_scoped_fixtures_for_test(
+        marked_test=marked_test,
+        fixtures_dict=fixtures_dict,
+        fixtures_by_path=fixtures_by_path,
+        imported_fixtures_by_path=imported_fixtures_by_path or None,
+    )
+
+    for conftest_path in candidate_conftests:
         # Check if conftest opaquely imports the changed file or reaches it via an ancestor package
         opaque_set = conftest_opaque_deps.get(conftest_path, set())
-        conftest_tree_loaded = False
-        cached_conftest_tree: ast.Module | None = None
         cached_conftest_hook_funcs: set[str] | None = None
         cached_conftest_used_fixture_funcs: set[str] | None = None
+        conftest_active_fixtures = active_fixtures_by_path.get(conftest_path, {})
 
         def get_conftest_tree() -> ast.Module | None:
-            nonlocal conftest_tree_loaded, cached_conftest_tree
-            if not conftest_tree_loaded:
-                cached_conftest_tree = _parse_pinned_conftest_module(
-                    conftest_path=conftest_path,
-                    repo_root=repo_root,
-                    github_pr_info=github_pr_info,
-                    pr_head_ref=pr_head_ref,
-                    is_checkout=is_checkout,
-                    local_head_ref=local_head_ref,
-                    pinned_file_cache=pinned_file_cache,
-                    pinned_file_lock=pinned_file_lock,
-                )
-                conftest_tree_loaded = True
-            return cached_conftest_tree
+            return load_conftest_tree(path=conftest_path)
 
         def get_conftest_hook_funcs() -> set[str] | None:
             nonlocal cached_conftest_hook_funcs
@@ -12440,12 +13344,32 @@ def _check_conftest_pathway(
                     for stmt in parsed_conftest_tree.body
                 )
                 used_conftest_fixture_funcs: set[str] = set()
-                for fixture_name, fixture in fixtures_dict.items():
-                    if fixture.file_path == conftest_path and fixture_name in used_fixtures:
-                        if fixture_name in defined_fixture_funcs:
-                            used_conftest_fixture_funcs.update(defined_fixture_funcs[fixture_name])
-                        elif fixture_name in top_level_bound_names or not has_only_explicit_imports:
-                            used_conftest_fixture_funcs.add(fixture_name)
+                for fixture_name in conftest_active_fixtures:
+                    if fixture_name in defined_fixture_funcs:
+                        used_conftest_fixture_funcs.update(defined_fixture_funcs[fixture_name])
+                    elif fixture_name in top_level_bound_names or not has_only_explicit_imports:
+                        used_conftest_fixture_funcs.add(fixture_name)
+
+                imp_info = load_imported_fixtures_info(path=conftest_path)
+                if imp_info is not None:
+                    for reg_name, local_bindings in imp_info.registered_to_local_bindings.items():
+                        imp_fix = imp_info.imported_fixtures.get(reg_name)
+                        if reg_name in used_fixtures or (imp_fix is not None and imp_fix.is_autouse):
+                            used_conftest_fixture_funcs.update(local_bindings)
+                    if used_fixtures:
+                        used_conftest_fixture_funcs.update(imp_info.dynamic_fixture_bindings)
+                    explained_names = (
+                        _PYTEST_BUILTIN_FIXTURES
+                        | set(visible_fixtures_dict.keys())
+                        | set(defined_fixture_funcs.keys())
+                        | set(imp_info.registered_to_local_bindings.keys())
+                    )
+                    unmapped_used = used_fixtures - explained_names
+                    if unmapped_used:
+                        if imp_info.has_unmappable_star_or_opaque_import:
+                            return None
+                        used_conftest_fixture_funcs.update(imp_info.potentially_fixture_bindings)
+
                 if used_fixtures:
                     used_conftest_fixture_funcs.update(dynamic_fixture_funcs)
                 cached_conftest_used_fixture_funcs = used_conftest_fixture_funcs
@@ -12506,12 +13430,8 @@ def _check_conftest_pathway(
                     f"{changed_file.relative_to(repo_root)} (opaque import via {conftest_path.relative_to(repo_root)})"
                 )
                 return True, matching_deps
-            for fixture_name, fixture in fixtures_dict.items():
-                if (
-                    fixture.file_path == conftest_path
-                    and fixture_name in used_fixtures
-                    and fixture.function_calls & classification.modified_symbols
-                ):
+            for fixture_name, fixture in conftest_active_fixtures.items():
+                if fixture.function_calls & classification.modified_symbols:
                     symbols_str = ", ".join(sorted(fixture.function_calls & classification.modified_symbols))
                     matching_deps.append(
                         f"{changed_file.relative_to(repo_root)} (via fixture {fixture_name}: {symbols_str})"
@@ -12584,12 +13504,8 @@ def _check_conftest_pathway(
                     )
                     if conftest_opaque_overlapping:
                         if "__getattr__" in classification.modified_symbols:
-                            for fixture_name, fixture in fixtures_dict.items():
-                                if (
-                                    fixture.file_path == conftest_path
-                                    and fixture_name in used_fixtures
-                                    and fixture.function_calls & conftest_opaque_overlapping
-                                ):
+                            for fixture_name, fixture in conftest_active_fixtures.items():
+                                if fixture.function_calls & conftest_opaque_overlapping:
                                     symbols_str = ", ".join(
                                         sorted(fixture.function_calls & conftest_opaque_overlapping)
                                     )
@@ -12598,24 +13514,14 @@ def _check_conftest_pathway(
                                         f"(via fixture {fixture_name}: {symbols_str})"
                                     )
                                     return True, matching_deps
-                        defined_fixture_funcs: dict[str, set[str]] = {}
-                        dynamic_fixture_funcs: set[str] = set()
-                        for stmt in conftest_tree.body:
-                            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                                registered_name, has_dynamic_name = _registered_fixture_name(node=stmt)
-                                if registered_name is not None:
-                                    defined_fixture_funcs.setdefault(registered_name, set()).add(stmt.name)
-                                if has_dynamic_name:
-                                    dynamic_fixture_funcs.add(stmt.name)
-                        used_conftest_fixture_funcs: set[str] = set()
-                        for fixture_name, fixture in fixtures_dict.items():
-                            if fixture.file_path == conftest_path and fixture_name in used_fixtures:
-                                used_conftest_fixture_funcs.update(
-                                    defined_fixture_funcs.get(fixture_name, {fixture_name})
-                                )
-                        if used_fixtures:
-                            used_conftest_fixture_funcs.update(dynamic_fixture_funcs)
-                        conftest_hook_funcs = _collect_conftest_hook_names(tree=conftest_tree)
+                        used_conftest_fixture_funcs = get_conftest_used_fixture_funcs()
+                        conftest_hook_funcs = get_conftest_hook_funcs()
+                        if used_conftest_fixture_funcs is None or conftest_hook_funcs is None:
+                            matching_deps.append(
+                                f"{changed_file.relative_to(repo_root)} "
+                                f"(import-time opaque via {conftest_path.relative_to(repo_root)})"
+                            )
+                            return True, matching_deps
                         conftest_import_clean, affected_fixtures = _narrow_intermediate_with_import_safety(
                             intermediate_path=conftest_path,
                             changed_file=changed_file,
@@ -12679,12 +13585,8 @@ def _check_conftest_pathway(
                 )
                 return True, matching_deps
             if symbols_to_check:
-                for fixture_name, fixture in fixtures_dict.items():
-                    if (
-                        fixture.file_path == conftest_path
-                        and fixture_name in used_fixtures
-                        and fixture.function_calls & symbols_to_check
-                    ):
+                for fixture_name, fixture in conftest_active_fixtures.items():
+                    if fixture.function_calls & symbols_to_check:
                         symbols_str = ", ".join(sorted(fixture.function_calls & symbols_to_check))
                         matching_deps.append(
                             f"{changed_file.relative_to(repo_root)} (via fixture {fixture_name}: {symbols_str})"
@@ -12777,12 +13679,8 @@ def _check_conftest_pathway(
                 return True, matching_deps
             if hop2_result.found_path:
                 if hop2_result.affected_caller_symbols:
-                    for fixture_name, fixture in fixtures_dict.items():
-                        if (
-                            fixture.file_path == conftest_path
-                            and fixture_name in used_fixtures
-                            and fixture.function_calls & hop2_result.affected_caller_symbols
-                        ):
+                    for fixture_name, fixture in conftest_active_fixtures.items():
+                        if fixture.function_calls & hop2_result.affected_caller_symbols:
                             symbols_str = ", ".join(
                                 sorted(fixture.function_calls & hop2_result.affected_caller_symbols)
                             )
@@ -12948,12 +13846,8 @@ def _check_conftest_pathway(
                     return True, matching_deps
 
             # Diff unavailable, opaque hop, or modified symbols overlap — apply fixture narrowing
-            for fixture_name, fixture in fixtures_dict.items():
-                if (
-                    fixture.file_path == conftest_path
-                    and fixture_name in used_fixtures
-                    and fixture.function_calls & symbols_to_check
-                ):
+            for fixture_name, fixture in conftest_active_fixtures.items():
+                if fixture.function_calls & symbols_to_check:
                     symbols_str = ", ".join(sorted(fixture.function_calls & symbols_to_check))
                     matching_deps.append(
                         f"{changed_file.relative_to(repo_root)} (via "
@@ -13136,10 +14030,7 @@ def _check_conftest_pathway(
                     uses_conftest_fixture = (
                         opaque_hop2_used_fixture_funcs is None
                         or bool(opaque_hop2_used_fixture_funcs)
-                        or any(
-                            fixture.file_path == conftest_path and fixture_name in used_fixtures
-                            for fixture_name, fixture in fixtures_dict.items()
-                        )
+                        or bool(conftest_active_fixtures)
                     )
                     conftest_import_clean = False
                     if not uses_conftest_fixture and opaque_hop2_used_fixture_funcs is not None:
@@ -13285,10 +14176,7 @@ def _check_conftest_pathway(
                 uses_conftest_fixture = (
                     opaque_bare_used_fixture_funcs is None
                     or bool(opaque_bare_used_fixture_funcs)
-                    or any(
-                        fixture.file_path == conftest_path and fixture_name in used_fixtures
-                        for fixture_name, fixture in fixtures_dict.items()
-                    )
+                    or bool(conftest_active_fixtures)
                 )
                 conftest_import_clean = False
                 if not uses_conftest_fixture and opaque_bare_used_fixture_funcs is not None:
@@ -13343,10 +14231,7 @@ def _check_conftest_pathway(
             uses_conftest_fixture = (
                 opaque_sym_used_fixture_funcs is None
                 or bool(opaque_sym_used_fixture_funcs)
-                or any(
-                    fixture.file_path == conftest_path and fixture_name in used_fixtures
-                    for fixture_name, fixture in fixtures_dict.items()
-                )
+                or bool(conftest_active_fixtures)
             )
             has_import_time_risk = False
             if (
@@ -13783,7 +14668,7 @@ def _is_target_reachable_from_seeds(
     pinned_file_lock: threading.Lock | None = None,
     file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
     file_imports_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
 ) -> bool:
     """Return whether ``target_file`` is transitively reachable from any module in ``seed_paths``.
@@ -13836,7 +14721,7 @@ def _is_target_reachable_from_seeds(
         )
         if cache_key is not None and depth3_path_cache is not None:
             cache_hit = False
-            cached_closure: bool | frozenset[Path] | None = None
+            cached_closure: bool | frozenset[Path] | _ConftestImportedFixtures | None = None
             if depth3_path_lock is not None:
                 with depth3_path_lock:
                     if cache_key in depth3_path_cache:
@@ -13902,7 +14787,7 @@ def _has_deep_additive_risk_from_seeds(
     pinned_file_lock: threading.Lock | None = None,
     file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
     file_imports_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
 ) -> bool:
     """Return whether any module reachable from ``seed_paths`` has additive risk on ``changed_file``.
@@ -13954,7 +14839,7 @@ def _has_deep_additive_risk_from_seeds(
     submod_key: frozenset[str] = frozenset(new_symbols) if is_package_init else frozenset()
     is_unpinned_disk_mode = github_pr_info is None and local_head_ref is None
 
-    def cache_get(key: tuple[Any, ...]) -> tuple[bool, bool | frozenset[Path] | None]:
+    def cache_get(key: tuple[Any, ...]) -> tuple[bool, bool | frozenset[Path] | _ConftestImportedFixtures | None]:
         if depth3_path_cache is None:
             return False, None
         if depth3_path_lock is not None:
@@ -14105,7 +14990,7 @@ def _check_test_transitive_pathway(
     bare_module_access_lock: threading.Lock | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
     require_shallow_path: bool = True,
 ) -> tuple[bool, list[str]]:
@@ -14422,10 +15307,11 @@ def _check_transitive_and_conftest_fallback(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
     deep_test_reachable: bool | None = None,
     deep_conftest_reachable: bool | None = None,
+    fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Run test-file transitive narrowing followed by conftest/plugin fallback when applicable.
 
@@ -14488,6 +15374,9 @@ def _check_transitive_and_conftest_fallback(
         deep_conftest_reachable: Optional precomputed flag indicating whether
             ``changed_file`` is reachable beyond depth 2 from the test's
             in-scope ``conftest.py``/plugin modules.
+        fixtures_by_path: Optional mapping of provider file paths (test files,
+            ``conftest.py`` files, and static ``pytest_plugins`` modules) to
+            their locally defined fixtures for scope-precedence resolution.
 
     Returns:
         Tuple ``(is_affected, matching_deps)`` from the transitive or conftest
@@ -14654,6 +15543,7 @@ def _check_transitive_and_conftest_fallback(
             conftest_has_relative_imports=conftest_has_relative_imports,
             depth3_path_cache=depth3_path_cache,
             depth3_path_lock=depth3_path_lock,
+            fixtures_by_path=fixtures_by_path,
         )
     return False, []
 
@@ -14707,8 +15597,9 @@ def _check_test_impact(
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
     pr_previous_filenames: dict[str, str] | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
+    fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
 
@@ -14817,6 +15708,9 @@ def _check_test_impact(
             revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``
             across worker threads.
+        fixtures_by_path: Optional mapping of provider file paths (test files,
+            ``conftest.py`` files, and static ``pytest_plugins`` modules) to
+            their locally defined fixtures for scope-precedence resolution.
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -14829,6 +15723,7 @@ def _check_test_impact(
         conftest_symbol_imports = {}
     if conftest_opaque_deps is None:
         conftest_opaque_deps = {}
+    local_imported_fixtures_cache: dict[tuple[Any, ...], _ConftestImportedFixtures | None] = {}
     if plugin_declaring_conftests is None:
         plugin_declaring_conftests = {}
     if ancestor_access_cache is None:
@@ -15051,15 +15946,58 @@ def _check_test_impact(
                     )
                     continue
 
-                # Get all transitively affected fixtures
+                # Get all transitively affected fixtures in the current test's scope
+                candidate_conftests = [
+                    dep_path
+                    for dep_path in marked_test.dependencies | marked_test.plugin_dependencies
+                    if (
+                        dep_path.name == "conftest.py"
+                        or dep_path in marked_test.plugin_dependencies
+                        or dep_path in conftest_symbol_imports
+                        or dep_path in conftest_opaque_deps
+                    )
+                ]
+                if changed_file not in candidate_conftests:
+                    candidate_conftests.append(changed_file)
+                scoped_imported_fixtures_by_path: dict[Path, dict[str, Fixture]] = {}
+                for candidate_path in candidate_conftests:
+                    imp_info = _load_cached_imported_conftest_fixtures(
+                        conftest_path=candidate_path,
+                        repo_root=repo_root,
+                        github_pr_info=github_pr_info,
+                        pr_head_ref=pr_head_ref,
+                        is_checkout=is_checkout,
+                        local_head_ref=local_head_ref,
+                        pinned_file_cache=pinned_file_cache,
+                        pinned_file_lock=pinned_file_lock,
+                        depth3_path_cache=depth3_path_cache,
+                        depth3_path_lock=depth3_path_lock,
+                        local_cache=local_imported_fixtures_cache,
+                    )
+                    if imp_info is not None and imp_info.imported_fixtures:
+                        scoped_imported_fixtures_by_path[candidate_path] = imp_info.imported_fixtures
+
+                scoped_used_fixtures, scoped_active_by_path, scoped_visible_fixtures = (
+                    _resolve_scoped_fixtures_for_test(
+                        marked_test=marked_test,
+                        fixtures_dict=fixtures_dict,
+                        fixtures_by_path=fixtures_by_path,
+                        imported_fixtures_by_path=scoped_imported_fixtures_by_path or None,
+                    )
+                )
+                effective_modified_fixtures = set(modified_fixtures)
+                active_in_changed = scoped_active_by_path.get(changed_file, {})
+                for active_name, active_fixture in active_in_changed.items():
+                    if active_fixture.function_calls & modified_functions:
+                        effective_modified_fixtures.add(active_name)
                 affected_fixtures = _get_affected_fixtures_helper(
-                    modified_fixtures=modified_fixtures,
+                    modified_fixtures=effective_modified_fixtures,
                     modified_functions=modified_functions,
-                    fixtures_dict=fixtures_dict,
+                    fixtures_dict=scoped_visible_fixtures,
                 )
 
                 # Check if test uses any affected fixture
-                test_fixtures = marked_test.fixtures
+                test_fixtures = scoped_used_fixtures
                 common_fixtures = test_fixtures & affected_fixtures
 
                 if common_fixtures:
@@ -15274,6 +16212,7 @@ def _check_test_impact(
                                 depth3_path_lock=depth3_path_lock,
                                 deep_test_reachable=deep_test_reachable,
                                 deep_conftest_reachable=deep_conftest_reachable,
+                                fixtures_by_path=fixtures_by_path,
                             )
                             if is_affected:
                                 test_affected = True
@@ -15363,6 +16302,7 @@ def _check_test_impact(
                         conftest_has_relative_imports=conftest_has_relative_imports,
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
+                        fixtures_by_path=fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -15487,6 +16427,7 @@ def _check_test_impact(
                                 conftest_has_relative_imports=conftest_has_relative_imports,
                                 depth3_path_cache=depth3_path_cache,
                                 depth3_path_lock=depth3_path_lock,
+                                fixtures_by_path=fixtures_by_path,
                             )
                             if is_affected:
                                 file_affected = True
@@ -15550,6 +16491,7 @@ def _check_test_impact(
                         conftest_has_relative_imports=conftest_has_relative_imports,
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
+                        fixtures_by_path=fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -15586,6 +16528,7 @@ def _check_test_impact(
                         conftest_has_relative_imports=conftest_has_relative_imports,
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
+                        fixtures_by_path=fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -15649,6 +16592,7 @@ def _check_test_impact(
                         conftest_has_relative_imports=conftest_has_relative_imports,
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
+                        fixtures_by_path=fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -15684,6 +16628,7 @@ def _check_test_impact(
                             conftest_has_relative_imports=conftest_has_relative_imports,
                             depth3_path_cache=depth3_path_cache,
                             depth3_path_lock=depth3_path_lock,
+                            fixtures_by_path=fixtures_by_path,
                         )
                         if is_affected:
                             file_affected = True
@@ -19395,6 +20340,12 @@ def _is_class_object_receiver_expr(
     Returns:
         ``True`` if ``expr`` evaluates to a class-object receiver.
     """
+    if isinstance(expr, ast.NamedExpr):
+        return _is_class_object_receiver_expr(
+            expr=expr.value,
+            class_receivers=class_receivers,
+            current_receivers=current_receivers,
+        )
     if isinstance(expr, ast.Name):
         return expr.id in class_receivers
     if (
@@ -19475,6 +20426,112 @@ def _collect_local_class_object_aliases(
                 changed = True
 
     return known_class_receivers
+
+
+def _is_instance_receiver_expr(
+    expr: ast.expr,
+    instance_receivers: set[str],
+    class_receivers: set[str],
+    current_receivers: set[str],
+) -> bool:
+    """Return whether ``expr`` may evaluate to an instance (non-class) receiver.
+
+    Distinguishes pure class objects (names in ``class_receivers - instance_receivers``
+    and ``type(<receiver>)``) from instances (names in ``instance_receivers``,
+    instantiation/factory calls like ``cls()`` or ``self.clone()``, and mixed
+    boolean/conditional expressions such as ``self or type(self)``).
+    """
+    if isinstance(expr, ast.NamedExpr):
+        return _is_instance_receiver_expr(
+            expr=expr.value,
+            instance_receivers=instance_receivers,
+            class_receivers=class_receivers,
+            current_receivers=current_receivers,
+        )
+    if isinstance(expr, ast.Constant) and expr.value is None:
+        return False
+    if isinstance(expr, ast.Name):
+        return expr.id in instance_receivers or expr.id not in class_receivers
+    if isinstance(expr, ast.Call):
+        return not (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id == "type"
+            and len(expr.args) == 1
+            and not expr.keywords
+            and (
+                _is_known_receiver_expr(expr=expr.args[0], current_receivers=current_receivers)
+                or _expr_contains_receiver_name(expr=expr.args[0], receiver_names=current_receivers)
+            )
+        )
+    if isinstance(expr, ast.BoolOp):
+        return any(
+            _is_instance_receiver_expr(
+                expr=operand,
+                instance_receivers=instance_receivers,
+                class_receivers=class_receivers,
+                current_receivers=current_receivers,
+            )
+            for operand in expr.values
+        )
+    if isinstance(expr, ast.IfExp):
+        return _is_instance_receiver_expr(
+            expr=expr.body,
+            instance_receivers=instance_receivers,
+            class_receivers=class_receivers,
+            current_receivers=current_receivers,
+        ) or _is_instance_receiver_expr(
+            expr=expr.orelse,
+            instance_receivers=instance_receivers,
+            class_receivers=class_receivers,
+            current_receivers=current_receivers,
+        )
+    return True
+
+
+def _collect_local_instance_receiver_aliases(
+    method_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    base_instance_receivers: set[str],
+    class_receivers: set[str],
+    current_receivers: set[str],
+) -> set[str]:
+    """Return ``base_instance_receivers`` extended with local aliases that may hold an instance.
+
+    Propagates assignments to known receiver names whose RHS may evaluate to an
+    instance (including instantiations ``cls()``/``ClassName()``, mixed
+    expressions like ``self or type(self)``, or reassignments between an
+    instance and a class object) to fixed point.
+    """
+    known_instance_receivers = set(base_instance_receivers)
+    assignments: list[tuple[str, ast.expr]] = []
+    for child in ast.walk(method_node):
+        if isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name) and target.id in current_receivers:
+                    assignments.append((target.id, child.value))
+        elif (
+            isinstance(child, ast.AnnAssign)
+            and isinstance(child.target, ast.Name)
+            and child.value is not None
+            and child.target.id in current_receivers
+        ):
+            assignments.append((child.target.id, child.value))
+        elif isinstance(child, ast.NamedExpr) and child.target.id in current_receivers:
+            assignments.append((child.target.id, child.value))
+
+    changed = True
+    while changed:
+        changed = False
+        for target_name, value_expr in assignments:
+            if target_name not in known_instance_receivers and _is_instance_receiver_expr(
+                expr=value_expr,
+                instance_receivers=known_instance_receivers,
+                class_receivers=class_receivers,
+                current_receivers=current_receivers,
+            ):
+                known_instance_receivers.add(target_name)
+                changed = True
+
+    return known_instance_receivers
 
 
 def _is_property_getter_decorator(decorator: ast.expr, method_name: str) -> bool:
@@ -20064,6 +21121,7 @@ def _resolve_inherited_attr_write_members(
     module_classes: dict[str, ast.ClassDef] | None,
     full_mro: list[ast.ClassDef],
     full_mro_has_unresolved_base: bool,
+    has_unresolved_base: bool = False,
     is_aug_assign: bool = False,
     assigned_value_expr: ast.expr | None = None,
     has_exact_assigned_value: bool = False,
@@ -20093,6 +21151,8 @@ def _resolve_inherited_attr_write_members(
         full_mro: Full C3 MRO of ``class_node`` starting with ``class_node``.
         full_mro_has_unresolved_base: Whether ``class_node``'s MRO has any
             unresolved base.
+        has_unresolved_base: Whether ``search_bases`` itself encountered an
+            unresolved base class, forcing fail-closed (``None``) resolution.
         is_aug_assign: Whether ``attr_node`` is the target of an ``ast.AugAssign``.
         assigned_value_expr: Direct RHS expression when ``attr_node`` is a simple
             assignment target.
@@ -20106,6 +21166,8 @@ def _resolve_inherited_attr_write_members(
         Set of accessed receiver member names when statically resolved, or
         ``None`` when resolution must fail closed.
     """
+    if has_unresolved_base:
+        return None
     is_store = isinstance(attr_node.ctx, ast.Store)
     is_del = isinstance(attr_node.ctx, ast.Del)
     target_attr = attr_node.attr
@@ -20555,6 +21617,12 @@ def _resolve_base_super_call_members(
             base_class_receivers=base_class_receivers,
             current_receivers=base_local_receivers,
         )
+        base_local_instance_receivers = _collect_local_instance_receiver_aliases(
+            method_node=base_method,
+            base_instance_receivers=bound_receivers - base_class_receivers,
+            class_receivers=base_local_class_receivers,
+            current_receivers=base_local_receivers,
+        )
         base_super_aliases = _collect_local_super_aliases(method_node=base_method)
         (
             base_assigned_value_by_target_id,
@@ -20654,29 +21722,43 @@ def _resolve_base_super_call_members(
                 base_receiver_call_func_ids.add(id(walked_node.func))
                 accessed_members.add(walked_node.func.attr)
                 if walked_node.func.attr not in declared_members:
-                    is_base_class_obj_call = _is_class_object_receiver_expr(
+                    base_may_be_class = _is_class_object_receiver_expr(
                         expr=walked_node.func.value,
                         class_receivers=base_local_class_receivers,
                         current_receivers=base_local_receivers,
                     )
-                    nested_members = _resolve_base_super_call_members(
-                        class_node=class_node,
-                        super_call=walked_node,
-                        caller_receivers=base_local_receivers,
-                        declared_members=declared_members,
-                        search_bases=receiver_search_bases,
-                        has_unresolved_base=receiver_has_unresolved_base,
-                        module_classes=module_classes,
-                        visited_base_methods=next_visited,
-                        full_mro=effective_full_mro,
-                        full_mro_has_unresolved_base=effective_full_unresolved,
-                        class_visible_bindings=class_visible_bindings,
-                        final_module_classes=final_module_classes,
-                        is_unbound_class_call=is_base_class_obj_call,
+                    base_may_be_instance = _is_instance_receiver_expr(
+                        expr=walked_node.func.value,
+                        instance_receivers=base_local_instance_receivers,
+                        class_receivers=base_local_class_receivers,
+                        current_receivers=base_local_receivers,
                     )
-                    if nested_members is None:
-                        return None
-                    accessed_members.update(nested_members)
+                    base_dispatch_modes: tuple[bool, ...] = (
+                        (False, True)
+                        if base_may_be_instance and base_may_be_class
+                        else (True,)
+                        if base_may_be_class
+                        else (False,)
+                    )
+                    for unbound_mode in base_dispatch_modes:
+                        nested_members = _resolve_base_super_call_members(
+                            class_node=class_node,
+                            super_call=walked_node,
+                            caller_receivers=base_local_receivers,
+                            declared_members=declared_members,
+                            search_bases=receiver_search_bases,
+                            has_unresolved_base=receiver_has_unresolved_base,
+                            module_classes=module_classes,
+                            visited_base_methods=next_visited,
+                            full_mro=effective_full_mro,
+                            full_mro_has_unresolved_base=effective_full_unresolved,
+                            class_visible_bindings=class_visible_bindings,
+                            final_module_classes=final_module_classes,
+                            is_unbound_class_call=unbound_mode,
+                        )
+                        if nested_members is None:
+                            return None
+                        accessed_members.update(nested_members)
             elif (
                 isinstance(walked_node, ast.Attribute)
                 and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
@@ -20723,7 +21805,7 @@ def _resolve_base_super_call_members(
                 and isinstance(walked_node.ctx, ast.Load)
                 and id(walked_node) not in base_receiver_call_func_ids
                 and walked_node.attr not in declared_members
-                and receiver_search_bases
+                and (receiver_search_bases or receiver_has_unresolved_base)
                 and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
             ):
                 inherited_attr_members = _resolve_super_attr_read_members(
@@ -20732,7 +21814,7 @@ def _resolve_base_super_call_members(
                     caller_receivers=base_local_receivers,
                     declared_members=declared_members,
                     search_bases=receiver_search_bases,
-                    has_unresolved_base=False,
+                    has_unresolved_base=receiver_has_unresolved_base,
                     module_classes=module_classes,
                     full_mro=effective_full_mro,
                     full_mro_has_unresolved_base=effective_full_unresolved,
@@ -20748,7 +21830,7 @@ def _resolve_base_super_call_members(
                 and isinstance(walked_node.ctx, (ast.Store, ast.Del))
                 and id(walked_node) not in base_bare_ann_assign_target_ids
                 and walked_node.attr not in declared_members
-                and receiver_search_bases
+                and (receiver_search_bases or receiver_has_unresolved_base)
                 and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
             ):
                 inherited_write_members = _resolve_inherited_attr_write_members(
@@ -20760,6 +21842,7 @@ def _resolve_base_super_call_members(
                     module_classes=module_classes,
                     full_mro=effective_full_mro,
                     full_mro_has_unresolved_base=effective_full_unresolved,
+                    has_unresolved_base=receiver_has_unresolved_base,
                     is_aug_assign=id(walked_node) in base_aug_assign_target_ids,
                     assigned_value_expr=base_assigned_value_by_target_id.get(id(walked_node)),
                     has_exact_assigned_value=id(walked_node) in base_assigned_value_by_target_id,
@@ -21014,6 +22097,12 @@ def _analyze_intra_class_call_graph(
             base_class_receivers=base_class_receivers,
             current_receivers=receiver_names,
         )
+        instance_receiver_names = _collect_local_instance_receiver_aliases(
+            method_node=method_node,
+            base_instance_receivers=receiver_params_by_method_id[id(method_node)] - base_class_receivers,
+            class_receivers=class_receiver_names,
+            current_receivers=receiver_names,
+        )
         is_same_class_rebound = (
             final_module_classes is not None and final_module_classes.get(class_node.name) is not class_node
         )
@@ -21091,28 +22180,38 @@ def _analyze_intra_class_call_graph(
                 ):
                     callees.update(declared_members)
                 elif child.func.attr not in declared_members and (resolved_bases or has_unresolved_base):
-                    is_class_obj_call = _is_class_object_receiver_expr(
+                    may_be_class = _is_class_object_receiver_expr(
                         expr=child.func.value,
                         class_receivers=class_receiver_names,
                         current_receivers=receiver_names,
                     )
-                    inherited_members = _resolve_base_super_call_members(
-                        class_node=class_node,
-                        super_call=child,
-                        caller_receivers=receiver_names,
-                        declared_members=declared_members,
-                        search_bases=resolved_bases,
-                        has_unresolved_base=has_unresolved_base,
-                        module_classes=module_classes,
-                        full_mro=full_mro,
-                        full_mro_has_unresolved_base=has_unresolved_base,
-                        class_visible_bindings=class_visible_bindings,
-                        final_module_classes=final_module_classes,
-                        is_unbound_class_call=is_class_obj_call,
+                    may_be_instance = _is_instance_receiver_expr(
+                        expr=child.func.value,
+                        instance_receivers=instance_receiver_names,
+                        class_receivers=class_receiver_names,
+                        current_receivers=receiver_names,
                     )
-                    if inherited_members is None:
-                        callees.update(declared_members)
-                    else:
+                    dispatch_modes: tuple[bool, ...] = (
+                        (False, True) if may_be_instance and may_be_class else (True,) if may_be_class else (False,)
+                    )
+                    for unbound_mode in dispatch_modes:
+                        inherited_members = _resolve_base_super_call_members(
+                            class_node=class_node,
+                            super_call=child,
+                            caller_receivers=receiver_names,
+                            declared_members=declared_members,
+                            search_bases=resolved_bases,
+                            has_unresolved_base=has_unresolved_base,
+                            module_classes=module_classes,
+                            full_mro=full_mro,
+                            full_mro_has_unresolved_base=has_unresolved_base,
+                            class_visible_bindings=class_visible_bindings,
+                            final_module_classes=final_module_classes,
+                            is_unbound_class_call=unbound_mode,
+                        )
+                        if inherited_members is None:
+                            callees.update(declared_members)
+                            break
                         callees.update(inherited_members)
             elif (
                 isinstance(child, ast.Call)
@@ -21209,7 +22308,7 @@ def _analyze_intra_class_call_graph(
                 and isinstance(child.ctx, ast.Load)
                 and id(child) not in receiver_call_func_ids
                 and child.attr not in declared_members
-                and resolved_bases
+                and (resolved_bases or has_unresolved_base)
                 and _is_receiver_target_expr(expr=child.value, current_receivers=receiver_names)
             ):
                 resolved_inherited_attr_members = _resolve_super_attr_read_members(
@@ -21218,7 +22317,7 @@ def _analyze_intra_class_call_graph(
                     caller_receivers=receiver_names,
                     declared_members=declared_members,
                     search_bases=resolved_bases,
-                    has_unresolved_base=False,
+                    has_unresolved_base=has_unresolved_base,
                     module_classes=module_classes,
                     full_mro=full_mro,
                     full_mro_has_unresolved_base=has_unresolved_base,
@@ -21234,7 +22333,7 @@ def _analyze_intra_class_call_graph(
                 and isinstance(child.ctx, (ast.Store, ast.Del))
                 and id(child) not in bare_ann_assign_target_ids
                 and child.attr not in declared_members
-                and resolved_bases
+                and (resolved_bases or has_unresolved_base)
                 and _is_receiver_target_expr(expr=child.value, current_receivers=receiver_names)
             ):
                 resolved_inherited_write_members = _resolve_inherited_attr_write_members(
@@ -21246,6 +22345,7 @@ def _analyze_intra_class_call_graph(
                     module_classes=module_classes,
                     full_mro=full_mro,
                     full_mro_has_unresolved_base=has_unresolved_base,
+                    has_unresolved_base=has_unresolved_base,
                     is_aug_assign=id(child) in aug_assign_target_ids,
                     assigned_value_expr=assigned_value_by_target_id.get(id(child)),
                     has_exact_assigned_value=id(child) in assigned_value_by_target_id,
@@ -21474,6 +22574,7 @@ class MarkerTestAnalyzer:
         self.conftest_unresolved_plugins: dict[Path, set[str]] = {}
         self.plugin_files: set[Path] = set()
         self.fixtures: dict[str, Fixture] = {}  # name -> Fixture
+        self.fixtures_by_path: dict[Path, dict[str, Fixture]] = {}  # provider path -> (name -> Fixture)
         self.autouse_fixtures_by_file: dict[Path, set[str]] = {}
         self.conftest_symbol_imports: dict[Path, dict[Path, set[str]]] = {}
         # conftest_path -> {imported_file_path -> {symbol_names}}
@@ -21860,6 +22961,7 @@ class MarkerTestAnalyzer:
                 if source_result is None:
                     continue
                 fixtures, sym_imports, opaque_deps, has_relative_imports = source_result
+                self.fixtures_by_path[source_path] = dict(fixtures)
                 self.fixtures.update(fixtures)
                 self.conftest_symbol_imports[source_path] = sym_imports
                 self.conftest_opaque_deps[source_path] = opaque_deps
@@ -22042,6 +23144,14 @@ class MarkerTestAnalyzer:
                 # If we got fixture usage from pytest --setup-plan, use it
                 if node_id in self.fixture_usage:
                     marked_test.fixtures.update(self.fixture_usage[node_id])
+
+        # Index fixtures defined inside test files themselves into fixtures_by_path
+        # (keeping self.fixtures focused on conftest/plugin fixtures for compatibility).
+        for unique_test_file in {mt.file_path for mt in self.marked_tests.values()}:
+            if unique_test_file not in self.fixtures_by_path and unique_test_file.is_file():
+                test_file_fixtures = _extract_file_fixtures(file_path=unique_test_file)
+                if test_file_fixtures:
+                    self.fixtures_by_path[unique_test_file] = test_file_fixtures
 
         logger.info(msg="Dependency analysis complete")
 
@@ -22577,7 +23687,7 @@ class MarkerTestAnalyzer:
             bare_module_access_lock = threading.Lock()
             ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
             ancestor_access_lock = threading.Lock()
-            depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] = {}
+            depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] = {}
             depth3_path_lock = threading.Lock()
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 # Submit all test impact check tasks
@@ -22617,6 +23727,7 @@ class MarkerTestAnalyzer:
                         pr_previous_filenames=pr_previous_filenames,
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
+                        fixtures_by_path=self.fixtures_by_path,
                     ): node_id
                     for node_id, marked_test in self.marked_tests.items()
                 }
