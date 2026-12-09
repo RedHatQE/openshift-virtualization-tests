@@ -869,6 +869,31 @@ check `build-artifacts/` for version evidence (CSV names, operator pod image
 tags, log output). If not found there, check `additional_repos` for the
 component's source repo context.
 
+## 8. Required Output Depth & Structure
+
+1. **`details` must be thorough and self-contained.** Do NOT return a compressed
+1–2 paragraph executive summary. Structure `details` with clear sections separated
+by blank lines (double newlines):
+   - **Root Cause**: Clear technical explanation of the primary failure mechanism,
+     upstream causality chain, and the exact test/product file, line, component,
+     and error.
+   - **Chronological Timeline**: Timestamped sequence of key events from
+     setup/trigger through failure, citing exact log timestamps in chronological
+     order.
+   - **Investigation & Ruled-Out Causes**: Which test files, logs, artifacts, and
+     product code paths were inspected, and why alternative hypotheses or
+     classifications were ruled out (including the CODE ISSUE elimination /
+     product code investigation sections when applicable).
+   - **Environment**: ALL component versions from `run-info.json` (as required
+     below).
+   - **Recommended Next Steps**: Concrete, actionable triage or fix steps for the
+     engineer reviewing the report.
+
+2. **`artifacts_evidence` must provide verbatim, multi-line evidence.** Format each
+entry as `[file-path]: ...` using verbatim log/error lines with timestamps covering
+each key step in the causality chain. Do NOT collapse evidence into 2–4 summarized
+lines.
+
 ## FINAL REMINDER — READ THIS LAST
 
 **You MUST include ALL component versions from `run-info.json` in the
