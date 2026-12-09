@@ -925,13 +925,52 @@ class SymbolClassification:
     """
 
 
+def _iter_function_header_nodes(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    """Return AST nodes evaluated in the enclosing scope for a function definition.
+
+    Includes decorators, positional/keyword defaults, parameter annotations
+    (including ``*vararg`` and ``**kwarg``), return annotation, and PEP 695
+    type parameters.
+
+    Args:
+        node: Function or async function definition AST node.
+
+    Returns:
+        List of header AST nodes evaluated in the enclosing scope.
+    """
+    header_nodes: list[ast.AST] = [
+        *node.decorator_list,
+        *node.args.defaults,
+        *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+        *[
+            param.annotation
+            for param in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            if param.annotation is not None
+        ],
+    ]
+    if node.args.vararg is not None and node.args.vararg.annotation is not None:
+        header_nodes.append(node.args.vararg.annotation)
+    if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+        header_nodes.append(node.args.kwarg.annotation)
+    if node.returns is not None:
+        header_nodes.append(node.returns)
+    header_nodes.extend(node.type_params)
+    return header_nodes
+
+
 def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
     """Return names unconditionally bound at top level of ``module`` and not deleted.
 
     Excludes conditional bindings inside control-flow blocks, bare annotations
-    without values, names deleted via ``del`` outside nested scopes, and names
-    declared ``global`` anywhere in ``module`` (which could be deleted or
-    mutated dynamically at runtime).
+    without values, names deleted via ``del`` outside nested scopes, names
+    removed via module-namespace dict mutations (``globals()``, module-level
+    0-arg ``vars()``/``locals()``, ``vars(sys.modules[...])``,
+    ``sys.modules[...].__dict__``, or ``delattr(sys.modules[...], ...)``),
+    and names declared ``global`` anywhere in ``module`` (which could be
+    deleted or mutated dynamically at runtime).  Fails closed (returns an
+    empty frozenset) on ``exec(...)``, qualified ``builtins`` namespace/delete
+    calls, non-literal or bulk namespace removals, or module-object/namespace
+    escapes into arbitrary calls.
 
     Args:
         module: Parsed module AST.
@@ -942,20 +981,303 @@ def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
     """
     defined: set[str] = set()
     unsafe_deleted: set[str] = set()
+    invalidate_all = False
 
-    def collect_non_scope_deletes(node: ast.AST) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            for child in ast.walk(node=node):
-                if isinstance(child, ast.Global):
-                    unsafe_deleted.update(child.names)
-            return
-        if isinstance(node, ast.Delete):
+    sys_aliases: set[str] = {"sys"}
+    sys_modules_aliases: set[str] = set()
+    builtins_aliases: set[str] = {"builtins", "__builtins__"}
+    aliased_builtin_funcs: set[str] = set()
+    for walked_node in ast.walk(node=module):
+        if isinstance(walked_node, ast.Import):
+            for alias in walked_node.names:
+                root_module = alias.name.split(".")[0]
+                bound_name = alias.asname or root_module
+                if root_module == "sys":
+                    sys_aliases.add(bound_name)
+                elif root_module == "builtins":
+                    builtins_aliases.add(bound_name)
+        elif isinstance(walked_node, ast.ImportFrom):
+            if walked_node.level == 0 and walked_node.module == "sys":
+                for alias in walked_node.names:
+                    if alias.name == "modules":
+                        sys_modules_aliases.add(alias.asname or alias.name)
+            elif walked_node.level == 0 and walked_node.module == "builtins":
+                for alias in walked_node.names:
+                    if alias.name in {"exec", "delattr", "globals", "vars", "locals"}:
+                        bound_name = alias.asname or alias.name
+                        if alias.name == "exec" or alias.asname is not None:
+                            aliased_builtin_funcs.add(bound_name)
+            for alias in walked_node.names:
+                if alias.name == "sys":
+                    sys_aliases.add(alias.asname or alias.name)
+                elif alias.name == "builtins":
+                    builtins_aliases.add(alias.asname or alias.name)
+
+    def is_sys_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in sys_aliases
+        return isinstance(expr, ast.Attribute) and expr.attr == "sys"
+
+    def is_sys_modules_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in sys_modules_aliases
+        return isinstance(expr, ast.Attribute) and expr.attr == "modules" and is_sys_expr(expr=expr.value)
+
+    def is_builtins_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in builtins_aliases
+        return isinstance(expr, ast.Attribute) and expr.attr in {"builtins", "__builtins__"}
+
+    module_obj_aliases: set[str] = set()
+    namespace_dict_aliases: set[str] = set()
+
+    def is_current_module_object(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in module_obj_aliases:
+            return True
+        if isinstance(expr, ast.Subscript) and is_sys_modules_expr(expr=expr.value):
+            return True
+        return bool(
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "get"
+            and is_sys_modules_expr(expr=expr.func.value)
+            and expr.args
+        )
+
+    def is_module_namespace_dict(expr: ast.expr, *, in_nested_scope: bool) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in namespace_dict_aliases:
+            return True
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id == "globals" and not expr.args and not expr.keywords:
+                return True
+            if expr.func.id in {"vars", "locals"} and not expr.args and not expr.keywords and not in_nested_scope:
+                return True
+            if (
+                expr.func.id == "vars"
+                and len(expr.args) == 1
+                and not expr.keywords
+                and is_current_module_object(expr=expr.args[0])
+            ):
+                return True
+        if isinstance(expr, ast.Attribute) and expr.attr == "__dict__":
+            return is_current_module_object(expr=expr.value)
+        return False
+
+    def record_aliases(target_names: set[str], value_expr: ast.expr, *, in_nested_scope: bool) -> None:
+        if is_sys_expr(expr=value_expr):
+            sys_aliases.update(target_names)
+        if is_sys_modules_expr(expr=value_expr):
+            sys_modules_aliases.update(target_names)
+        if is_builtins_expr(expr=value_expr):
+            builtins_aliases.update(target_names)
+        if is_current_module_object(expr=value_expr):
+            module_obj_aliases.update(target_names)
+        if is_module_namespace_dict(expr=value_expr, in_nested_scope=in_nested_scope):
+            namespace_dict_aliases.update(target_names)
+        if isinstance(value_expr, ast.Name) and value_expr.id in {
+            "exec",
+            "delattr",
+            "globals",
+            "vars",
+            "locals",
+            *aliased_builtin_funcs,
+        }:
+            aliased_builtin_funcs.update(target_names)
+
+    def collect_aliases(node: ast.AST, *, in_nested_scope: bool) -> None:
+        if isinstance(node, ast.Assign):
+            assigned_names: set[str] = set()
             for target in node.targets:
-                unsafe_deleted.update(_binding_target_names(target=target))
-        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+                assigned_names.update(_binding_target_names(target=target))
+            record_aliases(target_names=assigned_names, value_expr=node.value, in_nested_scope=in_nested_scope)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            record_aliases(
+                target_names=_binding_target_names(target=node.target),
+                value_expr=node.value,
+                in_nested_scope=in_nested_scope,
+            )
+        elif isinstance(node, ast.NamedExpr):
+            record_aliases(
+                target_names={node.target.id},
+                value_expr=node.value,
+                in_nested_scope=in_nested_scope,
+            )
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for header_node in _iter_function_header_nodes(node=node):
+                collect_aliases(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                collect_aliases(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.ClassDef):
+            class_header_nodes: list[ast.AST] = [
+                *node.decorator_list,
+                *node.bases,
+                *node.keywords,
+                *node.type_params,
+            ]
+            for header_node in class_header_nodes:
+                collect_aliases(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                collect_aliases(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.Lambda):
+            for expr_node in (
+                *node.args.defaults,
+                *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+            ):
+                collect_aliases(node=expr_node, in_nested_scope=in_nested_scope)
+            collect_aliases(node=node.body, in_nested_scope=True)
+            return
+        for ast_node in ast.iter_child_nodes(node=node):
+            collect_aliases(node=ast_node, in_nested_scope=in_nested_scope)
+
+    prev_alias_count = -1
+    while (
+        len(sys_aliases)
+        + len(sys_modules_aliases)
+        + len(builtins_aliases)
+        + len(aliased_builtin_funcs)
+        + len(module_obj_aliases)
+        + len(namespace_dict_aliases)
+        != prev_alias_count
+    ):
+        prev_alias_count = (
+            len(sys_aliases)
+            + len(sys_modules_aliases)
+            + len(builtins_aliases)
+            + len(aliased_builtin_funcs)
+            + len(module_obj_aliases)
+            + len(namespace_dict_aliases)
+        )
+        for top_stmt in module.body:
+            collect_aliases(node=top_stmt, in_nested_scope=False)
+
+    def inspect_delete_target(target: ast.AST, *, in_nested_scope: bool) -> None:
+        nonlocal invalidate_all
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                inspect_delete_target(target=element, in_nested_scope=in_nested_scope)
+            return
+        if isinstance(target, ast.Subscript) and is_module_namespace_dict(
+            expr=target.value,
+            in_nested_scope=in_nested_scope,
+        ):
+            if isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                unsafe_deleted.add(target.slice.value)
+            else:
+                invalidate_all = True
+            return
+        if isinstance(target, ast.Attribute) and is_current_module_object(expr=target.value):
+            unsafe_deleted.add(target.attr)
+            return
+        if not in_nested_scope:
+            unsafe_deleted.update(_binding_target_names(target=target))
+
+    read_only_arg_builtins = {"getattr", "hasattr", "isinstance", "type", "id", "dir"}
+
+    def collect_non_scope_deletes(node: ast.AST, *, in_nested_scope: bool = False) -> None:
+        nonlocal invalidate_all
+        if invalidate_all:
+            return
+        if isinstance(node, ast.Global):
+            unsafe_deleted.update(node.names)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                inspect_delete_target(target=target, in_nested_scope=in_nested_scope)
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None and not in_nested_scope:
             unsafe_deleted.add(node.name)
-        for child in ast.iter_child_nodes(node=node):
-            collect_non_scope_deletes(node=child)
+        elif isinstance(node, ast.Call):
+            is_handled_builtin = False
+            if isinstance(node.func, ast.Name) and (node.func.id == "exec" or node.func.id in aliased_builtin_funcs):
+                invalidate_all = True
+                return
+            if (
+                isinstance(node.func, ast.Attribute)
+                and is_builtins_expr(expr=node.func.value)
+                and node.func.attr in {"exec", "globals", "delattr", "vars", "locals"}
+            ):
+                invalidate_all = True
+                return
+            if isinstance(node.func, ast.Attribute) and is_module_namespace_dict(
+                expr=node.func.value,
+                in_nested_scope=in_nested_scope,
+            ):
+                if node.func.attr in {"pop", "__delitem__"}:
+                    if (
+                        node.args
+                        and not isinstance(node.args[0], ast.Starred)
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and (node.func.attr == "pop" or not node.keywords)
+                    ):
+                        unsafe_deleted.add(node.args[0].value)
+                    else:
+                        invalidate_all = True
+                elif node.func.attr in {"clear", "popitem"}:
+                    invalidate_all = True
+            elif isinstance(node.func, ast.Name) and node.func.id == "delattr":
+                is_handled_builtin = True
+                if (
+                    len(node.args) == 2
+                    and not node.keywords
+                    and not isinstance(node.args[0], ast.Starred)
+                    and is_current_module_object(expr=node.args[0])
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    unsafe_deleted.add(node.args[1].value)
+                elif (
+                    node.args and (isinstance(node.args[0], ast.Starred) or is_current_module_object(expr=node.args[0]))
+                ) or any(is_current_module_object(expr=keyword.value) for keyword in node.keywords):
+                    invalidate_all = True
+            elif isinstance(node.func, ast.Name) and (
+                node.func.id in read_only_arg_builtins
+                or (node.func.id == "vars" and len(node.args) == 1 and not node.keywords)
+            ):
+                is_handled_builtin = True
+
+            if not is_handled_builtin:
+                call_arg_exprs: list[ast.expr] = [
+                    arg.value if isinstance(arg, ast.Starred) else arg for arg in node.args
+                ]
+                call_arg_exprs.extend(keyword.value for keyword in node.keywords)
+                if any(
+                    is_current_module_object(expr=arg_expr)
+                    or is_module_namespace_dict(expr=arg_expr, in_nested_scope=in_nested_scope)
+                    for arg_expr in call_arg_exprs
+                ):
+                    invalidate_all = True
+                    return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for header_node in _iter_function_header_nodes(node=node):
+                collect_non_scope_deletes(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                collect_non_scope_deletes(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.ClassDef):
+            class_header_nodes: list[ast.AST] = [
+                *node.decorator_list,
+                *node.bases,
+                *node.keywords,
+                *node.type_params,
+            ]
+            for header_node in class_header_nodes:
+                collect_non_scope_deletes(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                collect_non_scope_deletes(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.Lambda):
+            for expr_node in (
+                *node.args.defaults,
+                *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+            ):
+                collect_non_scope_deletes(node=expr_node, in_nested_scope=in_nested_scope)
+            collect_non_scope_deletes(node=node.body, in_nested_scope=True)
+            return
+        for ast_node in ast.iter_child_nodes(node=node):
+            collect_non_scope_deletes(node=ast_node, in_nested_scope=in_nested_scope)
 
     for stmt in module.body:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -973,7 +1295,9 @@ def _static_top_level_defined_names(module: ast.Module) -> frozenset[str]:
                 defined.add(alias.asname or alias.name)
         elif isinstance(stmt, ast.TypeAlias) and isinstance(stmt.name, ast.Name):
             defined.add(stmt.name.id)
-        collect_non_scope_deletes(node=stmt)
+        collect_non_scope_deletes(node=stmt, in_nested_scope=False)
+        if invalidate_all:
+            return frozenset()
 
     return frozenset(defined - unsafe_deleted)
 
@@ -1937,6 +2261,18 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
     symbols: list[tuple[int, int, str]] = []
     class_members: dict[str, ClassMemberInfo] = {}
 
+    top_level_class_counts: dict[str, int] = {}
+    top_level_classes: dict[str, ast.ClassDef] = {}
+    for top_node in ast.iter_child_nodes(tree):
+        if isinstance(top_node, ast.ClassDef):
+            top_level_class_counts[top_node.name] = top_level_class_counts.get(top_node.name, 0) + 1
+            top_level_classes[top_node.name] = top_node
+    module_classes = {
+        class_name: class_def
+        for class_name, class_def in top_level_classes.items()
+        if top_level_class_counts[class_name] == 1
+    }
+
     for node in ast.iter_child_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             symbols.append((_symbol_start_line(node=node), node.end_lineno or node.lineno, node.name))
@@ -1949,7 +2285,10 @@ def _build_line_to_symbol_map(source: str) -> SymbolMap:
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     members[child.name] = (_symbol_start_line(node=child), child.end_lineno or child.lineno)
             # Build intra-class call graph
-            internal_calls, has_unresolved_staticmethod_forwarding = _analyze_intra_class_call_graph(class_node=node)
+            internal_calls, has_unresolved_staticmethod_forwarding = _analyze_intra_class_call_graph(
+                class_node=node,
+                module_classes=module_classes,
+            )
             class_members[node.name] = ClassMemberInfo(
                 class_name=node.name,
                 members=members,
@@ -3039,6 +3378,7 @@ def _get_diff_content(
     pr_diffs_cache: dict[str, str] | None = None,
     pr_head_ref: str | None = None,
     local_head_ref: str | None = None,
+    previous_file_path: Path | None = None,
 ) -> str | None:
     """Retrieve unified diff content for a file.
 
@@ -3046,7 +3386,9 @@ def _get_diff_content(
     ``None`` on cache misses instead of querying the live PR endpoint or local
     git so a missing large/binary snapshot patch cannot mix revisions).  Falls
     back to the GitHub API when ``pr_diffs_cache is None`` and
-    ``github_pr_info`` is provided, or local ``git diff`` otherwise.
+    ``github_pr_info`` is provided, or local ``git diff`` otherwise (using
+    ``--find-renames`` across ``previous_file_path`` and ``file_path`` when a
+    renamed file's previous path is supplied).
 
     Args:
         file_path: Absolute path to the file.
@@ -3060,6 +3402,9 @@ def _get_diff_content(
         pr_head_ref: Optional PR head commit SHA used to verify GitHub API
             patch refs when falling back to ``get_pr_file_diff``.
         local_head_ref: Optional pinned local commit SHA; defaults to ``"HEAD"``.
+        previous_file_path: Optional previous repository path for renamed files
+            in local mode so ``git diff --find-renames`` produces the true edit
+            diff between ``previous_file_path`` and ``file_path``.
 
     Returns:
         Diff content string, or ``None`` if retrieval fails or the file has no
@@ -3079,22 +3424,36 @@ def _get_diff_content(
         pr_number = github_pr_info["pr_number"]
         token = github_pr_info.get("token")
         try:
-            relative_path = file_path.relative_to(other=repo_root)
+            pr_relative_path = str(file_path.relative_to(other=repo_root))
         except ValueError:
-            relative_path = file_path
+            pr_relative_path = str(file_path)
         diff_content = get_pr_file_diff(
             repo=repo,
             pr_number=pr_number,
-            file_path=str(relative_path),
+            file_path=pr_relative_path,
             token=token,
             expected_head_sha=pr_head_ref,
         )
         return diff_content or None
 
     target_ref = local_head_ref or "HEAD"
+    diff_command = (
+        [
+            "git",
+            "diff",
+            "--find-renames",
+            "-U0",
+            f"{base_branch}...{target_ref}",
+            "--",
+            str(previous_file_path),
+            str(file_path),
+        ]
+        if previous_file_path is not None
+        else ["git", "diff", "-U0", f"{base_branch}...{target_ref}", "--", str(file_path)]
+    )
     try:
         succeeded, stdout, _ = run_command(
-            command=["git", "diff", "-U0", f"{base_branch}...{target_ref}", "--", str(file_path)],
+            command=diff_command,
             verify_stderr=False,
             check=False,
             log_errors=False,
@@ -4109,19 +4468,27 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
     - for ``if TYPE_CHECKING:``, ``TYPE_CHECKING`` was imported earlier in
       ``body`` via ``from typing import TYPE_CHECKING`` or
       ``from typing_extensions import TYPE_CHECKING`` without being rebound,
-      deleted, star-imported, or declared ``global`` anywhere in ``body``, and
-      without ``typing`` or ``typing_extensions`` being aliased, escaped, or
-      mutated (including via ``sys.modules``, ``from sys import modules``,
-      chained ``*.sys.modules``, or an escaped ``sys`` alias from ``import sys``
-      or ``from ... import sys``) anywhere in ``body``;
+      deleted, star-imported, declared ``global``, or mutated via module
+      namespace dicts (``globals()``, module-level 0-arg ``vars()``/``locals()``,
+      namespace aliases via subscript/``update``/``|=``/``__ior__``/``__setitem__``/
+      ``setdefault``/``pop``/``__delitem__``/``clear``/``popitem``), ``exec(...)``,
+      qualified ``builtins`` namespace/exec calls, or escaped/aliased namespace
+      dicts or bound mutators (while keeping read-only ``globals().get(...)``
+      and ``globals()["K"]`` loads eligible), and without ``typing`` or
+      ``typing_extensions`` being aliased, escaped, or mutated (including via
+      ``sys.modules``, ``from sys import modules``, chained ``*.sys.modules``,
+      private/dunder ``sys._*`` attribute access such as ``sys._getframe``, or
+      an escaped ``sys`` alias from ``import sys`` or ``from ... import sys``;
+      public non-``_`` read-only ``sys`` attribute loads outside ``modules``
+      such as ``sys.platform`` and ``sys.version_info`` remain eligible);
     - for ``if typing.TYPE_CHECKING:``, ``typing`` was imported earlier in
       ``body`` via ``import typing`` without being rebound, deleted,
       star-imported, declared ``global``, aliased/escaped outside direct
       non-dunder ``ast.Attribute(value=Name("typing"), ctx=Load)`` reads (such
       as ``t = typing``, ``import typing as t``, or ``setattr(typing, ...)``),
-      or mutated (including via ``sys.modules``, ``from sys import modules``,
-      chained ``*.sys.modules``, or an escaped ``sys`` alias from ``import sys``
-      or ``from ... import sys``) anywhere in ``body``.
+      or mutated via module namespace dicts, ``exec(...)``, or ``sys``
+      (allowing only public non-``_`` read-only ``sys`` attribute loads outside
+      ``modules``) anywhere in ``body``.
 
     Args:
         body: Sequence of statements (typically ``module.body``).
@@ -4138,26 +4505,344 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
     sys_aliases: set[str] = {"sys"}
     imported_sys_aliases: set[str] = set()
     sys_modules_aliases: set[str] = set()
+    builtins_aliases: set[str] = {"builtins", "__builtins__"}
+    aliased_builtin_funcs: set[str] = set()
+    namespace_dict_aliases: set[str] = set()
 
     for stmt in body:
-        for child in ast.walk(node=stmt):
-            if isinstance(child, ast.Import):
-                for alias in child.names:
+        for walked_node in ast.walk(node=stmt):
+            if isinstance(walked_node, ast.Import):
+                for alias in walked_node.names:
                     root_module = alias.name.split(".")[0]
+                    bound_name = alias.asname or root_module
                     if root_module == "sys":
-                        bound_name = alias.asname or root_module
                         sys_aliases.add(bound_name)
                         imported_sys_aliases.add(bound_name)
-            elif isinstance(child, ast.ImportFrom):
-                if child.level == 0 and child.module == "sys":
-                    for alias in child.names:
+                    elif root_module == "builtins":
+                        builtins_aliases.add(bound_name)
+            elif isinstance(walked_node, ast.ImportFrom):
+                if walked_node.level == 0 and walked_node.module == "sys":
+                    for alias in walked_node.names:
                         if alias.name == "modules":
                             sys_modules_aliases.add(alias.asname or alias.name)
-                for alias in child.names:
+                elif walked_node.level == 0 and walked_node.module == "builtins":
+                    for alias in walked_node.names:
+                        if alias.name in {"exec", "globals", "vars", "locals"}:
+                            bound_name = alias.asname or alias.name
+                            if alias.name == "exec" or alias.asname is not None:
+                                aliased_builtin_funcs.add(bound_name)
+                for alias in walked_node.names:
                     if alias.name == "sys":
                         bound_name = alias.asname or alias.name
                         sys_aliases.add(bound_name)
                         imported_sys_aliases.add(bound_name)
+                    elif alias.name == "builtins":
+                        builtins_aliases.add(alias.asname or alias.name)
+
+    def is_sys_value_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in sys_aliases
+        return isinstance(expr, ast.Attribute) and expr.attr == "sys"
+
+    def is_builtins_expr(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in builtins_aliases
+        return isinstance(expr, ast.Attribute) and expr.attr in {"builtins", "__builtins__"}
+
+    def is_module_namespace_call(expr: ast.expr, *, in_nested_scope: bool) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in namespace_dict_aliases:
+            return True
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and not expr.args and not expr.keywords:
+            if expr.func.id == "globals":
+                return True
+            if expr.func.id in {"vars", "locals"} and not in_nested_scope:
+                return True
+        return False
+
+    def record_sys_and_namespace_aliases(
+        target_names: set[str],
+        value_expr: ast.expr,
+        *,
+        in_nested_scope: bool,
+    ) -> None:
+        if is_sys_value_expr(expr=value_expr):
+            sys_aliases.update(target_names)
+            imported_sys_aliases.update(target_names)
+        if is_builtins_expr(expr=value_expr):
+            builtins_aliases.update(target_names)
+        if is_module_namespace_call(expr=value_expr, in_nested_scope=in_nested_scope):
+            namespace_dict_aliases.update(target_names)
+
+    def collect_sys_and_namespace_aliases(node: ast.AST, *, in_nested_scope: bool) -> None:
+        if isinstance(node, ast.Assign):
+            assigned_names: set[str] = set()
+            for target in node.targets:
+                assigned_names.update(_binding_target_names(target=target))
+            record_sys_and_namespace_aliases(
+                target_names=assigned_names,
+                value_expr=node.value,
+                in_nested_scope=in_nested_scope,
+            )
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            record_sys_and_namespace_aliases(
+                target_names=_binding_target_names(target=node.target),
+                value_expr=node.value,
+                in_nested_scope=in_nested_scope,
+            )
+        elif isinstance(node, ast.NamedExpr):
+            record_sys_and_namespace_aliases(
+                target_names={node.target.id},
+                value_expr=node.value,
+                in_nested_scope=in_nested_scope,
+            )
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for header_node in _iter_function_header_nodes(node=node):
+                collect_sys_and_namespace_aliases(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                collect_sys_and_namespace_aliases(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.ClassDef):
+            class_header_nodes: list[ast.AST] = [
+                *node.decorator_list,
+                *node.bases,
+                *node.keywords,
+                *node.type_params,
+            ]
+            for header_node in class_header_nodes:
+                collect_sys_and_namespace_aliases(node=header_node, in_nested_scope=in_nested_scope)
+            for stmt_node in node.body:
+                collect_sys_and_namespace_aliases(node=stmt_node, in_nested_scope=True)
+            return
+        if isinstance(node, ast.Lambda):
+            for expr_node in (
+                *node.args.defaults,
+                *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+            ):
+                collect_sys_and_namespace_aliases(node=expr_node, in_nested_scope=in_nested_scope)
+            collect_sys_and_namespace_aliases(node=node.body, in_nested_scope=True)
+            return
+        for ast_node in ast.iter_child_nodes(node=node):
+            collect_sys_and_namespace_aliases(node=ast_node, in_nested_scope=in_nested_scope)
+
+    prev_alias_total = -1
+    while len(sys_aliases) + len(builtins_aliases) + len(namespace_dict_aliases) != prev_alias_total:
+        prev_alias_total = len(sys_aliases) + len(builtins_aliases) + len(namespace_dict_aliases)
+        for stmt in body:
+            collect_sys_and_namespace_aliases(node=stmt, in_nested_scope=False)
+
+    def mark_guard_key_rebound(key_name: str | None) -> None:
+        nonlocal type_checking_rebound, typing_rebound
+        if key_name is None:
+            type_checking_rebound = True
+            typing_rebound = True
+        elif key_name == "TYPE_CHECKING":
+            type_checking_rebound = True
+        elif key_name == "typing":
+            typing_rebound = True
+
+    def inspect_namespace_target(target: ast.AST, *, in_nested_scope: bool) -> None:
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                inspect_namespace_target(target=element, in_nested_scope=in_nested_scope)
+            return
+        if isinstance(target, ast.Starred):
+            inspect_namespace_target(target=target.value, in_nested_scope=in_nested_scope)
+            return
+        if isinstance(target, ast.Subscript) and is_module_namespace_call(
+            expr=target.value,
+            in_nested_scope=in_nested_scope,
+        ):
+            if isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
+                mark_guard_key_rebound(key_name=target.slice.value)
+            else:
+                mark_guard_key_rebound(key_name=None)
+
+    def mark_dict_keys_rebound(dict_expr: ast.expr) -> None:
+        if isinstance(dict_expr, ast.Dict) and all(
+            isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str) for dict_key in dict_expr.keys
+        ):
+            for dict_key in dict_expr.keys:
+                if isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str):
+                    mark_guard_key_rebound(key_name=dict_key.value)
+        else:
+            mark_guard_key_rebound(key_name=None)
+
+    read_only_namespace_methods = {
+        "get",
+        "keys",
+        "values",
+        "items",
+        "copy",
+        "__contains__",
+        "__len__",
+        "__iter__",
+        "__getitem__",
+    }
+    read_only_namespace_attrs = {"get", "keys", "values", "items", "copy"}
+
+    def inspect_namespace_writes(
+        node: ast.AST,
+        *,
+        in_nested_scope: bool,
+        call_by_func_id: dict[int, ast.Call],
+    ) -> None:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                inspect_namespace_target(target=target, in_nested_scope=in_nested_scope)
+                if not isinstance(target, ast.Name) and is_module_namespace_call(
+                    expr=node.value,
+                    in_nested_scope=in_nested_scope,
+                ):
+                    mark_guard_key_rebound(key_name=None)
+        elif isinstance(node, ast.AugAssign):
+            inspect_namespace_target(target=node.target, in_nested_scope=in_nested_scope)
+            if isinstance(node.target, ast.Name) and node.target.id in namespace_dict_aliases:
+                if isinstance(node.op, ast.BitOr):
+                    mark_dict_keys_rebound(dict_expr=node.value)
+                else:
+                    mark_guard_key_rebound(key_name=None)
+        elif isinstance(node, ast.AnnAssign):
+            inspect_namespace_target(target=node.target, in_nested_scope=in_nested_scope)
+            if (
+                node.value is not None
+                and not isinstance(node.target, ast.Name)
+                and is_module_namespace_call(expr=node.value, in_nested_scope=in_nested_scope)
+            ):
+                mark_guard_key_rebound(key_name=None)
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                inspect_namespace_target(target=target, in_nested_scope=in_nested_scope)
+        elif isinstance(node, (ast.Return, ast.Yield)) and node.value is not None:
+            if is_module_namespace_call(expr=node.value, in_nested_scope=in_nested_scope):
+                mark_guard_key_rebound(key_name=None)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id == "globals":
+                parent_call = call_by_func_id.get(id(node))
+                if parent_call is None or parent_call.args or parent_call.keywords:
+                    mark_guard_key_rebound(key_name=None)
+            elif node.id in {"vars", "locals"} and not in_nested_scope:
+                if id(node) not in call_by_func_id:
+                    mark_guard_key_rebound(key_name=None)
+            elif node.id in aliased_builtin_funcs:
+                mark_guard_key_rebound(key_name=None)
+        elif isinstance(node, ast.Attribute):
+            if is_builtins_expr(expr=node.value) and node.attr in {"exec", "globals", "vars", "locals"}:
+                mark_guard_key_rebound(key_name=None)
+            elif is_module_namespace_call(expr=node.value, in_nested_scope=in_nested_scope):
+                if id(node) not in call_by_func_id and node.attr not in read_only_namespace_attrs:
+                    mark_guard_key_rebound(key_name=None)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and (node.func.id == "exec" or node.func.id in aliased_builtin_funcs):
+                mark_guard_key_rebound(key_name=None)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and is_builtins_expr(expr=node.func.value)
+                and node.func.attr in {"exec", "globals", "vars", "locals"}
+            ):
+                mark_guard_key_rebound(key_name=None)
+            elif isinstance(node.func, ast.Attribute) and is_module_namespace_call(
+                expr=node.func.value,
+                in_nested_scope=in_nested_scope,
+            ):
+                if node.func.attr in {"__setitem__", "setdefault", "pop", "__delitem__"}:
+                    if (
+                        node.args
+                        and not isinstance(node.args[0], ast.Starred)
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and (node.func.attr in {"setdefault", "pop"} or not node.keywords)
+                    ):
+                        mark_guard_key_rebound(key_name=node.args[0].value)
+                    else:
+                        mark_guard_key_rebound(key_name=None)
+                elif node.func.attr == "update":
+                    for keyword in node.keywords:
+                        if keyword.arg is None:
+                            mark_guard_key_rebound(key_name=None)
+                        else:
+                            mark_guard_key_rebound(key_name=keyword.arg)
+                    for arg in node.args:
+                        mark_dict_keys_rebound(dict_expr=arg)
+                elif node.func.attr == "__ior__":
+                    if len(node.args) == 1 and not node.keywords:
+                        mark_dict_keys_rebound(dict_expr=node.args[0])
+                    else:
+                        mark_guard_key_rebound(key_name=None)
+                elif node.func.attr not in read_only_namespace_methods:
+                    mark_guard_key_rebound(key_name=None)
+
+            call_arg_exprs: list[ast.expr] = [arg.value if isinstance(arg, ast.Starred) else arg for arg in node.args]
+            call_arg_exprs.extend(keyword.value for keyword in node.keywords)
+            if any(
+                is_module_namespace_call(expr=arg_expr, in_nested_scope=in_nested_scope) for arg_expr in call_arg_exprs
+            ):
+                mark_guard_key_rebound(key_name=None)
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for default_expr in (
+                *node.args.defaults,
+                *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+            ):
+                if is_module_namespace_call(expr=default_expr, in_nested_scope=in_nested_scope):
+                    mark_guard_key_rebound(key_name=None)
+            for header_node in _iter_function_header_nodes(node=node):
+                inspect_namespace_writes(
+                    node=header_node,
+                    in_nested_scope=in_nested_scope,
+                    call_by_func_id=call_by_func_id,
+                )
+            for stmt_node in node.body:
+                inspect_namespace_writes(
+                    node=stmt_node,
+                    in_nested_scope=True,
+                    call_by_func_id=call_by_func_id,
+                )
+            return
+        if isinstance(node, ast.ClassDef):
+            class_header_nodes: list[ast.AST] = [
+                *node.decorator_list,
+                *node.bases,
+                *node.keywords,
+                *node.type_params,
+            ]
+            for header_node in class_header_nodes:
+                inspect_namespace_writes(
+                    node=header_node,
+                    in_nested_scope=in_nested_scope,
+                    call_by_func_id=call_by_func_id,
+                )
+            for stmt_node in node.body:
+                inspect_namespace_writes(
+                    node=stmt_node,
+                    in_nested_scope=True,
+                    call_by_func_id=call_by_func_id,
+                )
+            return
+        if isinstance(node, ast.Lambda):
+            for expr_node in (
+                *node.args.defaults,
+                *[kw_default for kw_default in node.args.kw_defaults if kw_default is not None],
+            ):
+                if is_module_namespace_call(expr=expr_node, in_nested_scope=in_nested_scope):
+                    mark_guard_key_rebound(key_name=None)
+                inspect_namespace_writes(
+                    node=expr_node,
+                    in_nested_scope=in_nested_scope,
+                    call_by_func_id=call_by_func_id,
+                )
+            inspect_namespace_writes(
+                node=node.body,
+                in_nested_scope=True,
+                call_by_func_id=call_by_func_id,
+            )
+            return
+        for ast_node in ast.iter_child_nodes(node=node):
+            inspect_namespace_writes(
+                node=ast_node,
+                in_nested_scope=in_nested_scope,
+                call_by_func_id=call_by_func_id,
+            )
 
     for stmt in body:
         if isinstance(stmt, ast.ImportFrom):
@@ -4186,6 +4871,10 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
                     typing_rebound = True
             continue
 
+        stmt_call_by_func_id = {
+            id(walk_node.func): walk_node for walk_node in ast.walk(node=stmt) if isinstance(walk_node, ast.Call)
+        }
+        inspect_namespace_writes(node=stmt, in_nested_scope=False, call_by_func_id=stmt_call_by_func_id)
         bound_names = _bound_names_in_scope(statement=stmt)
         if "*" in bound_names:
             type_checking_rebound = True
@@ -4196,61 +4885,66 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
             typing_rebound = True
         safe_typing_name_ids: set[int] = set()
         safe_sys_name_ids: set[int] = set()
-        for child in ast.walk(node=stmt):
-            if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name):
+        safe_attr_sys_ids: set[int] = set()
+        for walked_node in ast.walk(node=stmt):
+            if isinstance(walked_node, ast.Attribute) and isinstance(walked_node.value, ast.Name):
                 if (
-                    child.value.id == "typing"
-                    and isinstance(child.ctx, ast.Load)
-                    and not _is_dunder_attr(attr_name=child.attr)
+                    walked_node.value.id == "typing"
+                    and isinstance(walked_node.ctx, ast.Load)
+                    and not _is_dunder_attr(attr_name=walked_node.attr)
                 ):
-                    safe_typing_name_ids.add(id(child.value))
-                elif child.value.id in sys_aliases:
-                    if child.attr == "modules":
+                    safe_typing_name_ids.add(id(walked_node.value))
+                elif walked_node.value.id in sys_aliases:
+                    if walked_node.attr == "modules" or walked_node.attr.startswith("_"):
                         typing_rebound = True
-                    elif (
-                        child.value.id in imported_sys_aliases
-                        and isinstance(child.ctx, ast.Load)
-                        and not _is_dunder_attr(attr_name=child.attr)
-                    ):
-                        safe_sys_name_ids.add(id(child.value))
+                    elif walked_node.value.id in imported_sys_aliases and isinstance(walked_node.ctx, ast.Load):
+                        safe_sys_name_ids.add(id(walked_node.value))
             elif (
-                isinstance(child, ast.Attribute)
-                and child.attr == "modules"
-                and isinstance(child.value, ast.Attribute)
-                and child.value.attr == "sys"
+                isinstance(walked_node, ast.Attribute)
+                and isinstance(walked_node.value, ast.Attribute)
+                and walked_node.value.attr == "sys"
             ):
-                typing_rebound = True
-        for child in ast.walk(node=stmt):
-            if isinstance(child, ast.Global):
-                if "TYPE_CHECKING" in child.names:
-                    type_checking_rebound = True
-                if "typing" in child.names:
+                if walked_node.attr == "modules" or walked_node.attr.startswith("_"):
                     typing_rebound = True
-            elif isinstance(child, ast.Import):
-                for alias in child.names:
+                elif isinstance(walked_node.ctx, ast.Load):
+                    safe_attr_sys_ids.add(id(walked_node.value))
+        for walked_node in ast.walk(node=stmt):
+            if isinstance(walked_node, ast.Global):
+                if "TYPE_CHECKING" in walked_node.names:
+                    type_checking_rebound = True
+                if "typing" in walked_node.names:
+                    typing_rebound = True
+            elif isinstance(walked_node, ast.Import):
+                for alias in walked_node.names:
                     root_module = alias.name.split(".")[0]
                     bound_name = alias.asname or root_module
                     if bound_name == "TYPE_CHECKING":
                         type_checking_rebound = True
                     if bound_name == "typing" or root_module in {"typing", "typing_extensions"}:
                         typing_rebound = True
-            elif isinstance(child, ast.ImportFrom):
-                if any(alias.name == "*" for alias in child.names):
+            elif isinstance(walked_node, ast.ImportFrom):
+                if any(alias.name == "*" for alias in walked_node.names):
                     type_checking_rebound = True
                     typing_rebound = True
                 else:
-                    for alias in child.names:
+                    for alias in walked_node.names:
                         bound_name = alias.asname or alias.name
                         if bound_name == "TYPE_CHECKING":
                             type_checking_rebound = True
                         if bound_name == "typing" or alias.name in {"typing", "typing_extensions"}:
                             typing_rebound = True
-            elif isinstance(child, ast.Name):
-                if child.id == "typing" and id(child) not in safe_typing_name_ids:
+            elif (
+                isinstance(walked_node, ast.Attribute)
+                and walked_node.attr == "sys"
+                and id(walked_node) not in safe_attr_sys_ids
+            ):
+                typing_rebound = True
+            elif isinstance(walked_node, ast.Name):
+                if walked_node.id == "typing" and id(walked_node) not in safe_typing_name_ids:
                     typing_rebound = True
-                elif child.id in sys_modules_aliases:
+                elif walked_node.id in sys_modules_aliases:
                     typing_rebound = True
-                elif child.id in imported_sys_aliases and id(child) not in safe_sys_name_ids:
+                elif walked_node.id in imported_sys_aliases and id(walked_node) not in safe_sys_name_ids:
                     typing_rebound = True
 
     if typing_rebound:
@@ -6669,6 +7363,213 @@ def _added_file_safe_and_unsafe_lines(module: ast.Module) -> tuple[set[int], set
     return safe_lines - unsafe_lines, unsafe_lines
 
 
+def _is_test_module_path(file_path: Path) -> bool:
+    """Return whether ``file_path`` follows pytest test-file naming conventions.
+
+    Args:
+        file_path: Repository file path to inspect.
+
+    Returns:
+        ``True`` if ``file_path`` is a Python test module (``test_*.py`` or
+        ``*_test.py``), ``False`` otherwise.
+    """
+    return file_path.suffix == ".py" and (file_path.name.startswith("test_") or file_path.stem.endswith("_test"))
+
+
+def _detect_local_renamed_test_files(
+    base_ref: str,
+    head_ref: str,
+    repo_root: Path,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Detect statuses and renames for changed Python test files via git.
+
+    Args:
+        base_ref: Base commit SHA or branch ref.
+        head_ref: Pinned local head commit SHA or ref.
+        repo_root: Repository root directory.
+
+    Returns:
+        Tuple ``(file_statuses, previous_filenames)`` mapping every changed
+        Python test file's repo-relative path to its git status
+        (``"added"``, ``"removed"``, ``"modified"``, or ``"renamed"``) and
+        mapping each renamed test file's new path to its previous repo-relative
+        path.  Returns empty dicts if refs are invalid or git fails.
+    """
+    if not base_ref or not head_ref or base_ref.startswith("-") or head_ref.startswith("-"):
+        logger.warning(
+            msg="Invalid git ref for local test file status detection",
+            extra={"base_ref": base_ref, "head_ref": head_ref},
+        )
+        return {}, {}
+    try:
+        succeeded, stdout, _ = run_command(
+            command=["git", "diff", "--find-renames", "-z", "--name-status", f"{base_ref}...{head_ref}", "--"],
+            cwd=repo_root,
+            verify_stderr=False,
+            check=False,
+            log_errors=False,
+            encoding="utf-8",
+            timeout=30,
+        )
+    except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            msg="Failed to detect local test file statuses via git diff",
+            extra={"base_ref": base_ref, "head_ref": head_ref, "error": str(exc)},
+        )
+        return {}, {}
+    if not succeeded or not stdout:
+        return {}, {}
+
+    tokens = stdout.split("\0")
+    statuses: dict[str, str] = {}
+    previous_filenames: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        status_token = tokens[index]
+        if not status_token:
+            index += 1
+            continue
+        if status_token.startswith(("R", "C")):
+            if index + 2 >= len(tokens):
+                break
+            old_rel_path = tokens[index + 1]
+            new_rel_path = tokens[index + 2]
+            index += 3
+            if status_token.startswith("R") and (
+                _is_test_module_path(file_path=Path(new_rel_path)) or _is_test_module_path(file_path=Path(old_rel_path))
+            ):
+                statuses[new_rel_path] = "renamed"
+                previous_filenames[new_rel_path] = old_rel_path
+            elif status_token.startswith("C") and _is_test_module_path(file_path=Path(new_rel_path)):
+                statuses[new_rel_path] = "added"
+        else:
+            if index + 1 >= len(tokens):
+                break
+            rel_path = tokens[index + 1]
+            index += 2
+            if _is_test_module_path(file_path=Path(rel_path)):
+                if status_token.startswith("A"):
+                    statuses[rel_path] = "added"
+                elif status_token.startswith("D"):
+                    statuses[rel_path] = "removed"
+                elif status_token.startswith(("M", "T")):
+                    statuses[rel_path] = "modified"
+    return statuses, previous_filenames
+
+
+def _collect_deletion_modified_symbols(
+    old_module: ast.Module | None,
+    new_module: ast.Module | None,
+    old_definition_nodes: dict[str, ast.AST],
+    new_definition_nodes: dict[str, ast.AST],
+    strip_docstrings: bool,
+) -> set[str]:
+    """Return top-level symbols deleted or behaviorally changed across a diff with deletions.
+
+    Used when a module defines ``__getattr__`` and a pure or mixed deletion edit
+    removes or alters a same-module helper definition or constant so
+    ``_expand_intra_module_callers`` can propagate the modification to
+    ``"__getattr__"``.  Comment- or strippable docstring-only deletions compare
+    AST-equal and are excluded.
+
+    Args:
+        old_module: Parsed AST of the base file revision, or ``None``.
+        new_module: Parsed AST of the new file revision, or ``None``.
+        old_definition_nodes: Unambiguous top-level definition map for ``old_module``.
+        new_definition_nodes: Unambiguous top-level definition map for ``new_module``.
+        strip_docstrings: Whether docstrings are stripped for AST comparison.
+
+    Returns:
+        Set of top-level symbol names that were deleted or differ behaviorally
+        between revisions.
+    """
+    if old_module is None or new_module is None:
+        return set()
+    modified_names: set[str] = set(old_definition_nodes.keys() - new_definition_nodes.keys())
+    for name in old_definition_nodes.keys() & new_definition_nodes.keys():
+        if not _nodes_behaviorally_equal(
+            old_node=old_definition_nodes[name],
+            new_node=new_definition_nodes[name],
+            strip_docstrings=strip_docstrings,
+        ):
+            modified_names.add(name)
+
+    old_defs_by_name: dict[str, list[ast.stmt]] = {}
+    for stmt in old_module.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            old_defs_by_name.setdefault(stmt.name, []).append(stmt)
+    new_defs_by_name: dict[str, list[ast.stmt]] = {}
+    for stmt in new_module.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            new_defs_by_name.setdefault(stmt.name, []).append(stmt)
+
+    modified_names.update(old_defs_by_name.keys() - new_defs_by_name.keys())
+    for name in old_defs_by_name.keys() & new_defs_by_name.keys():
+        old_stmts = old_defs_by_name[name]
+        new_stmts = new_defs_by_name[name]
+        if len(old_stmts) != len(new_stmts) or any(
+            not _nodes_behaviorally_equal(
+                old_node=old_stmt,
+                new_node=new_stmt,
+                strip_docstrings=strip_docstrings,
+            )
+            for old_stmt, new_stmt in zip(old_stmts, new_stmts, strict=True)
+        ):
+            modified_names.add(name)
+
+    return modified_names
+
+
+def _module_getattr_behaviorally_changed(
+    old_module: ast.Module | None,
+    new_module: ast.Module | None,
+    old_definition_nodes: dict[str, ast.AST],
+    new_definition_nodes: dict[str, ast.AST],
+    strip_docstrings: bool,
+) -> bool:
+    """Return whether module-level ``__getattr__`` changed behaviorally between revisions.
+
+    Used to preserve ``"__getattr__"`` in ``modified_symbols`` when a diff has
+    deletion-only edits inside ``__getattr__`` (leaving no added lines and no
+    deleted top-level ``def`` header) while keeping comment- or strippable
+    docstring-only deletions excluded.
+
+    Args:
+        old_module: Parsed AST of the base file revision, or ``None``.
+        new_module: Parsed AST of the new file revision, or ``None``.
+        old_definition_nodes: Unambiguous top-level definition map for ``old_module``.
+        new_definition_nodes: Unambiguous top-level definition map for ``new_module``.
+        strip_docstrings: Whether docstrings are stripped for AST comparison.
+
+    Returns:
+        ``True`` if ``__getattr__`` exists in ``old_module`` and ``new_module``
+        (or differs in its top-level binding statements) and is not behaviorally
+        equal; ``False`` otherwise.
+    """
+    if old_module is None or new_module is None:
+        return False
+    if "__getattr__" in old_definition_nodes and "__getattr__" in new_definition_nodes:
+        return not _nodes_behaviorally_equal(
+            old_node=old_definition_nodes["__getattr__"],
+            new_node=new_definition_nodes["__getattr__"],
+            strip_docstrings=strip_docstrings,
+        )
+    old_getattr_stmts = [stmt for stmt in old_module.body if "__getattr__" in _bound_names_in_scope(statement=stmt)]
+    new_getattr_stmts = [stmt for stmt in new_module.body if "__getattr__" in _bound_names_in_scope(statement=stmt)]
+    if not old_getattr_stmts and not new_getattr_stmts:
+        return False
+    if len(old_getattr_stmts) != len(new_getattr_stmts):
+        return True
+    return any(
+        not _nodes_behaviorally_equal(
+            old_node=old_stmt,
+            new_node=new_stmt,
+            strip_docstrings=strip_docstrings,
+        )
+        for old_stmt, new_stmt in zip(old_getattr_stmts, new_getattr_stmts, strict=True)
+    )
+
+
 def _extract_modified_symbols(
     file_path: Path,
     base_branch: str,
@@ -6823,6 +7724,7 @@ def _extract_modified_symbols(
         pr_diffs_cache=pr_diffs_cache,
         pr_head_ref=pr_head_ref,
         local_head_ref=local_head_ref,
+        previous_file_path=previous_file_path,
     )
 
     effective_file_status = (
@@ -6967,6 +7869,35 @@ def _extract_modified_symbols(
                 new_definition_nodes=new_definition_nodes,
                 strip_docstrings=strip_docstrings,
             )
+            getattr_modified_symbols = (
+                {"__getattr__"}
+                if _module_getattr_behaviorally_changed(
+                    old_module=old_parsed,
+                    new_module=new_parsed,
+                    old_definition_nodes=old_definition_nodes,
+                    new_definition_nodes=new_definition_nodes,
+                    strip_docstrings=strip_docstrings,
+                )
+                else set()
+            )
+            module_defines_getattr = (
+                old_parsed is not None
+                and any("__getattr__" in _bound_names_in_scope(statement=stmt) for stmt in old_parsed.body)
+            ) or (
+                new_parsed is not None
+                and any("__getattr__" in _bound_names_in_scope(statement=stmt) for stmt in new_parsed.body)
+            )
+            deletion_helper_modified_symbols = (
+                _collect_deletion_modified_symbols(
+                    old_module=old_parsed,
+                    new_module=new_parsed,
+                    old_definition_nodes=old_definition_nodes,
+                    new_definition_nodes=new_definition_nodes,
+                    strip_docstrings=strip_docstrings,
+                )
+                if module_defines_getattr
+                else set()
+            )
             old_source_for_deletions = get_old_source()
             old_blank_lines_del = (
                 _source_comment_and_blank_lines(source=old_source_for_deletions, file_path=file_path)[1]
@@ -6975,7 +7906,9 @@ def _extract_modified_symbols(
             )
             removal_symbols, has_unattributed, _ = _collect_removal_symbols(
                 diff_content=diff_content,
-                body_modified_symbols=docstring_modified_symbols,
+                body_modified_symbols=(
+                    docstring_modified_symbols | getattr_modified_symbols | deletion_helper_modified_symbols
+                ),
                 modified_members={},
                 get_old_symbol_map=get_old_symbol_map,
                 non_behavioral_members=(
@@ -7017,7 +7950,12 @@ def _extract_modified_symbols(
                 old_module=old_parsed,
                 new_module=new_parsed,
             )
-            removal_symbols = (removal_symbols - unchanged_import_names) | docstring_modified_symbols
+            removal_symbols = (
+                (removal_symbols - unchanged_import_names)
+                | docstring_modified_symbols
+                | getattr_modified_symbols
+                | deletion_helper_modified_symbols
+            )
             has_runtime_docstring_change = _has_runtime_docstring_change(
                 old_module=old_parsed,
                 new_module=new_parsed,
@@ -7247,6 +8185,34 @@ def _extract_modified_symbols(
         new_definition_nodes=new_definition_nodes,
         strip_docstrings=strip_docstrings,
     )
+    getattr_modified_symbols = (
+        {"__getattr__"}
+        if has_deletions
+        and effective_file_status != "added"
+        and _module_getattr_behaviorally_changed(
+            old_module=old_module,
+            new_module=new_module,
+            old_definition_nodes=old_definition_nodes,
+            new_definition_nodes=new_definition_nodes,
+            strip_docstrings=strip_docstrings,
+        )
+        else set()
+    )
+    module_defines_getattr = (
+        old_module is not None
+        and any("__getattr__" in _bound_names_in_scope(statement=stmt) for stmt in old_module.body)
+    ) or any("__getattr__" in _bound_names_in_scope(statement=stmt) for stmt in new_module.body)
+    deletion_helper_modified_symbols = (
+        _collect_deletion_modified_symbols(
+            old_module=old_module,
+            new_module=new_module,
+            old_definition_nodes=old_definition_nodes,
+            new_definition_nodes=new_definition_nodes,
+            strip_docstrings=strip_docstrings,
+        )
+        if has_deletions and effective_file_status != "added" and module_defines_getattr
+        else set()
+    )
     old_source_text = get_old_source()
     old_blank_lines = (
         _source_comment_and_blank_lines(source=old_source_text, file_path=file_path)[1]
@@ -7255,7 +8221,12 @@ def _extract_modified_symbols(
     )
     removal_symbols, has_unattributed_deletions, class_scope_deletions = _collect_removal_symbols(
         diff_content=diff_content,
-        body_modified_symbols=body_modified_symbols | docstring_modified_symbols,
+        body_modified_symbols=(
+            body_modified_symbols
+            | docstring_modified_symbols
+            | getattr_modified_symbols
+            | deletion_helper_modified_symbols
+        ),
         modified_members=modified_members,
         get_old_symbol_map=get_old_symbol_map,
         non_behavioral_members=non_behavioral_members,
@@ -7296,7 +8267,13 @@ def _extract_modified_symbols(
     # exact same top-level import binding survived unchanged across revisions):
     # a name removed here and re-bound by an import from a different module can
     # still change behaviour.
-    modified_symbols = (body_modified_symbols - non_behavioral_symbols) | removal_symbols | docstring_modified_symbols
+    modified_symbols = (
+        (body_modified_symbols - non_behavioral_symbols)
+        | removal_symbols
+        | docstring_modified_symbols
+        | getattr_modified_symbols
+        | deletion_helper_modified_symbols
+    )
     if not has_runtime_docstring_change and _has_unattributed_scope_docstring_change(
         old_module=old_module,
         new_module=new_module,
@@ -7371,9 +8348,10 @@ def _extract_modified_symbols(
     truly_modified: set[str] = modified_symbols
 
     if candidate_new:
-        if not has_deletions:
-            # Optimization: if the diff has no deletions, existing code was not
-            # removed, so fully-added symbols are confirmed as new.
+        if not has_deletions and effective_file_status != "renamed":
+            # Optimization: if the diff has no deletions and the file was not
+            # renamed, existing code was not removed, so fully-added symbols
+            # are confirmed as new.
             truly_new = candidate_new
             truly_modified = modified_symbols - truly_new
         else:
@@ -9207,7 +10185,8 @@ def _narrow_intermediate_with_import_safety(
         overlapping: Modified symbols from ``changed_file`` imported by
             ``intermediate_path``.
         conftest_imported: Symbols imported by ``conftest.py`` from
-            ``intermediate_path``.
+            ``intermediate_path`` as well as module-scope ``pytest_*`` hook
+            names defined in the conftest.
         repo_root: Repository root path for resolving module imports.
         narrowing_cache: Optional per-run cache mapping
             ``(intermediate_path, changed_file, frozenset(overlapping))`` to
@@ -9868,7 +10847,7 @@ def _hop2_has_unsafe_depth3_path(
     intermediate_accessed_hop2: set[str] | frozenset[str] | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
 ) -> bool:
     """Return whether any reachable depth >= 3 path from ``hop2_path`` exposes modified or opaque symbols of ``changed_file``.
@@ -9915,8 +10894,11 @@ def _hop2_has_unsafe_depth3_path(
         ancestor_access_cache: Optional per-run cache mapping
             ``(caller_path, changed_file, ref_key)`` to the unsafe-ancestor result.
         ancestor_access_lock: Optional lock synchronizing ``ancestor_access_cache``.
-        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
-            results across callers sharing the same pinned revision and inputs.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures) across callers sharing the same pinned
+            revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
 
     Returns:
@@ -9966,9 +10948,9 @@ def _hop2_has_unsafe_depth3_path(
             if depth3_path_lock is not None:
                 with depth3_path_lock:
                     if depth3_cache_key in depth3_path_cache:
-                        return depth3_path_cache[depth3_cache_key]
+                        return bool(depth3_path_cache[depth3_cache_key])
             elif depth3_cache_key in depth3_path_cache:
-                return depth3_path_cache[depth3_cache_key]
+                return bool(depth3_path_cache[depth3_cache_key])
 
     def cache_and_return(result: bool) -> bool:
         if depth3_path_cache is not None and depth3_cache_key is not None:
@@ -10209,8 +11191,9 @@ def _evaluate_hop2_candidates(
     bare_module_access_lock: threading.Lock | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
+    resolve_safe_depth3_path: bool = False,
 ) -> _Hop2EvaluationResult:
     """Evaluate bounded hop-2 paths ``caller -> intermediate_path -> hop2 -> changed_file``.
 
@@ -10267,9 +11250,16 @@ def _evaluate_hop2_candidates(
         ancestor_access_cache: Optional per-run cache mapping
             ``(caller_path, changed_file, ref_key)`` to the unsafe-ancestor result.
         ancestor_access_lock: Optional lock synchronizing ``ancestor_access_cache``.
-        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
-            results across callers sharing the same pinned revision and inputs.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures) across callers sharing the same pinned
+            revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
+        resolve_safe_depth3_path: When ``True``, mark ``found_path=True`` when
+            ``_hop2_has_unsafe_depth3_path`` proves ``hop3_candidates`` safe and
+            ``changed_file`` is reachable from ``hop3_candidates`` (preventing
+            proven-safe deep conftest chains from tripping unresolved fallbacks).
 
     Returns:
         ``_Hop2EvaluationResult`` describing whether any hop-2 path reached
@@ -10439,6 +11429,26 @@ def _evaluate_hop2_candidates(
                             f"{intermediate_path.relative_to(repo_root)} -> {hop2_path.relative_to(repo_root)})"
                         ),
                     )
+                if (
+                    resolve_safe_depth3_path
+                    and not found_path
+                    and _is_target_reachable_from_seeds(
+                        seed_paths=hop3_candidates,
+                        target_file=changed_file,
+                        repo_root=repo_root,
+                        github_pr_info=github_pr_info,
+                        pr_head_ref=pr_head_ref,
+                        is_checkout=is_checkout,
+                        local_head_ref=local_head_ref,
+                        pinned_file_cache=pinned_file_cache,
+                        pinned_file_lock=pinned_file_lock,
+                        file_imports_cache=file_imports_cache,
+                        file_imports_lock=file_imports_lock,
+                        depth3_path_cache=depth3_path_cache,
+                        depth3_path_lock=depth3_path_lock,
+                    )
+                ):
+                    found_path = True
 
         hop2_is_opaque_on_changed = changed_file in hop2_opaque_deps
         hop2_has_sym_on_changed = changed_file in hop2_syms
@@ -10732,6 +11742,71 @@ def _parse_pinned_conftest_module(
         return None
 
 
+def _collect_conftest_hook_names(tree: ast.Module) -> set[str]:
+    """Collect module-scope ``pytest_*`` hook names from a conftest/plugin AST.
+
+    Finds top-level ``def`` / ``async def pytest_*``, assigned ``pytest_* = ...``
+    (including ``AnnAssign`` with a value), ``from ... import pytest_*``
+    re-exports, and hooks conditionally defined, assigned, or re-exported inside
+    module-level control-flow blocks (``if``, ``for``, ``while``, ``with``,
+    ``try``, ``match``) while skipping safe ``if TYPE_CHECKING:`` bodies and
+    never traversing inside nested function or class bodies.
+
+    Args:
+        tree: Parsed ``conftest.py`` or plugin module AST.
+
+    Returns:
+        Set of ``pytest_*`` hook names defined at module scope.
+    """
+    hook_names: set[str] = set()
+    safe_tc_indices = _safe_type_checking_stmt_indices(body=tree.body, allow_orelse=True)
+
+    def collect_from_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt_node in stmts:
+            if isinstance(stmt_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if stmt_node.name.startswith("pytest_"):
+                    hook_names.add(stmt_node.name)
+            elif isinstance(stmt_node, ast.ClassDef):
+                continue
+            elif isinstance(stmt_node, ast.ImportFrom):
+                for alias in stmt_node.names:
+                    if alias.name == "*":
+                        continue
+                    bound_name = alias.asname or alias.name
+                    if bound_name.startswith("pytest_"):
+                        hook_names.add(bound_name)
+            elif isinstance(stmt_node, ast.Assign):
+                for target in stmt_node.targets:
+                    for bound_name in _binding_target_names(target=target):
+                        if bound_name.startswith("pytest_"):
+                            hook_names.add(bound_name)
+            elif isinstance(stmt_node, ast.AnnAssign) and stmt_node.value is not None:
+                for bound_name in _binding_target_names(target=stmt_node.target):
+                    if bound_name.startswith("pytest_"):
+                        hook_names.add(bound_name)
+            elif isinstance(stmt_node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                collect_from_stmts(stmts=stmt_node.body)
+                collect_from_stmts(stmts=stmt_node.orelse)
+            elif isinstance(stmt_node, (ast.With, ast.AsyncWith)):
+                collect_from_stmts(stmts=stmt_node.body)
+            elif isinstance(stmt_node, (ast.Try, ast.TryStar)):
+                collect_from_stmts(stmts=stmt_node.body)
+                for handler in stmt_node.handlers:
+                    collect_from_stmts(stmts=handler.body)
+                collect_from_stmts(stmts=stmt_node.orelse)
+                collect_from_stmts(stmts=stmt_node.finalbody)
+            elif isinstance(stmt_node, ast.Match):
+                for match_case in stmt_node.cases:
+                    collect_from_stmts(stmts=match_case.body)
+
+    for index, top_stmt in enumerate(tree.body):
+        if index in safe_tc_indices and isinstance(top_stmt, ast.If):
+            collect_from_stmts(stmts=top_stmt.orelse)
+        else:
+            collect_from_stmts(stmts=[top_stmt])
+    return hook_names
+
+
 def _is_conftest_symbol_import_time_clean(
     conftest_path: Path,
     target_file: Path,
@@ -10745,12 +11820,16 @@ def _is_conftest_symbol_import_time_clean(
     local_head_ref: str | None = None,
     pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
     pinned_file_lock: threading.Lock | None = None,
+    conftest_hook_funcs: set[str] | None = None,
 ) -> bool:
-    """Return whether ``conftest_path`` avoids executing ``overlapping`` from ``target_file`` at import time.
+    """Return whether ``conftest_path`` avoids executing ``overlapping`` at import time or in hooks.
 
     Returns ``True`` for an empty ``conftest_path`` module (which cannot execute
-    anything at import time), ``False`` on read/parse failure, and otherwise
-    delegates to ``_narrow_intermediate_with_import_safety``.
+    anything at import time or define hooks), ``False`` on read/parse failure,
+    and otherwise delegates to ``_narrow_intermediate_with_import_safety`` with
+    ``conftest_hook_funcs`` (or collected module-scope ``pytest_*`` hooks when
+    not supplied) so pytest hooks referencing ``overlapping`` flag even
+    fixtureless tests.
 
     Args:
         conftest_path: Path to the ``conftest.py`` or plugin module.
@@ -10768,11 +11847,30 @@ def _is_conftest_symbol_import_time_clean(
         local_head_ref: Optional pinned local commit SHA.
         pinned_file_cache: Optional per-run cache for pinned file reads.
         pinned_file_lock: Optional lock synchronizing ``pinned_file_cache``.
+        conftest_hook_funcs: Optional pre-collected set of ``pytest_*`` hook
+            names defined in ``conftest_path``.
 
     Returns:
-        ``True`` if importing ``conftest_path`` cannot execute ``overlapping``;
-        ``False`` otherwise (fail-closed).
+        ``True`` if importing ``conftest_path`` and running its ``pytest_*``
+        hooks cannot execute ``overlapping``; ``False`` otherwise (fail-closed).
     """
+    conftest_tree: ast.Module | None = None
+    hook_names = conftest_hook_funcs
+    if hook_names is None:
+        conftest_tree = _parse_pinned_conftest_module(
+            conftest_path=conftest_path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+        )
+        if conftest_tree is None:
+            return False
+        hook_names = _collect_conftest_hook_names(tree=conftest_tree)
+
     cache_key = (conftest_path, target_file, frozenset(overlapping))
     if intermediate_narrowing_cache is not None:
         if intermediate_narrowing_lock is not None:
@@ -10781,18 +11879,20 @@ def _is_conftest_symbol_import_time_clean(
         else:
             cached_entry = intermediate_narrowing_cache.get(cache_key)
         if cached_entry is not None:
-            return cached_entry[0]
+            import_time_clean, proven_safe_names = cached_entry
+            return import_time_clean and not (hook_names - proven_safe_names)
 
-    conftest_tree = _parse_pinned_conftest_module(
-        conftest_path=conftest_path,
-        repo_root=repo_root,
-        github_pr_info=github_pr_info,
-        pr_head_ref=pr_head_ref,
-        is_checkout=is_checkout,
-        local_head_ref=local_head_ref,
-        pinned_file_cache=pinned_file_cache,
-        pinned_file_lock=pinned_file_lock,
-    )
+    if conftest_tree is None:
+        conftest_tree = _parse_pinned_conftest_module(
+            conftest_path=conftest_path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+        )
     if conftest_tree is None:
         return False
     if not conftest_tree.body:
@@ -10803,11 +11903,11 @@ def _is_conftest_symbol_import_time_clean(
             else:
                 intermediate_narrowing_cache[cache_key] = (True, frozenset())
         return True
-    conftest_import_clean, _ = _narrow_intermediate_with_import_safety(
+    conftest_import_clean, affected_hooks = _narrow_intermediate_with_import_safety(
         intermediate_path=conftest_path,
         changed_file=target_file,
         overlapping=overlapping,
-        conftest_imported=set(),
+        conftest_imported=hook_names,
         repo_root=repo_root,
         narrowing_cache=intermediate_narrowing_cache,
         narrowing_cache_lock=intermediate_narrowing_lock,
@@ -10818,7 +11918,7 @@ def _is_conftest_symbol_import_time_clean(
         pinned_file_cache=pinned_file_cache,
         pinned_file_lock=pinned_file_lock,
     )
-    return conftest_import_clean
+    return conftest_import_clean and not affected_hooks
 
 
 def _check_conftest_pathway(
@@ -10845,23 +11945,28 @@ def _check_conftest_pathway(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
 ) -> tuple[bool, list[str]]:
     """Check if a changed file affects a test via conftest or plugin imports.
 
     Inspects every ``conftest.py`` and static ``pytest_plugins`` module in
     ``marked_test.dependencies | marked_test.plugin_dependencies`` to check
-    whether any fixture used (directly or transitively) by ``marked_test`` is
-    affected by ``changed_file`` via opaque imports (honoring
+    whether any fixture used (directly or transitively) by ``marked_test`` or
+    any module-scope ``pytest_*`` hook (including top-level ``def``/``async def``,
+    assigned ``pytest_* = ...`` / ``AnnAssign``, and conditionally defined
+    hooks) is affected by ``changed_file`` via opaque imports (honoring
     ``has_unattributed_changes``, ``has_runtime_docstring_change``, and
     ancestor-package sibling accesses across all opaque deps of the conftest),
     direct symbol imports, or bounded 1-hop and 2-hop transitive intermediate
-    module imports.  Intermediate modules and hop-2 conftest imports are read
-    at the pinned revision (failing closed on missing PR head refs, read
-    errors, or parse errors) and checked for import-time safety via
-    ``_narrow_intermediate_with_import_safety`` so import-time execution of
-    modified or unattributed code flags even fixtureless tests.
+    module imports (plus depth >= 3 safety verification).  Intermediate modules
+    and hop-2 conftest imports are read at the pinned revision (failing closed
+    on missing PR head refs, read errors, or parse errors) and checked for
+    import-time and ``pytest_*`` hook safety via
+    ``_narrow_intermediate_with_import_safety`` so import-time execution or hook
+    references to modified or unattributed code flag even fixtureless tests,
+    while fixtureless tests remain excluded when neither hooks, fixtures, nor
+    import-time code reference the modified symbols.
 
     Args:
         changed_file: The changed file to check.
@@ -10914,8 +12019,11 @@ def _check_conftest_pathway(
         conftest_has_relative_imports: Optional mapping of conftest/plugin paths
             to whether they contain runtime relative imports, or ``None`` if
             read/parse failed.
-        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
-            results across callers sharing the same pinned revision and inputs.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures) across callers sharing the same pinned
+            revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``
             across worker threads.
 
@@ -10940,6 +12048,35 @@ def _check_conftest_pathway(
 
         # Check if conftest opaquely imports the changed file or reaches it via an ancestor package
         opaque_set = conftest_opaque_deps.get(conftest_path, set())
+        conftest_tree_loaded = False
+        cached_conftest_tree: ast.Module | None = None
+        cached_conftest_hook_funcs: set[str] | None = None
+
+        def get_conftest_tree() -> ast.Module | None:
+            nonlocal conftest_tree_loaded, cached_conftest_tree
+            if not conftest_tree_loaded:
+                cached_conftest_tree = _parse_pinned_conftest_module(
+                    conftest_path=conftest_path,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                )
+                conftest_tree_loaded = True
+            return cached_conftest_tree
+
+        def get_conftest_hook_funcs() -> set[str] | None:
+            nonlocal cached_conftest_hook_funcs
+            if cached_conftest_hook_funcs is None:
+                parsed_conftest_tree = get_conftest_tree()
+                if parsed_conftest_tree is None:
+                    return None
+                cached_conftest_hook_funcs = _collect_conftest_hook_names(tree=parsed_conftest_tree)
+            return cached_conftest_hook_funcs
+
         classification = modified_symbols_cache.get(changed_file)
         is_clean_additive_change = (
             classification is not None
@@ -11018,16 +12155,7 @@ def _check_conftest_pathway(
                 else:
                     cached_empty_direct = intermediate_narrowing_cache.get(empty_direct_key)
             if cached_empty_direct is None or not cached_empty_direct[0]:
-                conftest_tree = _parse_pinned_conftest_module(
-                    conftest_path=conftest_path,
-                    repo_root=repo_root,
-                    github_pr_info=github_pr_info,
-                    pr_head_ref=pr_head_ref,
-                    is_checkout=is_checkout,
-                    local_head_ref=local_head_ref,
-                    pinned_file_cache=pinned_file_cache,
-                    pinned_file_lock=pinned_file_lock,
-                )
+                conftest_tree = get_conftest_tree()
                 if conftest_tree is None:
                     matching_deps.append(
                         f"{changed_file.relative_to(repo_root)} "
@@ -11107,11 +12235,12 @@ def _check_conftest_pathway(
                             for fixture_name, fixture in fixtures_dict.items()
                             if fixture.file_path == conftest_path and fixture_name in used_fixtures
                         }
+                        conftest_hook_funcs = _collect_conftest_hook_names(tree=conftest_tree)
                         conftest_import_clean, affected_fixtures = _narrow_intermediate_with_import_safety(
                             intermediate_path=conftest_path,
                             changed_file=changed_file,
                             overlapping=conftest_opaque_overlapping,
-                            conftest_imported=used_conftest_fixture_funcs,
+                            conftest_imported=used_conftest_fixture_funcs | conftest_hook_funcs,
                             repo_root=repo_root,
                             narrowing_cache=intermediate_narrowing_cache,
                             narrowing_cache_lock=intermediate_narrowing_lock,
@@ -11129,11 +12258,19 @@ def _check_conftest_pathway(
                                     f"(import-time opaque via {conftest_path.relative_to(repo_root)})"
                                 )
                             else:
-                                fixtures_str = ", ".join(sorted(affected_fixtures))
-                                matching_deps.append(
-                                    f"{changed_file.relative_to(repo_root)} "
-                                    f"(via fixture {fixtures_str} in {conftest_path.relative_to(repo_root)})"
-                                )
+                                affected_only_fixtures = affected_fixtures - conftest_hook_funcs
+                                if affected_only_fixtures:
+                                    fixtures_str = ", ".join(sorted(affected_only_fixtures))
+                                    matching_deps.append(
+                                        f"{changed_file.relative_to(repo_root)} "
+                                        f"(via fixture {fixtures_str} in {conftest_path.relative_to(repo_root)})"
+                                    )
+                                else:
+                                    hooks_str = ", ".join(sorted(affected_fixtures))
+                                    matching_deps.append(
+                                        f"{changed_file.relative_to(repo_root)} "
+                                        f"(via hook {hooks_str} in {conftest_path.relative_to(repo_root)})"
+                                    )
                             return True, matching_deps
             conftest_resolved = True
 
@@ -11173,7 +12310,8 @@ def _check_conftest_pathway(
                             f"{changed_file.relative_to(repo_root)} (via fixture {fixture_name}: {symbols_str})"
                         )
                         return True, matching_deps
-                if not _is_conftest_symbol_import_time_clean(
+                direct_hook_funcs = get_conftest_hook_funcs()
+                if direct_hook_funcs is None or not _is_conftest_symbol_import_time_clean(
                     conftest_path=conftest_path,
                     target_file=changed_file,
                     overlapping=symbols_to_check,
@@ -11186,6 +12324,7 @@ def _check_conftest_pathway(
                     local_head_ref=local_head_ref,
                     pinned_file_cache=pinned_file_cache,
                     pinned_file_lock=pinned_file_lock,
+                    conftest_hook_funcs=direct_hook_funcs,
                 ):
                     matching_deps.append(
                         f"{changed_file.relative_to(repo_root)} (import-time via {conftest_path.relative_to(repo_root)})"
@@ -11241,6 +12380,7 @@ def _check_conftest_pathway(
                 ancestor_access_lock=ancestor_access_lock,
                 depth3_path_cache=depth3_path_cache,
                 depth3_path_lock=depth3_path_lock,
+                resolve_safe_depth3_path=True,
             )
             if hop2_result.fail_closed:
                 matching_deps.append(
@@ -11265,11 +12405,18 @@ def _check_conftest_pathway(
                                 f"{intermediate_path.relative_to(repo_root)} -> fixture {fixture_name}: {symbols_str})"
                             )
                             return True, matching_deps
-                    conftest_import_clean, _ = _narrow_intermediate_with_import_safety(
+                    hop2_hook_funcs = get_conftest_hook_funcs()
+                    if hop2_hook_funcs is None:
+                        matching_deps.append(
+                            f"{changed_file.relative_to(repo_root)} (import-time hop-2 via "
+                            f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                        )
+                        return True, matching_deps
+                    conftest_import_clean, affected_hop2_hooks = _narrow_intermediate_with_import_safety(
                         intermediate_path=conftest_path,
                         changed_file=intermediate_path,
                         overlapping=set(hop2_result.affected_caller_symbols),
-                        conftest_imported=set(),
+                        conftest_imported=hop2_hook_funcs,
                         repo_root=repo_root,
                         narrowing_cache=intermediate_narrowing_cache,
                         narrowing_cache_lock=intermediate_narrowing_lock,
@@ -11280,7 +12427,7 @@ def _check_conftest_pathway(
                         pinned_file_cache=pinned_file_cache,
                         pinned_file_lock=pinned_file_lock,
                     )
-                    if not conftest_import_clean:
+                    if not conftest_import_clean or affected_hop2_hooks:
                         matching_deps.append(
                             f"{changed_file.relative_to(repo_root)} (import-time hop-2 via "
                             f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
@@ -11436,25 +12583,28 @@ def _check_conftest_pathway(
                 )
                 return True, matching_deps
 
-            if symbols_to_check and not _is_conftest_symbol_import_time_clean(
-                conftest_path=conftest_path,
-                target_file=intermediate_path,
-                overlapping=symbols_to_check,
-                repo_root=repo_root,
-                intermediate_narrowing_cache=intermediate_narrowing_cache,
-                intermediate_narrowing_lock=intermediate_narrowing_lock,
-                github_pr_info=github_pr_info,
-                pr_head_ref=pr_head_ref,
-                is_checkout=is_checkout,
-                local_head_ref=local_head_ref,
-                pinned_file_cache=pinned_file_cache,
-                pinned_file_lock=pinned_file_lock,
-            ):
-                matching_deps.append(
-                    f"{changed_file.relative_to(repo_root)} (import-time transitive via "
-                    f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
-                )
-                return True, matching_deps
+            if symbols_to_check:
+                hop1_hook_funcs = get_conftest_hook_funcs()
+                if hop1_hook_funcs is None or not _is_conftest_symbol_import_time_clean(
+                    conftest_path=conftest_path,
+                    target_file=intermediate_path,
+                    overlapping=symbols_to_check,
+                    repo_root=repo_root,
+                    intermediate_narrowing_cache=intermediate_narrowing_cache,
+                    intermediate_narrowing_lock=intermediate_narrowing_lock,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                    conftest_hook_funcs=hop1_hook_funcs,
+                ):
+                    matching_deps.append(
+                        f"{changed_file.relative_to(repo_root)} (import-time transitive via "
+                        f"{conftest_path.relative_to(repo_root)} -> {intermediate_path.relative_to(repo_root)})"
+                    )
+                    return True, matching_deps
 
             conftest_resolved = True
 
@@ -11578,6 +12728,7 @@ def _check_conftest_pathway(
                 ancestor_access_lock=ancestor_access_lock,
                 depth3_path_cache=depth3_path_cache,
                 depth3_path_lock=depth3_path_lock,
+                resolve_safe_depth3_path=True,
             )
             if opaque_hop2_result.fail_closed:
                 matching_deps.append(
@@ -11594,21 +12745,25 @@ def _check_conftest_pathway(
                     )
                     conftest_import_clean = False
                     if not uses_conftest_fixture:
-                        conftest_import_clean, _ = _narrow_intermediate_with_import_safety(
-                            intermediate_path=conftest_path,
-                            changed_file=opaque_intermediate,
-                            overlapping=set(opaque_hop2_result.affected_caller_symbols),
-                            conftest_imported=set(),
-                            repo_root=repo_root,
-                            narrowing_cache=intermediate_narrowing_cache,
-                            narrowing_cache_lock=intermediate_narrowing_lock,
-                            github_pr_info=github_pr_info,
-                            pr_head_ref=pr_head_ref,
-                            is_checkout=is_checkout,
-                            local_head_ref=local_head_ref,
-                            pinned_file_cache=pinned_file_cache,
-                            pinned_file_lock=pinned_file_lock,
-                        )
+                        opaque_hop2_hook_funcs = get_conftest_hook_funcs()
+                        if opaque_hop2_hook_funcs is not None:
+                            conftest_import_clean, affected_opaque_hop2_hooks = _narrow_intermediate_with_import_safety(
+                                intermediate_path=conftest_path,
+                                changed_file=opaque_intermediate,
+                                overlapping=set(opaque_hop2_result.affected_caller_symbols),
+                                conftest_imported=opaque_hop2_hook_funcs,
+                                repo_root=repo_root,
+                                narrowing_cache=intermediate_narrowing_cache,
+                                narrowing_cache_lock=intermediate_narrowing_lock,
+                                github_pr_info=github_pr_info,
+                                pr_head_ref=pr_head_ref,
+                                is_checkout=is_checkout,
+                                local_head_ref=local_head_ref,
+                                pinned_file_cache=pinned_file_cache,
+                                pinned_file_lock=pinned_file_lock,
+                            )
+                            if affected_opaque_hop2_hooks:
+                                conftest_import_clean = False
                     if uses_conftest_fixture or not conftest_import_clean:
                         matching_deps.append(
                             f"{changed_file.relative_to(repo_root)} (opaque hop-2 transitive via "
@@ -11732,21 +12887,25 @@ def _check_conftest_pathway(
                 )
                 conftest_import_clean = False
                 if not uses_conftest_fixture:
-                    conftest_import_clean, _ = _narrow_intermediate_with_import_safety(
-                        intermediate_path=conftest_path,
-                        changed_file=opaque_intermediate,
-                        overlapping=affected_in_conftest,
-                        conftest_imported=set(),
-                        repo_root=repo_root,
-                        narrowing_cache=intermediate_narrowing_cache,
-                        narrowing_cache_lock=intermediate_narrowing_lock,
-                        github_pr_info=github_pr_info,
-                        pr_head_ref=pr_head_ref,
-                        is_checkout=is_checkout,
-                        local_head_ref=local_head_ref,
-                        pinned_file_cache=pinned_file_cache,
-                        pinned_file_lock=pinned_file_lock,
-                    )
+                    opaque_bare_hook_funcs = get_conftest_hook_funcs()
+                    if opaque_bare_hook_funcs is not None:
+                        conftest_import_clean, affected_opaque_bare_hooks = _narrow_intermediate_with_import_safety(
+                            intermediate_path=conftest_path,
+                            changed_file=opaque_intermediate,
+                            overlapping=affected_in_conftest,
+                            conftest_imported=opaque_bare_hook_funcs,
+                            repo_root=repo_root,
+                            narrowing_cache=intermediate_narrowing_cache,
+                            narrowing_cache_lock=intermediate_narrowing_lock,
+                            github_pr_info=github_pr_info,
+                            pr_head_ref=pr_head_ref,
+                            is_checkout=is_checkout,
+                            local_head_ref=local_head_ref,
+                            pinned_file_cache=pinned_file_cache,
+                            pinned_file_lock=pinned_file_lock,
+                        )
+                        if affected_opaque_bare_hooks:
+                            conftest_import_clean = False
                 if uses_conftest_fixture or not conftest_import_clean:
                     matching_deps.append(
                         f"{changed_file.relative_to(repo_root)} (opaque transitive via "
@@ -11913,22 +13072,25 @@ def _check_conftest_pathway(
                                 if not import_time_clean:
                                     has_import_time_risk = True
                                 elif affected_in_conftest:
-                                    conftest_import_clean, _ = _narrow_intermediate_with_import_safety(
-                                        intermediate_path=conftest_path,
-                                        changed_file=opaque_intermediate,
-                                        overlapping=affected_in_conftest,
-                                        conftest_imported=set(),
-                                        repo_root=repo_root,
-                                        narrowing_cache=intermediate_narrowing_cache,
-                                        narrowing_cache_lock=intermediate_narrowing_lock,
-                                        github_pr_info=github_pr_info,
-                                        pr_head_ref=pr_head_ref,
-                                        is_checkout=is_checkout,
-                                        local_head_ref=local_head_ref,
-                                        pinned_file_cache=pinned_file_cache,
-                                        pinned_file_lock=pinned_file_lock,
+                                    opaque_sym_hook_funcs = _collect_conftest_hook_names(tree=conftest_tree)
+                                    conftest_import_clean, affected_opaque_sym_hooks = (
+                                        _narrow_intermediate_with_import_safety(
+                                            intermediate_path=conftest_path,
+                                            changed_file=opaque_intermediate,
+                                            overlapping=affected_in_conftest,
+                                            conftest_imported=opaque_sym_hook_funcs,
+                                            repo_root=repo_root,
+                                            narrowing_cache=intermediate_narrowing_cache,
+                                            narrowing_cache_lock=intermediate_narrowing_lock,
+                                            github_pr_info=github_pr_info,
+                                            pr_head_ref=pr_head_ref,
+                                            is_checkout=is_checkout,
+                                            local_head_ref=local_head_ref,
+                                            pinned_file_cache=pinned_file_cache,
+                                            pinned_file_lock=pinned_file_lock,
+                                        )
                                     )
-                                    has_import_time_risk = not conftest_import_clean
+                                    has_import_time_risk = not conftest_import_clean or bool(affected_opaque_sym_hooks)
             if (
                 uses_conftest_fixture
                 or has_import_time_risk
@@ -12126,6 +13288,386 @@ def _has_unsafe_transitive_ancestor_access(
     return False, []
 
 
+def _compute_reachable_import_closure(
+    seed_path: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
+    file_imports_lock: threading.Lock | None = None,
+) -> frozenset[Path] | None:
+    """Compute the full transitive Python import closure starting from ``seed_path``.
+
+    Walks all reachable ``.py`` modules once via cycle-safe BFS using
+    ``_extract_file_imports``.  Returns ``None`` (fail-closed) if any visited
+    Python module cannot be read or parsed.
+
+    Args:
+        seed_path: Initial Python module path to expand.
+        repo_root: Repository root path for module resolution.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache for pinned file reads.
+        pinned_file_lock: Optional lock synchronizing ``pinned_file_cache``.
+        file_imports_cache: Optional per-run cache for extracted file imports.
+        file_imports_lock: Optional lock synchronizing ``file_imports_cache``.
+
+    Returns:
+        Frozenset of all module paths transitively imported by ``seed_path``,
+        or ``None`` if any visited module fails to read or parse.
+    """
+    visited: set[Path] = set()
+    reachable: set[Path] = set()
+    frontier: deque[Path] = deque([seed_path])
+    while frontier:
+        module_path = frontier.popleft()
+        if module_path in visited or module_path.suffix != ".py":
+            continue
+        visited.add(module_path)
+        extracted = _extract_file_imports(
+            file_path=module_path,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+            file_imports_cache=file_imports_cache,
+            file_imports_lock=file_imports_lock,
+        )
+        if extracted is None:
+            return None
+        module_syms, module_opaque = extracted
+        direct_deps = set(module_syms.keys()) | module_opaque
+        reachable.update(direct_deps)
+        for next_dep in direct_deps:
+            if next_dep not in visited and next_dep.suffix == ".py":
+                frontier.append(next_dep)
+    return frozenset(reachable)
+
+
+def _is_target_reachable_from_seeds(
+    seed_paths: set[Path],
+    target_file: Path,
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
+    file_imports_lock: threading.Lock | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
+) -> bool:
+    """Return whether ``target_file`` is transitively reachable from any module in ``seed_paths``.
+
+    Memoizes each seed module's full reachable import closure in
+    ``depth3_path_cache`` keyed by ``("deep_closure", repo_root, seed_path, ref_key)``
+    (protected by ``depth3_path_lock`` when provided) so each unique seed runs
+    BFS once and subsequent queries across all targets and tests run in O(1).
+
+    Args:
+        seed_paths: Initial Python module paths to search from.
+        target_file: Target changed Python module path.
+        repo_root: Repository root path for module resolution.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache for pinned file reads.
+        pinned_file_lock: Optional lock synchronizing ``pinned_file_cache``.
+        file_imports_cache: Optional per-run cache for extracted file imports.
+        file_imports_lock: Optional lock synchronizing ``file_imports_cache``.
+        depth3_path_cache: Optional per-run cache shared across worker threads.
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
+
+    Returns:
+        ``True`` if ``target_file`` is reachable via imports from at least one
+        module in ``seed_paths`` (or if a visited module fails to read/parse in
+        a pinned revision); ``False`` otherwise.
+    """
+    if not seed_paths or target_file.suffix != ".py":
+        return False
+    ref_key = _pinned_read_cache_key(
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+    )
+    is_unpinned_disk_mode = github_pr_info is None and local_head_ref is None
+    for seed_path in sorted(seed_paths):
+        if seed_path == target_file:
+            return True
+        if seed_path.suffix != ".py":
+            continue
+        if is_unpinned_disk_mode and not seed_path.is_file():
+            continue
+        cache_key: tuple[Any, ...] | None = (
+            ("deep_closure", repo_root, seed_path, ref_key)
+            if depth3_path_cache is not None and ref_key is not None
+            else None
+        )
+        if cache_key is not None and depth3_path_cache is not None:
+            cache_hit = False
+            cached_closure: bool | frozenset[Path] | None = None
+            if depth3_path_lock is not None:
+                with depth3_path_lock:
+                    if cache_key in depth3_path_cache:
+                        cache_hit = True
+                        cached_closure = depth3_path_cache[cache_key]
+            elif cache_key in depth3_path_cache:
+                cache_hit = True
+                cached_closure = depth3_path_cache[cache_key]
+            if cache_hit:
+                if cached_closure is None:
+                    return True
+                if isinstance(cached_closure, frozenset) and target_file in cached_closure:
+                    return True
+                continue
+            closure = _compute_reachable_import_closure(
+                seed_path=seed_path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+                file_imports_cache=file_imports_cache,
+                file_imports_lock=file_imports_lock,
+            )
+            if depth3_path_lock is not None:
+                with depth3_path_lock:
+                    depth3_path_cache[cache_key] = closure
+            else:
+                depth3_path_cache[cache_key] = closure
+            if closure is None or target_file in closure:
+                return True
+            continue
+        if _is_file_reachable_via_imports(
+            start_paths={seed_path},
+            target_file=target_file,
+            max_depth=None,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+            file_imports_cache=file_imports_cache,
+            file_imports_lock=file_imports_lock,
+        ):
+            return True
+    return False
+
+
+def _has_deep_additive_risk_from_seeds(
+    seed_paths: set[Path],
+    changed_file: Path,
+    new_symbols: set[str],
+    repo_root: Path,
+    github_pr_info: dict[str, Any] | None = None,
+    pr_head_ref: str | None = None,
+    is_checkout: bool = False,
+    local_head_ref: str | None = None,
+    pinned_file_cache: dict[tuple[str, Path], tuple[str | None, bool]] | None = None,
+    pinned_file_lock: threading.Lock | None = None,
+    file_imports_cache: dict[tuple[Path, str], tuple[dict[Path, set[str]], set[Path]] | None] | None = None,
+    file_imports_lock: threading.Lock | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
+    depth3_path_lock: threading.Lock | None = None,
+) -> bool:
+    """Return whether any module reachable from ``seed_paths`` has additive risk on ``changed_file``.
+
+    Reuses cached per-seed reachable import closures in ``depth3_path_cache``
+    and cached file imports in ``file_imports_cache`` to check whether any
+    reachable module star-imports ``changed_file`` (``from <changed_file>
+    import *``) or, when ``changed_file`` is a package ``__init__.py``, imports
+    a submodule matching ``new_symbols`` from that package.  Memoizes per-seed
+    and per-module boolean results in ``depth3_path_cache`` and fails closed
+    (returns ``True``) when a reachable module cannot be read or parsed.
+
+    Args:
+        seed_paths: Initial Python module paths to inspect.
+        changed_file: Target changed Python module path.
+        new_symbols: Newly added top-level symbol names in ``changed_file``.
+        repo_root: Repository root path for module resolution.
+        github_pr_info: Optional GitHub PR info for API-based pinned reads.
+        pr_head_ref: Optional pinned PR head commit SHA.
+        is_checkout: Whether running in verified ``--checkout`` mode.
+        local_head_ref: Optional pinned local commit SHA.
+        pinned_file_cache: Optional per-run cache for pinned file reads.
+        pinned_file_lock: Optional lock synchronizing ``pinned_file_cache``.
+        file_imports_cache: Optional per-run cache for extracted file imports.
+        file_imports_lock: Optional lock synchronizing ``file_imports_cache``.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures).
+        depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
+
+    Returns:
+        ``True`` if any reachable module star-imports ``changed_file``, imports
+        a package submodule shadowed by ``new_symbols``, or fails to read/parse;
+        ``False`` otherwise.
+    """
+    if not seed_paths or not new_symbols or changed_file.suffix != ".py":
+        return False
+    ref_key = _pinned_read_cache_key(
+        github_pr_info=github_pr_info,
+        pr_head_ref=pr_head_ref,
+        is_checkout=is_checkout,
+        local_head_ref=local_head_ref,
+    )
+    if ref_key is None:
+        return True
+
+    is_package_init = changed_file.name == "__init__.py"
+    submod_key: frozenset[str] = frozenset(new_symbols) if is_package_init else frozenset()
+    is_unpinned_disk_mode = github_pr_info is None and local_head_ref is None
+
+    def cache_get(key: tuple[Any, ...]) -> tuple[bool, bool | frozenset[Path] | None]:
+        if depth3_path_cache is None:
+            return False, None
+        if depth3_path_lock is not None:
+            with depth3_path_lock:
+                if key in depth3_path_cache:
+                    return True, depth3_path_cache[key]
+            return False, None
+        if key in depth3_path_cache:
+            return True, depth3_path_cache[key]
+        return False, None
+
+    def cache_set(key: tuple[Any, ...], value: bool | frozenset[Path] | None) -> None:
+        if depth3_path_cache is None:
+            return
+        if depth3_path_lock is not None:
+            with depth3_path_lock:
+                depth3_path_cache[key] = value
+        else:
+            depth3_path_cache[key] = value
+
+    for seed_path in sorted(seed_paths):
+        if seed_path == changed_file or seed_path.suffix != ".py":
+            continue
+        if is_unpinned_disk_mode and not seed_path.is_file():
+            continue
+
+        risk_cache_key = ("deep_additive_risk", repo_root, seed_path, changed_file, submod_key, ref_key)
+        hit, cached_risk = cache_get(key=risk_cache_key)
+        if hit and isinstance(cached_risk, bool):
+            if cached_risk:
+                return True
+            continue
+
+        closure_cache_key = ("deep_closure", repo_root, seed_path, ref_key)
+        closure_hit, cached_closure = cache_get(key=closure_cache_key)
+        if closure_hit:
+            closure = cached_closure if isinstance(cached_closure, frozenset) else None
+        else:
+            closure = _compute_reachable_import_closure(
+                seed_path=seed_path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+                file_imports_cache=file_imports_cache,
+                file_imports_lock=file_imports_lock,
+            )
+            cache_set(key=closure_cache_key, value=closure)
+
+        if closure is None:
+            cache_set(key=risk_cache_key, value=True)
+            return True
+        if changed_file not in closure:
+            cache_set(key=risk_cache_key, value=False)
+            continue
+
+        seed_has_risk = False
+        for mod_path in sorted(({seed_path} | closure) - {changed_file}):
+            if mod_path.suffix != ".py":
+                continue
+            extracted = _extract_file_imports(
+                file_path=mod_path,
+                repo_root=repo_root,
+                github_pr_info=github_pr_info,
+                pr_head_ref=pr_head_ref,
+                is_checkout=is_checkout,
+                local_head_ref=local_head_ref,
+                pinned_file_cache=pinned_file_cache,
+                pinned_file_lock=pinned_file_lock,
+                file_imports_cache=file_imports_cache,
+                file_imports_lock=file_imports_lock,
+            )
+            if extracted is None:
+                seed_has_risk = True
+                break
+            _, mod_opaque = extracted
+            if changed_file not in mod_opaque:
+                continue
+
+            mod_risk_key = ("mod_additive_risk", repo_root, mod_path, changed_file, submod_key, ref_key)
+            mod_hit, cached_mod_risk = cache_get(key=mod_risk_key)
+            if mod_hit and isinstance(cached_mod_risk, bool):
+                mod_has_risk = cached_mod_risk
+            else:
+                source = _read_intermediate_source(
+                    file_path=mod_path,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                )
+                if source is None:
+                    mod_has_risk = True
+                else:
+                    try:
+                        tree = ast.parse(source=source, filename=str(mod_path))
+                    except SyntaxError as exc:
+                        logger.info(
+                            msg="Error parsing file for deep additive-risk check",
+                            extra={"file": str(mod_path), "error": str(exc)},
+                        )
+                        mod_has_risk = True
+                    else:
+                        visitor = ImportVisitor()
+                        visitor.visit(node=tree)
+                        mod_star_imports, mod_pkg_submodules = _resolve_visitor_opaque_import_details(
+                            visitor=visitor,
+                            repo_root=repo_root,
+                        )
+                        mod_has_risk = changed_file in mod_star_imports or (
+                            is_package_init and bool(new_symbols & mod_pkg_submodules.get(changed_file, set()))
+                        )
+                cache_set(key=mod_risk_key, value=mod_has_risk)
+
+            if mod_has_risk:
+                seed_has_risk = True
+                break
+
+        cache_set(key=risk_cache_key, value=seed_has_risk)
+        if seed_has_risk:
+            return True
+
+    return False
+
+
 def _check_test_transitive_pathway(
     changed_file: Path,
     marked_test: MarkedTest,
@@ -12145,8 +13687,9 @@ def _check_test_transitive_pathway(
     bare_module_access_lock: threading.Lock | None = None,
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
+    require_shallow_path: bool = True,
 ) -> tuple[bool, list[str]]:
     """Narrow a test's transitive Python-import dependency on ``changed_file`` across up to 2 hops.
 
@@ -12194,9 +13737,16 @@ def _check_test_transitive_pathway(
         ancestor_access_cache: Optional per-run cache mapping
             ``(caller_path, changed_file, ref_key)`` to the unsafe-ancestor result.
         ancestor_access_lock: Optional lock synchronizing ``ancestor_access_cache``.
-        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
-            results across callers sharing the same pinned revision and inputs.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures) across callers sharing the same pinned
+            revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
+        require_shallow_path: When ``True`` (default), fail closed if no direct
+            or hop-2 intermediate accounts for ``changed_file``.  Set to
+            ``False`` when entered solely via depth >= 3 reachability so safe
+            deep routes are not spuriously flagged.
 
     Returns:
         Tuple ``(is_affected, matching_deps)`` for the test's own transitive
@@ -12423,7 +13973,7 @@ def _check_test_transitive_pathway(
             symbols_str = ", ".join(sorted(affected_symbols))
             return True, [f"{formatted_changed} (via {intermediate_path.relative_to(repo_root)}: {symbols_str})"]
 
-    if not found_resolved_path:
+    if not found_resolved_path and require_shallow_path:
         # No direct or hop-2 intermediate accounted for changed_file — fail closed.
         return True, [formatted_changed]
 
@@ -12454,8 +14004,10 @@ def _check_transitive_and_conftest_fallback(
     ancestor_access_cache: dict[tuple[Path, Path, str], bool] | None = None,
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
+    deep_test_reachable: bool | None = None,
+    deep_conftest_reachable: bool | None = None,
 ) -> tuple[bool, list[str]]:
     """Run test-file transitive narrowing followed by conftest/plugin fallback when applicable.
 
@@ -12506,9 +14058,18 @@ def _check_transitive_and_conftest_fallback(
         conftest_has_relative_imports: Optional mapping of conftest/plugin paths
             to whether they contain runtime relative imports, or ``None`` if
             read/parse failed.
-        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
-            results across callers sharing the same pinned revision and inputs.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures) across callers sharing the same pinned
+            revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``.
+        deep_test_reachable: Optional precomputed flag indicating whether
+            ``changed_file`` is reachable beyond depth 2 from the test's direct
+            imports.
+        deep_conftest_reachable: Optional precomputed flag indicating whether
+            ``changed_file`` is reachable beyond depth 2 from the test's
+            in-scope ``conftest.py``/plugin modules.
 
     Returns:
         Tuple ``(is_affected, matching_deps)`` from the transitive or conftest
@@ -12526,7 +14087,30 @@ def _check_transitive_and_conftest_fallback(
         else frozenset()
     )
 
-    if changed_file in marked_test.transitive_test_file_dependencies and classification.modified_symbols:
+    in_shallow_test_transitive = changed_file in marked_test.transitive_test_file_dependencies
+    if deep_test_reachable is None and not in_shallow_test_transitive and has_modified_symbols:
+        direct_test_seeds = {
+            dep_path
+            for dep_path in (set(marked_test.symbol_imports.keys()) | set(marked_test.direct_opaque_imports))
+            if dep_path != changed_file and dep_path != marked_test.file_path and dep_path.suffix == ".py"
+        }
+        deep_test_reachable = _is_target_reachable_from_seeds(
+            seed_paths=direct_test_seeds,
+            target_file=changed_file,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+            file_imports_cache=file_imports_cache,
+            file_imports_lock=file_imports_lock,
+            depth3_path_cache=depth3_path_cache,
+            depth3_path_lock=depth3_path_lock,
+        )
+
+    if (in_shallow_test_transitive or bool(deep_test_reachable)) and classification.modified_symbols:
         transitive_affected, transitive_deps = _check_test_transitive_pathway(
             changed_file=changed_file,
             marked_test=marked_test,
@@ -12548,6 +14132,7 @@ def _check_transitive_and_conftest_fallback(
             ancestor_access_lock=ancestor_access_lock,
             depth3_path_cache=depth3_path_cache,
             depth3_path_lock=depth3_path_lock,
+            require_shallow_path=in_shallow_test_transitive,
         )
         if transitive_affected:
             return True, transitive_deps
@@ -12578,6 +14163,34 @@ def _check_transitive_and_conftest_fallback(
                 return True, ancestor_deps
 
     in_conftest_closure = changed_file in marked_test.conftest_dependencies
+    if deep_conftest_reachable is None and not in_conftest_closure and has_modified_symbols:
+        conftest_seeds = {
+            dep_path
+            for dep_path in (marked_test.dependencies | marked_test.plugin_dependencies)
+            if dep_path != changed_file
+            and dep_path.suffix == ".py"
+            and (
+                dep_path.name == "conftest.py"
+                or dep_path in marked_test.plugin_dependencies
+                or dep_path in conftest_symbol_imports
+                or dep_path in conftest_opaque_deps
+            )
+        }
+        deep_conftest_reachable = _is_target_reachable_from_seeds(
+            seed_paths=conftest_seeds,
+            target_file=changed_file,
+            repo_root=repo_root,
+            github_pr_info=github_pr_info,
+            pr_head_ref=pr_head_ref,
+            is_checkout=is_checkout,
+            local_head_ref=local_head_ref,
+            pinned_file_cache=pinned_file_cache,
+            pinned_file_lock=pinned_file_lock,
+            file_imports_cache=file_imports_cache,
+            file_imports_lock=file_imports_lock,
+            depth3_path_cache=depth3_path_cache,
+            depth3_path_lock=depth3_path_lock,
+        )
     has_conftest_ancestor_or_relative_risk = has_modified_symbols and (
         bool(ancestor_inits & marked_test.conftest_dependencies)
         or any(
@@ -12591,7 +14204,12 @@ def _check_transitive_and_conftest_fallback(
             )
         )
     )
-    if in_conftest_closure or not marked_test.conftest_dependencies or has_conftest_ancestor_or_relative_risk:
+    if (
+        in_conftest_closure
+        or not marked_test.conftest_dependencies
+        or has_conftest_ancestor_or_relative_risk
+        or bool(deep_conftest_reachable)
+    ):
         return _check_conftest_pathway(
             changed_file=changed_file,
             marked_test=marked_test,
@@ -12602,7 +14220,7 @@ def _check_transitive_and_conftest_fallback(
             repo_root=repo_root,
             intermediate_narrowing_cache=intermediate_narrowing_cache,
             intermediate_narrowing_lock=intermediate_narrowing_lock,
-            fallback_if_unresolved=in_conftest_closure,
+            fallback_if_unresolved=in_conftest_closure or bool(deep_conftest_reachable),
             github_pr_info=github_pr_info,
             pr_head_ref=pr_head_ref,
             is_checkout=is_checkout,
@@ -12671,7 +14289,7 @@ def _check_test_impact(
     ancestor_access_lock: threading.Lock | None = None,
     conftest_has_relative_imports: dict[Path, bool | None] | None = None,
     pr_previous_filenames: dict[str, str] | None = None,
-    depth3_path_cache: dict[tuple[Any, ...], bool] | None = None,
+    depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
@@ -12690,9 +14308,13 @@ def _check_test_impact(
     ``<alias>.<attr>`` reads) import information, delegating via
     ``_check_transitive_and_conftest_fallback`` so test-file transitive
     narrowing and conftest/plugin pathway checks stay strictly separated via
-    ``marked_test.conftest_dependencies``.  Falls back to file-level
-    dependency tracking when symbol-level data is unavailable (opaque imports,
-    diff failures, or module-level changes).
+    ``marked_test.conftest_dependencies``.  For changed Python files outside
+    the shallow 2-hop closure, checks deep transitive reachability from both
+    test imports and in-scope ``conftest.py``/plugin seeds using cached
+    per-seed closures in ``depth3_path_cache`` (skipping clean additive-only
+    changes with no star-import or package-submodule shadowing risk).  Falls
+    back to file-level dependency tracking when symbol-level data is
+    unavailable (opaque imports, diff failures, or module-level changes).
 
     Args:
         node_id: Test node ID.
@@ -12716,7 +14338,9 @@ def _check_test_impact(
         pr_diffs_cache: Optional pre-fetched mapping of relative file paths
             to their unified diff content.
         pr_file_statuses: Optional mapping of relative file paths to their
-            GitHub file status strings.
+            file status strings (populated from GitHub in PR mode and from
+            ``git diff --find-renames --name-status`` for changed test files
+            in local mode).
         is_checkout: Whether the analyzer is running in checkout mode; passed
             through for diff retrieval and diagnostic logging.
         pr_head_ref: Optional PR head commit SHA used in PR mode (including
@@ -12764,8 +14388,11 @@ def _check_test_impact(
             to their previous repository paths, used to detect cross-directory
             test-file renames (and fail closed when a renamed test file has no
             recorded previous path).
-        depth3_path_cache: Optional per-run cache memoizing depth >= 3 safety
-            results across callers sharing the same pinned revision and inputs.
+        depth3_path_cache: Optional per-run cache storing both hop-2 depth >= 3
+            safety (and deep additive-risk) booleans and per-seed reachable
+            import closures (``frozenset[Path] | None``, where ``None`` marks
+            fail-closed closures) across callers sharing the same pinned
+            revision and inputs.
         depth3_path_lock: Optional lock synchronizing ``depth3_path_cache``
             across worker threads.
 
@@ -12879,6 +14506,30 @@ def _check_test_impact(
                         f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
                         f"(test modified: {symbols_str})"
                     )
+            elif test_symbols_to_check & classification.new_symbols and (
+                not pr_file_statuses or pr_file_statuses.get(rel_test_path) == "added"
+            ):
+                changed_parent_resolved = changed_file.parent.resolve()
+                for other_changed in changed_set:
+                    if other_changed == changed_file or not _is_test_module_path(file_path=other_changed):
+                        continue
+                    if other_changed.parent.resolve() == changed_parent_resolved:
+                        continue
+                    other_rel_path = _format_repo_relative_path(file_path=other_changed, repo_root=repo_root)
+                    is_deleted_other = not other_changed.exists() or (
+                        pr_file_statuses is not None and pr_file_statuses.get(other_rel_path) == "removed"
+                    )
+                    if not is_deleted_other:
+                        continue
+                    other_classification = modified_symbols_cache.get(other_changed)
+                    if (
+                        other_changed.name == changed_file.name
+                        or other_classification is None
+                        or bool(test_symbols_to_check & other_classification.modified_symbols)
+                    ):
+                        test_affected = True
+                        matching_deps.append(f"{rel_test_path} (test file moved across directories)")
+                        break
             # else: test's own symbols are not in modified_symbols (only other
             # functions changed in the same file) — don't flag this test
             continue
@@ -13062,13 +14713,149 @@ def _check_test_impact(
 
         # Symbol-level dependency check for non-conftest files (including
         # non-conftest.py static pytest_plugins modules imported via Python imports)
-        if (
+        in_shallow_closure = (
             changed_file in marked_test.dependencies
             or changed_file in marked_test.test_file_dependencies
             or changed_file in marked_test.transitive_test_file_dependencies
             or changed_file in marked_test.conftest_dependencies
             or changed_file in marked_test.direct_opaque_imports
-        ):
+        )
+        if not in_shallow_closure and changed_file.suffix == ".py":
+            deep_classification = modified_symbols_cache.get(changed_file)
+            is_deep_no_op = (
+                deep_classification is not None
+                and not deep_classification.has_runtime_docstring_change
+                and not deep_classification.has_unattributed_changes
+                and not deep_classification.modified_symbols
+                and not deep_classification.new_symbols
+            )
+            if not is_deep_no_op:
+                direct_test_seeds = {
+                    dep_path
+                    for dep_path in (set(marked_test.symbol_imports.keys()) | set(marked_test.direct_opaque_imports))
+                    if dep_path != marked_test.file_path and dep_path != changed_file and dep_path.suffix == ".py"
+                }
+                conftest_seeds = {
+                    dep_path
+                    for dep_path in (marked_test.dependencies | marked_test.plugin_dependencies)
+                    if dep_path != changed_file
+                    and dep_path.suffix == ".py"
+                    and (
+                        dep_path.name == "conftest.py"
+                        or dep_path in marked_test.plugin_dependencies
+                        or dep_path in conftest_symbol_imports
+                        or dep_path in conftest_opaque_deps
+                    )
+                }
+                deep_test_reachable = _is_target_reachable_from_seeds(
+                    seed_paths=direct_test_seeds,
+                    target_file=changed_file,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                    file_imports_cache=file_imports_cache,
+                    file_imports_lock=file_imports_lock,
+                    depth3_path_cache=depth3_path_cache,
+                    depth3_path_lock=depth3_path_lock,
+                )
+                deep_conftest_reachable = _is_target_reachable_from_seeds(
+                    seed_paths=conftest_seeds,
+                    target_file=changed_file,
+                    repo_root=repo_root,
+                    github_pr_info=github_pr_info,
+                    pr_head_ref=pr_head_ref,
+                    is_checkout=is_checkout,
+                    local_head_ref=local_head_ref,
+                    pinned_file_cache=pinned_file_cache,
+                    pinned_file_lock=pinned_file_lock,
+                    file_imports_cache=file_imports_cache,
+                    file_imports_lock=file_imports_lock,
+                    depth3_path_cache=depth3_path_cache,
+                    depth3_path_lock=depth3_path_lock,
+                )
+                if deep_test_reachable or deep_conftest_reachable:
+                    if (
+                        deep_classification is None
+                        or deep_classification.has_unattributed_changes
+                        or deep_classification.has_runtime_docstring_change
+                    ):
+                        test_affected = True
+                        matching_deps.append(
+                            f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                            "(deep transitive import)"
+                        )
+                    else:
+                        reachable_seeds: set[Path] = set()
+                        if deep_test_reachable:
+                            reachable_seeds.update(direct_test_seeds)
+                        if deep_conftest_reachable:
+                            reachable_seeds.update(conftest_seeds)
+                        has_deep_additive_risk = bool(deep_classification.new_symbols) and (
+                            changed_file in all_star_imports
+                            or bool(deep_classification.new_symbols & combined_package_submodules)
+                            or _has_deep_additive_risk_from_seeds(
+                                seed_paths=reachable_seeds,
+                                changed_file=changed_file,
+                                new_symbols=deep_classification.new_symbols,
+                                repo_root=repo_root,
+                                github_pr_info=github_pr_info,
+                                pr_head_ref=pr_head_ref,
+                                is_checkout=is_checkout,
+                                local_head_ref=local_head_ref,
+                                pinned_file_cache=pinned_file_cache,
+                                pinned_file_lock=pinned_file_lock,
+                                file_imports_cache=file_imports_cache,
+                                file_imports_lock=file_imports_lock,
+                                depth3_path_cache=depth3_path_cache,
+                                depth3_path_lock=depth3_path_lock,
+                            )
+                        )
+                        if has_deep_additive_risk:
+                            test_affected = True
+                            matching_deps.append(
+                                f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                                "(deep transitive import)"
+                            )
+                        elif deep_classification.modified_symbols:
+                            is_affected, deps = _check_transitive_and_conftest_fallback(
+                                changed_file=changed_file,
+                                marked_test=marked_test,
+                                classification=deep_classification,
+                                conftest_symbol_imports=conftest_symbol_imports,
+                                conftest_opaque_deps=conftest_opaque_deps,
+                                modified_symbols_cache=modified_symbols_cache,
+                                fixtures_dict=fixtures_dict,
+                                repo_root=repo_root,
+                                intermediate_narrowing_cache=intermediate_narrowing_cache,
+                                intermediate_narrowing_lock=intermediate_narrowing_lock,
+                                github_pr_info=github_pr_info,
+                                pr_head_ref=pr_head_ref,
+                                is_checkout=is_checkout,
+                                local_head_ref=local_head_ref,
+                                pinned_file_cache=pinned_file_cache,
+                                pinned_file_lock=pinned_file_lock,
+                                file_imports_cache=file_imports_cache,
+                                file_imports_lock=file_imports_lock,
+                                bare_module_access_cache=bare_module_access_cache,
+                                bare_module_access_lock=bare_module_access_lock,
+                                ancestor_access_cache=ancestor_access_cache,
+                                ancestor_access_lock=ancestor_access_lock,
+                                conftest_has_relative_imports=conftest_has_relative_imports,
+                                depth3_path_cache=depth3_path_cache,
+                                depth3_path_lock=depth3_path_lock,
+                                deep_test_reachable=deep_test_reachable,
+                                deep_conftest_reachable=deep_conftest_reachable,
+                            )
+                            if is_affected:
+                                test_affected = True
+                                matching_deps.extend(deps)
+            continue
+
+        if in_shallow_closure:
             closure_classification = modified_symbols_cache.get(changed_file)
             is_clean_additive_change = (
                 closure_classification is not None
@@ -16784,12 +18571,75 @@ def _expr_contains_receiver_name(expr: ast.expr, receiver_names: set[str]) -> bo
     return any(isinstance(node, ast.Name) and node.id in receiver_names for node in ast.walk(expr))
 
 
+def _is_super_target_expr(expr: ast.expr, super_aliases: set[str]) -> bool:
+    """Return whether ``expr`` evaluates to a ``super(...)`` proxy targeting base classes.
+
+    Args:
+        expr: Target AST expression (e.g. ``attr.value``).
+        super_aliases: Local variable names aliased to ``super(...)``.
+
+    Returns:
+        ``True`` if ``expr`` is ``super(...)`` or a local alias of ``super(...)``.
+    """
+    if isinstance(expr, ast.Name):
+        return expr.id in super_aliases
+    return isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "super"
+
+
+def _collect_local_super_aliases(
+    method_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[str]:
+    """Return local variable names aliased to ``super(...)`` inside ``method_node``.
+
+    Args:
+        method_node: Method AST node to inspect.
+
+    Returns:
+        Set of local variable names bound to ``super(...)`` or aliases thereof.
+    """
+    super_aliases: set[str] = set()
+    assignments: list[tuple[str, ast.expr]] = []
+    for walked_node in ast.walk(method_node):
+        if isinstance(walked_node, ast.Assign):
+            for target in walked_node.targets:
+                if isinstance(target, ast.Name):
+                    assignments.append((target.id, walked_node.value))
+        elif (
+            isinstance(walked_node, ast.AnnAssign)
+            and isinstance(walked_node.target, ast.Name)
+            and walked_node.value is not None
+        ):
+            assignments.append((walked_node.target.id, walked_node.value))
+        elif isinstance(walked_node, ast.NamedExpr):
+            assignments.append((walked_node.target.id, walked_node.value))
+
+    def expr_may_be_super(expr: ast.expr) -> bool:
+        if _is_super_target_expr(expr=expr, super_aliases=super_aliases):
+            return True
+        if isinstance(expr, ast.BoolOp):
+            return any(expr_may_be_super(expr=operand) for operand in expr.values)
+        if isinstance(expr, ast.IfExp):
+            return expr_may_be_super(expr=expr.body) or expr_may_be_super(expr=expr.orelse)
+        return False
+
+    changed = True
+    while changed:
+        changed = False
+        for target_name, value_expr in assignments:
+            if target_name not in super_aliases and expr_may_be_super(expr=value_expr):
+                super_aliases.add(target_name)
+                changed = True
+
+    return super_aliases
+
+
 def _is_receiver_target_expr(expr: ast.expr, current_receivers: set[str]) -> bool:
     """Return whether ``expr`` targets this class or an instance of it.
 
     Recognizes direct receivers and instantiations (``_is_known_receiver_expr``),
-    ``type(<receiver>)``, ``super(...)``, and nested calls whose callable is a
-    receiver target (e.g. ``type(<receiver>)()``).
+    ``type(<receiver>)``, and nested calls whose callable is a receiver target
+    (e.g. ``type(<receiver>)()``).  Does not match ``super(...)`` proxies, which
+    dispatch to base classes rather than the current class.
 
     Args:
         expr: Receiver target AST expression (e.g. ``attr.value``).
@@ -16802,8 +18652,6 @@ def _is_receiver_target_expr(expr: ast.expr, current_receivers: set[str]) -> boo
         return True
     if isinstance(expr, ast.Call):
         if isinstance(expr.func, ast.Name):
-            if expr.func.id == "super":
-                return True
             if (
                 expr.func.id == "type"
                 and len(expr.args) == 1
@@ -16925,15 +18773,311 @@ def _collect_local_receiver_aliases(
     return known_receivers
 
 
-def _analyze_intra_class_call_graph(class_node: ast.ClassDef) -> tuple[dict[str, set[str]], bool]:
+def _resolve_same_module_base_classes(
+    class_node: ast.ClassDef,
+    module_classes: dict[str, ast.ClassDef] | None,
+) -> tuple[list[ast.ClassDef], bool]:
+    """Resolve same-module base classes of ``class_node`` in inheritance order.
+
+    Args:
+        class_node: Class definition whose base classes should be resolved.
+        module_classes: Optional mapping of unambiguous top-level class names
+            to ``ast.ClassDef`` nodes in the same module.
+
+    Returns:
+        Tuple ``(resolved_bases, has_unresolved_base)`` where ``resolved_bases``
+        lists same-module ancestor ``ClassDef`` nodes and
+        ``has_unresolved_base`` is ``True`` if any base expression could not be
+        resolved to a same-module class (excluding ``object``).
+    """
+    resolved_bases: list[ast.ClassDef] = []
+    has_unresolved_base = False
+    visited: set[str] = {class_node.name}
+
+    def collect_bases(current_class: ast.ClassDef) -> None:
+        nonlocal has_unresolved_base
+        for base_expr in current_class.bases:
+            if isinstance(base_expr, ast.Name):
+                if base_expr.id == "object":
+                    continue
+                if module_classes is not None and base_expr.id in module_classes:
+                    if base_expr.id not in visited:
+                        visited.add(base_expr.id)
+                        base_class_node = module_classes[base_expr.id]
+                        resolved_bases.append(base_class_node)
+                        collect_bases(current_class=base_class_node)
+                else:
+                    has_unresolved_base = True
+            else:
+                has_unresolved_base = True
+
+    collect_bases(current_class=class_node)
+    return resolved_bases, has_unresolved_base
+
+
+def _resolve_base_super_call_members(
+    class_node: ast.ClassDef,
+    super_call: ast.Call,
+    caller_receivers: set[str],
+    declared_members: set[str],
+    search_bases: list[ast.ClassDef],
+    has_unresolved_base: bool,
+    module_classes: dict[str, ast.ClassDef] | None,
+    visited_base_methods: frozenset[tuple[str, str]] = frozenset(),
+) -> set[str] | None:
+    """Resolve receiver member accesses triggered by a ``super().<method>(...)`` call.
+
+    Searches same-module base classes in ``search_bases`` for ``super_call.func.attr``
+    and inspects which receiver attributes/members the base method reads on the
+    forwarded receiver (handling ``@staticmethod``, ``@classmethod``, and
+    instance methods as well as chained base calls).  Returns ``None`` to signal
+    fail-closed behavior when the base method or receiver forwarding cannot be
+    statically resolved.
+
+    Args:
+        class_node: Subclass AST node being analyzed.
+        super_call: Call AST node whose ``func`` is an ``ast.Attribute`` on a
+            ``super(...)`` target or base class reference.
+        caller_receivers: Known receiver names in the calling method's scope.
+        declared_members: Declared member names on ``class_node``.
+        search_bases: Ordered same-module base ``ClassDef`` nodes to search.
+        has_unresolved_base: Whether any base class in the hierarchy could not
+            be statically resolved in the same module.
+        module_classes: Mapping of unambiguous top-level class names in the module.
+        visited_base_methods: Cycle guard of ``(base_class_name, method_name)`` pairs.
+
+    Returns:
+        Set of accessed receiver member names when statically resolved, or
+        ``None`` when resolution must fail closed.
+    """
+    if not isinstance(super_call.func, ast.Attribute):
+        return None
+    target_attr = super_call.func.attr
+    has_unpacking = any(isinstance(arg, ast.Starred) for arg in super_call.args) or any(
+        keyword.arg is None for keyword in super_call.keywords
+    )
+    forwards_receiver_arg = any(
+        _is_simple_receiver_arg_expr(expr=arg, current_receivers=caller_receivers)
+        or _expr_contains_receiver_name(expr=arg, receiver_names=caller_receivers)
+        for arg in super_call.args
+    ) or any(
+        _is_simple_receiver_arg_expr(expr=keyword.value, current_receivers=caller_receivers)
+        or _expr_contains_receiver_name(expr=keyword.value, receiver_names=caller_receivers)
+        for keyword in super_call.keywords
+    )
+
+    owner_base: ast.ClassDef | None = None
+    base_method_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    has_non_method_binding = False
+    for base_class in search_bases:
+        matched_methods: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        matched_non_method = False
+        for base_stmt in ast.iter_child_nodes(base_class):
+            if isinstance(base_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and base_stmt.name == target_attr:
+                matched_methods.append(base_stmt)
+            elif isinstance(base_stmt, ast.Assign):
+                if any(isinstance(target, ast.Name) and target.id == target_attr for target in base_stmt.targets):
+                    matched_non_method = True
+            elif (
+                isinstance(base_stmt, ast.AnnAssign)
+                and isinstance(base_stmt.target, ast.Name)
+                and base_stmt.target.id == target_attr
+            ):
+                matched_non_method = True
+        if matched_methods or matched_non_method:
+            owner_base = base_class
+            base_method_nodes = matched_methods
+            has_non_method_binding = matched_non_method
+            break
+
+    if owner_base is None:
+        if has_unresolved_base:
+            return None
+        for base_class in search_bases:
+            if any(
+                isinstance(base_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and base_stmt.name == "__getattr__"
+                for base_stmt in ast.iter_child_nodes(base_class)
+            ):
+                return None
+        return set()
+
+    if has_non_method_binding or not base_method_nodes:
+        return None
+
+    visit_key = (owner_base.name, target_attr)
+    if visit_key in visited_base_methods:
+        return set()
+    next_visited = visited_base_methods | {visit_key}
+
+    owner_bases, owner_has_unresolved_base = _resolve_same_module_base_classes(
+        class_node=owner_base,
+        module_classes=module_classes,
+    )
+    class_bases, class_has_unresolved_base = _resolve_same_module_base_classes(
+        class_node=class_node,
+        module_classes=module_classes,
+    )
+    receiver_search_bases: list[ast.ClassDef] = list(class_bases)
+    seen_receiver_base_names = {base.name for base in receiver_search_bases}
+    for base in search_bases:
+        if base.name not in seen_receiver_base_names:
+            receiver_search_bases.append(base)
+            seen_receiver_base_names.add(base.name)
+    receiver_has_unresolved_base = class_has_unresolved_base or has_unresolved_base
+    accessed_members: set[str] = set()
+    for base_method in base_method_nodes:
+        is_static = any(_is_staticmethod_decorator(decorator=decorator) for decorator in base_method.decorator_list)
+        pos_params = [*base_method.args.posonlyargs, *base_method.args.args]
+        kw_params = {param.arg for param in [*base_method.args.args, *base_method.args.kwonlyargs]}
+        bound_receivers: set[str] = set()
+
+        if is_static:
+            if has_unpacking:
+                return None
+            for param in [*pos_params, *base_method.args.kwonlyargs]:
+                if (
+                    param.arg == "self"
+                    or _annotation_references_class_or_self(
+                        annotation=param.annotation,
+                        class_name=class_node.name,
+                    )
+                    or _annotation_references_class_or_self(
+                        annotation=param.annotation,
+                        class_name=owner_base.name,
+                    )
+                ):
+                    bound_receivers.add(param.arg)
+            for var_param in (base_method.args.vararg, base_method.args.kwarg):
+                if var_param is not None and (
+                    _annotation_references_class_or_self(
+                        annotation=var_param.annotation,
+                        class_name=class_node.name,
+                    )
+                    or _annotation_references_class_or_self(
+                        annotation=var_param.annotation,
+                        class_name=owner_base.name,
+                    )
+                ):
+                    return None
+            pos_offset = 0
+        else:
+            if pos_params:
+                bound_receivers.add(pos_params[0].arg)
+            if has_unpacking and forwards_receiver_arg:
+                return None
+            pos_offset = 1
+
+        if not has_unpacking:
+            for arg_index, arg_expr in enumerate(super_call.args):
+                if _is_simple_receiver_arg_expr(expr=arg_expr, current_receivers=caller_receivers):
+                    param_index = arg_index + pos_offset
+                    if param_index < len(pos_params):
+                        bound_receivers.add(pos_params[param_index].arg)
+                    elif base_method.args.vararg is not None:
+                        return None
+                elif _expr_contains_receiver_name(expr=arg_expr, receiver_names=caller_receivers):
+                    return None
+            for keyword in super_call.keywords:
+                if keyword.arg is None:
+                    continue
+                if _is_simple_receiver_arg_expr(expr=keyword.value, current_receivers=caller_receivers):
+                    if keyword.arg in kw_params:
+                        bound_receivers.add(keyword.arg)
+                    elif base_method.args.kwarg is not None:
+                        return None
+                elif _expr_contains_receiver_name(expr=keyword.value, receiver_names=caller_receivers):
+                    return None
+
+        base_local_receivers = _collect_local_receiver_aliases(
+            method_node=base_method,
+            base_receivers=bound_receivers,
+        )
+        base_super_aliases = _collect_local_super_aliases(method_node=base_method)
+        for walked_node in ast.walk(base_method):
+            if (
+                isinstance(walked_node, ast.Call)
+                and isinstance(walked_node.func, ast.Attribute)
+                and _is_super_target_expr(expr=walked_node.func.value, super_aliases=base_super_aliases)
+            ):
+                nested_members = _resolve_base_super_call_members(
+                    class_node=class_node,
+                    super_call=walked_node,
+                    caller_receivers=base_local_receivers,
+                    declared_members=declared_members,
+                    search_bases=owner_bases,
+                    has_unresolved_base=owner_has_unresolved_base,
+                    module_classes=module_classes,
+                    visited_base_methods=next_visited,
+                )
+                if nested_members is None:
+                    return None
+                accessed_members.update(nested_members)
+            elif (
+                isinstance(walked_node, ast.Call)
+                and isinstance(walked_node.func, ast.Attribute)
+                and isinstance(walked_node.func.value, ast.Name)
+                and walked_node.func.value.id == owner_base.name
+            ):
+                nested_members = _resolve_base_super_call_members(
+                    class_node=class_node,
+                    super_call=walked_node,
+                    caller_receivers=base_local_receivers,
+                    declared_members=declared_members,
+                    search_bases=[owner_base],
+                    has_unresolved_base=False,
+                    module_classes=module_classes,
+                    visited_base_methods=next_visited,
+                )
+                if nested_members is None:
+                    return None
+                accessed_members.update(nested_members)
+            elif (
+                isinstance(walked_node, ast.Call)
+                and isinstance(walked_node.func, ast.Attribute)
+                and _is_receiver_target_expr(expr=walked_node.func.value, current_receivers=base_local_receivers)
+            ):
+                accessed_members.add(walked_node.func.attr)
+                if walked_node.func.attr not in declared_members:
+                    nested_members = _resolve_base_super_call_members(
+                        class_node=class_node,
+                        super_call=walked_node,
+                        caller_receivers=base_local_receivers,
+                        declared_members=declared_members,
+                        search_bases=receiver_search_bases,
+                        has_unresolved_base=receiver_has_unresolved_base,
+                        module_classes=module_classes,
+                        visited_base_methods=next_visited,
+                    )
+                    if nested_members is None:
+                        return None
+                    accessed_members.update(nested_members)
+            elif (
+                isinstance(walked_node, ast.Attribute)
+                and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
+                and (isinstance(walked_node.ctx, ast.Load) or walked_node.attr in declared_members)
+            ):
+                accessed_members.add(walked_node.attr)
+
+    return accessed_members
+
+
+def _analyze_intra_class_call_graph(
+    class_node: ast.ClassDef,
+    module_classes: dict[str, ast.ClassDef] | None = None,
+) -> tuple[dict[str, set[str]], bool]:
     """Build intra-class call graph and detect unresolved ``@staticmethod`` forwarding.
 
     Tracks calls and attribute accesses through:
     - Each non-``@staticmethod`` method's first positional parameter (handling
       custom receiver names as well as ``self`` and ``cls``) and simple local
       receiver aliases.
-    - ``<ClassName>.<attr>``, ``<ClassName>().<attr>``, ``cls().<attr>``,
-      ``type(<receiver>).<attr>``, and ``super().<attr>``.
+    - ``<ClassName>.<attr>``, ``<ClassName>().<attr>``, ``cls().<attr>``, and
+      ``type(<receiver>).<attr>``.
+    - ``super().<attr>`` (and local aliases of ``super()``), resolved against
+      same-module base classes in ``module_classes`` (checking which members of
+      the forwarded receiver the base method reads, and failing closed for the
+      calling method if the base class or forwarding cannot be statically
+      resolved).
     - ``@staticmethod`` parameters explicitly named ``"self"``, annotated as
       ``class_node.name`` / ``Self`` / ``typing.Self`` (including generic
       subscripts and module-qualified names), or bound to a known receiver
@@ -16953,6 +19097,9 @@ def _analyze_intra_class_call_graph(class_node: ast.ClassDef) -> tuple[dict[str,
 
     Args:
         class_node: AST ``ClassDef`` node.
+        module_classes: Optional mapping of unambiguous top-level class names
+            to ``ast.ClassDef`` nodes in the same module for ``super()``
+            base-class resolution.
 
     Returns:
         Tuple ``(call_graph, has_unresolved_staticmethod_forwarding)`` where
@@ -17113,15 +19260,64 @@ def _analyze_intra_class_call_graph(class_node: ast.ClassDef) -> tuple[dict[str,
                     ):
                         has_unresolved_staticmethod_forwarding = True
 
+    resolved_bases, has_unresolved_base = _resolve_same_module_base_classes(
+        class_node=class_node,
+        module_classes=module_classes,
+    )
     call_graph: dict[str, set[str]] = {}
     for method_node in method_nodes:
         receiver_names = _collect_local_receiver_aliases(
             method_node=method_node,
             base_receivers={class_node.name} | receiver_params_by_method_id[id(method_node)],
         )
+        super_aliases = _collect_local_super_aliases(method_node=method_node)
+        super_call_func_ids: set[int] = set()
         callees: set[str] = set()
         for child in ast.walk(method_node):
             if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and _is_super_target_expr(expr=child.func.value, super_aliases=super_aliases)
+            ):
+                super_call_func_ids.add(id(child.func))
+                call_bases = resolved_bases
+                call_has_unresolved_base = has_unresolved_base
+                if (
+                    isinstance(child.func.value, ast.Call)
+                    and isinstance(child.func.value.func, ast.Name)
+                    and child.func.value.func.id == "super"
+                    and child.func.value.args
+                ):
+                    first_super_arg = child.func.value.args[0]
+                    if isinstance(first_super_arg, ast.Name) and first_super_arg.id == class_node.name:
+                        call_bases = resolved_bases
+                        call_has_unresolved_base = has_unresolved_base
+                    elif (
+                        isinstance(first_super_arg, ast.Name)
+                        and module_classes is not None
+                        and first_super_arg.id in module_classes
+                    ):
+                        call_bases, call_has_unresolved_base = _resolve_same_module_base_classes(
+                            class_node=module_classes[first_super_arg.id],
+                            module_classes=module_classes,
+                        )
+                    else:
+                        call_bases = []
+                        call_has_unresolved_base = True
+                resolved_base_members = _resolve_base_super_call_members(
+                    class_node=class_node,
+                    super_call=child,
+                    caller_receivers=receiver_names,
+                    declared_members=declared_members,
+                    search_bases=call_bases,
+                    has_unresolved_base=call_has_unresolved_base,
+                    module_classes=module_classes,
+                )
+                if resolved_base_members is None:
+                    callees.update(declared_members)
+                else:
+                    callees.update(resolved_base_members)
+            elif (
                 isinstance(child, ast.Call)
                 and isinstance(child.func, ast.Attribute)
                 and _is_receiver_target_expr(expr=child.func.value, current_receivers=receiver_names)
@@ -17133,6 +19329,33 @@ def _analyze_intra_class_call_graph(class_node: ast.ClassDef) -> tuple[dict[str,
                 and (isinstance(child.ctx, ast.Load) or child.attr in declared_members)
             ):
                 callees.add(child.attr)
+        for child in ast.walk(method_node):
+            if (
+                isinstance(child, ast.Attribute)
+                and id(child) not in super_call_func_ids
+                and _is_super_target_expr(expr=child.value, super_aliases=super_aliases)
+            ):
+                if has_unresolved_base:
+                    callees.update(declared_members)
+                else:
+                    matched_base_static = False
+                    for base_class in resolved_bases:
+                        for base_stmt in ast.iter_child_nodes(base_class):
+                            if isinstance(base_stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                                base_stmt.name == child.attr
+                            ):
+                                if any(
+                                    _is_staticmethod_decorator(decorator=decorator)
+                                    for decorator in base_stmt.decorator_list
+                                ):
+                                    matched_base_static = True
+                                break
+                        if matched_base_static:
+                            break
+                    if matched_base_static:
+                        callees.update(declared_members)
+                    else:
+                        callees.add(child.attr)
         call_graph.setdefault(method_node.name, set()).update(callees)
     return call_graph, has_unresolved_staticmethod_forwarding
 
@@ -18238,6 +20461,22 @@ class MarkerTestAnalyzer:
                     )
                     raise AnalyzerGitError(error_message)
 
+        if (
+            not self.github_pr_info
+            and effective_base_branch
+            and local_head_ref is not None
+            and any(_is_test_module_path(file_path=changed_file) for changed_file in changed_set)
+        ):
+            local_test_statuses, local_previous_filenames = _detect_local_renamed_test_files(
+                base_ref=effective_base_branch,
+                head_ref=local_head_ref,
+                repo_root=self.repo_root,
+            )
+            if local_test_statuses:
+                pr_file_statuses = local_test_statuses
+            if local_previous_filenames:
+                pr_previous_filenames = local_previous_filenames
+
         # Pre-compute modified symbols for each changed non-conftest Python file
         # and modified items for each changed conftest.  These caches are shared
         # across all test impact checks to avoid redundant diff parsing and AST
@@ -18438,7 +20677,7 @@ class MarkerTestAnalyzer:
             bare_module_access_lock = threading.Lock()
             ancestor_access_cache: dict[tuple[Path, Path, str], bool] = {}
             ancestor_access_lock = threading.Lock()
-            depth3_path_cache: dict[tuple[Any, ...], bool] = {}
+            depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | None] = {}
             depth3_path_lock = threading.Lock()
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
                 # Submit all test impact check tasks

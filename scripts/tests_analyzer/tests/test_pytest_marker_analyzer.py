@@ -20979,17 +20979,36 @@ class TestCodeRabbitRound8Regressions:
         )
 
     @pytest.mark.parametrize(
-        argnames="read_body",
+        argnames=("read_body", "reader_read_value_body", "expect_reader_read_value_impacted"),
         argvalues=[
-            pytest.param("        return Reader().read_value(self)\n", id="instantiated-receiver-call"),
-            pytest.param("        return type(self).read_value(self)\n", id="type-self-receiver-call"),
-            pytest.param("        return super().read_value(self)\n", id="super-receiver-call"),
+            pytest.param(
+                "        return Reader().read_value(self)\n",
+                "        return instance.value\n",
+                True,
+                id="instantiated-receiver-call",
+            ),
+            pytest.param(
+                "        return type(self).read_value(self)\n",
+                "        return instance.value\n",
+                True,
+                id="type-self-receiver-call",
+            ),
+            pytest.param(
+                "        return super().read_value(self)\n",
+                "        return 0\n",
+                False,
+                id="super-receiver-call",
+            ),
             pytest.param(
                 "        target = self\n        return self.read_value(target)\n",
+                "        return instance.value\n",
+                True,
                 id="local-receiver-alias",
             ),
             pytest.param(
                 "        return self.read_value(self.clone())\n",
+                "        return instance.value\n",
+                True,
                 id="receiver-containing-method-call-arg",
             ),
         ],
@@ -20998,8 +21017,10 @@ class TestCodeRabbitRound8Regressions:
         self,
         git_repo: Path,
         read_body: str,
+        reader_read_value_body: str,
+        expect_reader_read_value_impacted: bool,
     ) -> None:
-        """Non-Name receiver calls, local receiver aliases, and receiver-containing args keep read impacted."""
+        """Non-Name receiver calls, super() base dispatch, and receiver aliases keep read impacted."""
         base_reader_source = (
             "class BaseReader:\n"
             "    @staticmethod\n"
@@ -21013,7 +21034,7 @@ class TestCodeRabbitRound8Regressions:
             "        return self\n\n"
             "    @staticmethod\n"
             "    def read_value(instance) -> int:\n"
-            "        return instance.value\n\n"
+            f"{reader_read_value_body}\n"
             "    def read(self) -> int:\n"
             f"{read_body}\n"
             "    def unrelated(self) -> int:\n"
@@ -21052,12 +21073,22 @@ class TestCodeRabbitRound8Regressions:
         assert "Reader" in classification.modified_symbols, (
             f"expected Reader in modified_symbols, got {classification.modified_symbols}"
         )
-        assert "Reader" in classification.modified_members, (
-            f"expected resolved member narrowing for Reader on {read_body!r}, got {classification.modified_members}"
-        )
-        assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
-            f"expected read_value and read impacted in modified_members['Reader'], got {classification.modified_members}"
-        )
+        if expect_reader_read_value_impacted:
+            assert "Reader" in classification.modified_members, (
+                f"expected resolved member narrowing for Reader on {read_body!r}, got {classification.modified_members}"
+            )
+            assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
+                f"expected read_value and read impacted in modified_members['Reader'], "
+                f"got {classification.modified_members}"
+            )
+        elif "Reader" in classification.modified_members:
+            assert {"value", "read"} <= classification.modified_members["Reader"], (
+                f"expected value and read impacted via BaseReader.read_value in modified_members['Reader'], "
+                f"got {classification.modified_members}"
+            )
+            assert "unrelated" not in classification.modified_members["Reader"], (
+                f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
+            )
 
         node_id = "tests/test_reader.py::test_read"
         analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
@@ -21475,26 +21506,36 @@ class TestCodeRabbitRound8Regressions:
         )
 
     @pytest.mark.parametrize(
-        argnames="read_body",
+        argnames=("read_body", "reader_read_value_body", "expect_reader_read_value_impacted"),
         argvalues=[
             pytest.param(
                 "        alias = type(self)\n        return alias.read_value(self)\n",
+                "        return instance.value\n",
+                True,
                 id="local-alias-type-self",
             ),
             pytest.param(
                 "        alias = super()\n        return alias.read_value(self)\n",
+                "        return 0\n",
+                False,
                 id="local-alias-super",
             ),
             pytest.param(
                 "        alias = self.clone()\n        return self.read_value(alias)\n",
+                "        return instance.value\n",
+                True,
                 id="local-alias-self-clone",
             ),
             pytest.param(
                 "        alias = other or self\n        return self.read_value(alias)\n",
+                "        return instance.value\n",
+                True,
                 id="local-alias-boolop-other-or-self",
             ),
             pytest.param(
                 "        alias = self if flag else Reader()\n        return self.read_value(alias)\n",
+                "        return instance.value\n",
+                True,
                 id="local-alias-conditional-ifexp",
             ),
         ],
@@ -21503,8 +21544,10 @@ class TestCodeRabbitRound8Regressions:
         self,
         git_repo: Path,
         read_body: str,
+        reader_read_value_body: str,
+        expect_reader_read_value_impacted: bool,
     ) -> None:
-        """Local aliases of type(self), super(), self.clone(), and conditional expressions keep read impacted."""
+        """Local aliases of type(self), super() base dispatch, self.clone(), and conditionals keep read impacted."""
         base_reader_source = (
             "class BaseReader:\n"
             "    @staticmethod\n"
@@ -21518,7 +21561,7 @@ class TestCodeRabbitRound8Regressions:
             "        return self\n\n"
             "    @staticmethod\n"
             "    def read_value(instance) -> int:\n"
-            "        return instance.value\n\n"
+            f"{reader_read_value_body}\n"
             "    def read(self, other=None, flag: bool = True) -> int:\n"
             f"{read_body}\n"
             "    def unrelated(self) -> int:\n"
@@ -21557,15 +21600,25 @@ class TestCodeRabbitRound8Regressions:
         assert "Reader" in classification.modified_symbols, (
             f"expected Reader in modified_symbols, got {classification.modified_symbols}"
         )
-        assert "Reader" in classification.modified_members, (
-            f"expected resolved member narrowing for Reader on {read_body!r}, got {classification.modified_members}"
-        )
-        assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
-            f"expected value, read_value, and read in modified_members['Reader'], got {classification.modified_members}"
-        )
-        assert "unrelated" not in classification.modified_members["Reader"], (
-            f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
-        )
+        if expect_reader_read_value_impacted:
+            assert "Reader" in classification.modified_members, (
+                f"expected resolved member narrowing for Reader on {read_body!r}, got {classification.modified_members}"
+            )
+            assert {"value", "read_value", "read"} <= classification.modified_members["Reader"], (
+                f"expected value, read_value, and read in modified_members['Reader'], "
+                f"got {classification.modified_members}"
+            )
+            assert "unrelated" not in classification.modified_members["Reader"], (
+                f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
+            )
+        elif "Reader" in classification.modified_members:
+            assert {"value", "read"} <= classification.modified_members["Reader"], (
+                f"expected value and read impacted via BaseReader.read_value in modified_members['Reader'], "
+                f"got {classification.modified_members}"
+            )
+            assert "unrelated" not in classification.modified_members["Reader"], (
+                f"unrelated method must stay excluded from modified_members, got {classification.modified_members}"
+            )
 
         node_id = "tests/test_reader.py::test_read"
         analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
@@ -26852,17 +26905,17 @@ class TestCodeRabbitRound9Regressions:
         argnames=("sys_prelude", "expect_safe_exemption"),
         argvalues=[
             pytest.param(
-                'import sys\n\nsys.modules["typing"].TYPE_CHECKING = True\n',
+                'import sys\nimport typing\n\nsys.modules["typing"].TYPE_CHECKING = True\n',
                 False,
                 id="sys-modules-typing-mutation",
             ),
             pytest.param(
-                'from sys import modules\n\nmodules["typing"].TYPE_CHECKING = True\n',
+                'import typing\nfrom sys import modules\n\nmodules["typing"].TYPE_CHECKING = True\n',
                 False,
                 id="from-sys-import-modules-mutation",
             ),
             pytest.param(
-                'import sys as runtime_sys\n\nruntime_sys.modules["typing"].TYPE_CHECKING = True\n',
+                'import sys as runtime_sys\nimport typing\n\nruntime_sys.modules["typing"].TYPE_CHECKING = True\n',
                 False,
                 id="aliased-sys-modules-mutation",
             ),
@@ -27083,6 +27136,11 @@ class TestCodeRabbitRound9Regressions:
         assert actual_node_ids == expected_node_ids, (
             f"rename {previous_rel_path} -> {new_rel_path} expected {expected_node_ids}, got {actual_node_ids}"
         )
+        if expect_selected:
+            affected_deps = [dep for entry in impact.affected_tests for dep in entry["dependencies"]]
+            assert any("test file moved across directories" in dep for dep in affected_deps), (
+                f"expected 'test file moved across directories' dependency reason, got {impact.affected_tests}"
+            )
 
     def test_modified_module_getattr_selects_dynamic_callers_and_excludes_static_control(
         self,
@@ -28014,12 +28072,12 @@ class TestCodeRabbitRound9Cycle1Regressions:
         argnames=("prelude", "expect_safe_exemption"),
         argvalues=[
             pytest.param(
-                'import os\n\nos.sys.modules["typing"].TYPE_CHECKING = True\n',
+                'import os\nimport typing\n\nos.sys.modules["typing"].TYPE_CHECKING = True\n',
                 False,
                 id="chained-os-sys-modules-mutation",
             ),
             pytest.param(
-                'from helpers import sys\n\ns = sys\ns.modules["typing"].TYPE_CHECKING = True\n',
+                'import typing\nfrom helpers import sys\n\ns = sys\ns.modules["typing"].TYPE_CHECKING = True\n',
                 False,
                 id="reexported-helpers-sys-alias-modules-mutation",
             ),
@@ -28105,4 +28163,1611 @@ class TestCodeRabbitRound9Cycle1Regressions:
         assert result["node_id"] == node_id, f"expected flagged node_id={node_id}, got {result}"
         assert result["dependencies"] == ["pkg/changed.py (symbols: Foo)"], (
             f"expected Foo preserved in dependencies, got {result}"
+        )
+
+
+class TestCodeRabbitRound10Regressions:
+    """Regression tests for CodeRabbit round 10 review findings on PR #7082."""
+
+    @pytest.mark.parametrize(
+        argnames=("source_code", "expected_names"),
+        argvalues=[
+            pytest.param(
+                'VALUE = 0\nOTHER = 1\nglobals().pop("VALUE")\n',
+                frozenset({"OTHER"}),
+                id="globals-pop-removes-literal-name",
+            ),
+            pytest.param(
+                "VALUE = 0\nOTHER = 1\nglobals().clear()\n",
+                frozenset(),
+                id="globals-clear-invalidates-all",
+            ),
+            pytest.param(
+                'VALUE = 0\nOTHER = 1\nkey = "VALUE"\ndel globals()[key]\n',
+                frozenset(),
+                id="non-literal-globals-del-invalidates-all",
+            ),
+            pytest.param(
+                "VALUE = 0\nOTHER = 1\n",
+                frozenset({"VALUE", "OTHER"}),
+                id="ordinary-bindings-stay-static-control",
+            ),
+        ],
+    )
+    def test_static_top_level_defined_names_handles_namespace_dict_removals(
+        self,
+        source_code: str,
+        expected_names: frozenset[str],
+    ) -> None:
+        """Finding 1: globals().pop/clear/non-literal removals invalidate static names; ordinary bindings stay static."""
+        parsed = ast.parse(source=source_code)
+        actual_names = _static_top_level_defined_names(module=parsed)
+        assert actual_names == expected_names, (
+            f"expected static names {expected_names}, got {actual_names} for {source_code!r}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("extra_stmt", "expect_selected"),
+        argvalues=[
+            pytest.param('globals().pop("VALUE")\n', True, id="globals-pop-value-selects-caller"),
+            pytest.param("", False, id="ordinary-static-value-excludes-caller-control"),
+        ],
+    )
+    def test_globals_pop_with_getattr_change_selects_caller_while_static_control_excludes(
+        self,
+        git_repo: Path,
+        extra_stmt: str,
+        expect_selected: bool,
+    ) -> None:
+        """Finding 1: globals().pop('VALUE') + __getattr__ edit selects VALUE caller; static VALUE stays excluded."""
+        base_provider = (
+            "VALUE = 0\n"
+            f"{extra_stmt}"
+            "def __getattr__(name: str) -> int:\n"
+            '    if name == "VALUE":\n'
+            "        return 10\n"
+            "    raise AttributeError(name)\n"
+        )
+        updated_provider = base_provider.replace("return 10", "return 20")
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/provider.py": base_provider,
+                "tests/test_provider.py": (
+                    "import pytest\n"
+                    "from pkg.provider import VALUE\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_reads_value() -> None:\n"
+                    "    assert VALUE == 20\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/provider.py": updated_provider},
+            message="modify __getattr__",
+        )
+        provider_path = feature_paths["pkg/provider.py"].resolve()
+        node_id = "tests/test_provider.py::test_reads_value"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_provider.py"].resolve(),
+                test_name="test_reads_value",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[provider_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"extra_stmt={extra_stmt!r} expected should_run_tests={expect_selected}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"extra_stmt={extra_stmt!r} expected {expected_node_ids}, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("namespace_stmt", "expect_safe_exemption"),
+        argvalues=[
+            pytest.param(
+                'globals()["TYPE_CHECKING"] = True\n',
+                False,
+                id="globals-subscript-write",
+            ),
+            pytest.param(
+                'globals().update({"TYPE_CHECKING": True})\n',
+                False,
+                id="globals-update-dict-write",
+            ),
+            pytest.param(
+                'EXISTING = globals().get("TYPE_CHECKING")\n',
+                True,
+                id="globals-get-readonly-control",
+            ),
+        ],
+    )
+    def test_namespace_dict_writes_disable_type_checking_exemption_and_select_caller(
+        self,
+        git_repo: Path,
+        namespace_stmt: str,
+        expect_safe_exemption: bool,
+    ) -> None:
+        """Finding 2: globals() writes disable TYPE_CHECKING exemption and select caller; globals().get keeps it."""
+        base_source = (
+            "from typing import TYPE_CHECKING\n"
+            f"{namespace_stmt}\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n\n"
+            "def helper() -> int:\n"
+            "    return 2\n"
+        )
+        updated_source = base_source.replace("    run()\n", "    run()\n    run()\n")
+        parsed_base = ast.parse(source=base_source)
+        safe_indices = _safe_type_checking_stmt_indices(body=parsed_base.body)
+        unsafe_dumps = _unsafe_type_checking_guard_dumps(module=parsed_base)
+
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/guard.py": base_source,
+                "tests/test_guard.py": (
+                    "import pytest\n"
+                    "from pkg.guard import helper\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_calls_helper() -> None:\n"
+                    "    assert helper() == 2\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/guard.py": updated_source},
+            message="edit TYPE_CHECKING body",
+        )
+        guard_path = feature_paths["pkg/guard.py"].resolve()
+        classification = _extract_modified_symbols(
+            file_path=guard_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        node_id = "tests/test_guard.py::test_calls_helper"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_guard.py"].resolve(),
+                test_name="test_calls_helper",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[guard_path])
+
+        if expect_safe_exemption:
+            assert len(safe_indices) == 1, f"globals().get must preserve exemption, got {safe_indices}"
+            assert unsafe_dumps == [], f"globals().get must produce no unsafe dumps, got {unsafe_dumps}"
+            assert classification == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+                f"globals().get must return empty classification, got {classification}"
+            )
+            assert impact.should_run_tests is False, f"globals().get must exclude caller, got {impact}"
+        else:
+            assert safe_indices == set(), f"globals() write must disable exemption, got {safe_indices}"
+            assert len(unsafe_dumps) == 1, f"globals() write must flag unsafe guard, got {unsafe_dumps}"
+            assert classification is None, f"globals() write must fail closed (None), got {classification}"
+            assert impact.should_run_tests is True, f"globals() write must select caller, got {impact}"
+            assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+                f"expected {node_id} selected on globals() write, got {impact.affected_tests}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("prelude", "expect_safe_exemption"),
+        argvalues=[
+            pytest.param(
+                'import os\nimport typing\n\nruntime_sys = os.sys\nruntime_sys.modules["typing"].TYPE_CHECKING = True\n',
+                False,
+                id="aliased-os-sys-modules-mutation",
+            ),
+            pytest.param(
+                "import os\n\nPLATFORM = os.sys.platform\n",
+                True,
+                id="readonly-os-sys-platform-control",
+            ),
+        ],
+    )
+    def test_attr_sys_alias_tracking_disables_type_checking_exemption(
+        self,
+        git_repo: Path,
+        prelude: str,
+        expect_safe_exemption: bool,
+    ) -> None:
+        """Finding 3: aliasing os.sys and mutating modules['typing'] disables exemption; os.sys.platform keeps it."""
+        base_source = (
+            f"{prelude}"
+            "from typing import TYPE_CHECKING\n\n"
+            "def run() -> int:\n"
+            "    return 1\n\n"
+            "if TYPE_CHECKING:\n"
+            "    run()\n\n"
+            "def helper() -> int:\n"
+            "    return 2\n"
+        )
+        updated_source = base_source.replace("    run()\n", "    run()\n    run()\n")
+        parsed_base = ast.parse(source=base_source)
+        safe_indices = _safe_type_checking_stmt_indices(body=parsed_base.body)
+        unsafe_dumps = _unsafe_type_checking_guard_dumps(module=parsed_base)
+
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/sys_alias.py": base_source,
+                "tests/test_sys_alias.py": (
+                    "import pytest\n"
+                    "from pkg.sys_alias import helper\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_calls_helper() -> None:\n"
+                    "    assert helper() == 2\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/sys_alias.py": updated_source},
+            message="edit TYPE_CHECKING body",
+        )
+        sys_alias_path = feature_paths["pkg/sys_alias.py"].resolve()
+        classification = _extract_modified_symbols(
+            file_path=sys_alias_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+
+        node_id = "tests/test_sys_alias.py::test_calls_helper"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_sys_alias.py"].resolve(),
+                test_name="test_calls_helper",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[sys_alias_path])
+
+        if expect_safe_exemption:
+            assert len(safe_indices) == 1, f"read-only os.sys.platform must keep exemption, got {safe_indices}"
+            assert unsafe_dumps == [], f"read-only os.sys.platform must have no unsafe dumps, got {unsafe_dumps}"
+            assert classification == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+                f"read-only os.sys.platform must return empty classification, got {classification}"
+            )
+            assert impact.should_run_tests is False, f"read-only os.sys.platform must exclude caller, got {impact}"
+        else:
+            assert safe_indices == set(), f"aliased os.sys mutation must disable exemption, got {safe_indices}"
+            assert len(unsafe_dumps) == 1, f"aliased os.sys mutation must flag unsafe guard, got {unsafe_dumps}"
+            assert classification is None, f"aliased os.sys mutation must fail closed (None), got {classification}"
+            assert impact.should_run_tests is True, f"aliased os.sys mutation must select caller, got {impact}"
+            assert {entry["node_id"] for entry in impact.affected_tests} == {node_id}, (
+                f"expected {node_id} selected on aliased os.sys mutation, got {impact.affected_tests}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("base_provider", "updated_provider", "expect_getattr_modified"),
+        argvalues=[
+            pytest.param(
+                (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 2\n"
+                    "        return 3\n"
+                    "    raise AttributeError(name)\n"
+                ),
+                (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 3\n"
+                    "    raise AttributeError(name)\n"
+                ),
+                True,
+                id="deletion-only-return-inside-getattr",
+            ),
+            pytest.param(
+                (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    "    # explanatory comment\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 3\n"
+                    "    raise AttributeError(name)\n"
+                ),
+                (
+                    "def static_ok() -> int:\n"
+                    "    return 1\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "DYNAMIC_VAL":\n'
+                    "        return 3\n"
+                    "    raise AttributeError(name)\n"
+                ),
+                False,
+                id="deletion-only-comment-inside-getattr-control",
+            ),
+        ],
+    )
+    def test_deletion_only_edit_inside_module_getattr_preserves_symbol_and_selects_dynamic_caller(
+        self,
+        git_repo: Path,
+        base_provider: str,
+        updated_provider: str,
+        expect_getattr_modified: bool,
+    ) -> None:
+        """Finding 4: deletion-only code edit in __getattr__ keeps '__getattr__' modified; comment deletion stays empty."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/provider.py": base_provider,
+                "tests/test_dynamic.py": (
+                    "import pytest\n"
+                    "from pkg.provider import DYNAMIC_VAL\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_dynamic_caller() -> None:\n"
+                    "    assert DYNAMIC_VAL == 3\n"
+                ),
+                "tests/test_static.py": (
+                    "import pytest\n"
+                    "from pkg.provider import static_ok\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_static_caller() -> None:\n"
+                    "    assert static_ok() == 1\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/provider.py": updated_provider},
+            message="deletion-only edit in __getattr__",
+        )
+        provider_path = feature_paths["pkg/provider.py"].resolve()
+        classification = _extract_modified_symbols(
+            file_path=provider_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None, "expected SymbolClassification for deletion-only __getattr__ edit"
+
+        dynamic_node_id = "tests/test_dynamic.py::test_dynamic_caller"
+        static_node_id = "tests/test_static.py::test_static_caller"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            dynamic_node_id: MarkedTest(
+                file_path=base_paths["tests/test_dynamic.py"].resolve(),
+                test_name="test_dynamic_caller",
+                node_id=dynamic_node_id,
+            ),
+            static_node_id: MarkedTest(
+                file_path=base_paths["tests/test_static.py"].resolve(),
+                test_name="test_static_caller",
+                node_id=static_node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[provider_path])
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+
+        if expect_getattr_modified:
+            assert "__getattr__" in classification.modified_symbols, (
+                f"expected '__getattr__' in modified_symbols, got {classification}"
+            )
+            assert impact.should_run_tests is True, f"expected dynamic caller selected, got {impact}"
+            assert actual_node_ids == {dynamic_node_id}, (
+                f"expected only dynamic caller {dynamic_node_id} selected, got {actual_node_ids}"
+            )
+        else:
+            assert classification == SymbolClassification(modified_symbols=set(), new_symbols=set()), (
+                f"deleting a comment in __getattr__ must yield empty classification, got {classification}"
+            )
+            assert impact.should_run_tests is False, (
+                f"deleting comment in __getattr__ must not flag tests, got {impact}"
+            )
+            assert actual_node_ids == set(), f"expected no affected tests for comment deletion, got {actual_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("conftest_source", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                (
+                    "from pkg import provider\n\n"
+                    "def pytest_configure(config) -> None:\n"
+                    "    config.option.verbose = provider.level\n"
+                ),
+                True,
+                id="pytest-configure-hook-uses-provider-attr",
+            ),
+            pytest.param(
+                (
+                    "import pytest\n"
+                    "from pkg import provider\n\n"
+                    "@pytest.fixture\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return provider.level\n"
+                ),
+                False,
+                id="unrelated-fixture-only-conftest-control",
+            ),
+        ],
+    )
+    def test_pytest_hook_in_opaque_conftest_selects_fixtureless_test(
+        self,
+        git_repo: Path,
+        conftest_source: str,
+        expect_selected: bool,
+    ) -> None:
+        """Finding 5: pytest_configure hook in opaque conftest selects fixtureless tests; unused fixture stays excluded."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/provider.py": (
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "level":\n'
+                    "        return 1\n"
+                    "    raise AttributeError(name)\n"
+                ),
+                "tests/conftest.py": conftest_source,
+                "tests/test_plain.py": (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_no_fixtures() -> None:\n    assert True\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/provider.py": (
+                    "def __getattr__(name: str) -> int:\n"
+                    '    if name == "level":\n'
+                    "        return 2\n"
+                    "    raise AttributeError(name)\n"
+                ),
+            },
+            message="modify provider __getattr__",
+        )
+        provider_path = feature_paths["pkg/provider.py"].resolve()
+        node_id = "tests/test_plain.py::test_no_fixtures"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_plain.py"].resolve(),
+                test_name="test_no_fixtures",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[provider_path])
+
+        assert impact.should_run_tests is expect_selected, f"expected should_run_tests={expect_selected}, got {impact}"
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"expected affected node_ids={expected_node_ids}, got {actual_node_ids}"
+        )
+        if expect_selected:
+            deps = [dep for entry in impact.affected_tests for dep in entry["dependencies"]]
+            assert any("via hook pytest_configure" in dep for dep in deps), (
+                f"expected 'via hook pytest_configure' reason in dependencies, got {deps}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("updated_leaf_source", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "def used() -> int:\n    return 2\n\ndef unused() -> int:\n    return 10\n",
+                True,
+                id="depth4-modified-used-symbol-selects-test",
+            ),
+            pytest.param(
+                "def used() -> int:\n    return 1\n\ndef unused() -> int:\n    return 20\n",
+                False,
+                id="depth4-modified-unrelated-symbol-excludes-test-control",
+            ),
+        ],
+    )
+    def test_depth4_changed_file_without_shallow_route_selects_only_used_symbol(
+        self,
+        git_repo: Path,
+        updated_leaf_source: str,
+        expect_selected: bool,
+    ) -> None:
+        """Finding 6: depth-4 chain with no shallow route selects test on used leaf symbol and excludes unrelated edits."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/leaf.py": "def used() -> int:\n    return 1\n\ndef unused() -> int:\n    return 10\n",
+                "pkg/hop_three.py": "from pkg.leaf import used\n\ndef step_three() -> int:\n    return used()\n",
+                "pkg/hop_two.py": (
+                    "from pkg.hop_three import step_three\n\ndef step_two() -> int:\n    return step_three()\n"
+                ),
+                "pkg/entry.py": "from pkg.hop_two import step_two\n\ndef step_one() -> int:\n    return step_two()\n",
+                "tests/test_case.py": (
+                    "import pytest\n"
+                    "from pkg.entry import step_one\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_deep_only() -> None:\n"
+                    "    assert step_one() == 1\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/leaf.py": updated_leaf_source},
+            message="edit depth-4 leaf",
+        )
+        leaf_path = feature_paths["pkg/leaf.py"].resolve()
+        node_id = "tests/test_case.py::test_deep_only"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_case.py"].resolve(),
+                test_name="test_deep_only",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        marked = analyzer.marked_tests[node_id]
+        assert leaf_path not in marked.dependencies, (
+            f"test precondition violated: {leaf_path} must not have a shallow dependency route"
+        )
+        assert leaf_path not in marked.transitive_test_file_dependencies, (
+            f"test precondition violated: {leaf_path} must not be in shallow transitive deps"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[leaf_path])
+        assert impact.should_run_tests is expect_selected, (
+            f"expected should_run_tests={expect_selected} for depth-4 leaf edit, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"expected {expected_node_ids} for depth-4 leaf edit, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("old_rel_path", "new_rel_path", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "tests/old/test_case.py",
+                "tests/new/test_case.py",
+                True,
+                id="local-cross-directory-byte-identical-move",
+            ),
+            pytest.param(
+                "tests/same/test_old.py",
+                "tests/same/test_new.py",
+                False,
+                id="local-same-directory-byte-identical-rename-control",
+            ),
+        ],
+    )
+    def test_local_git_diff_byte_identical_test_move_detects_cross_directory_only(
+        self,
+        git_repo: Path,
+        old_rel_path: str,
+        new_rel_path: str,
+        expect_selected: bool,
+    ) -> None:
+        """Finding 7: local git cross-directory byte-identical move selects test; same-directory rename stays excluded."""
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "tests/old/conftest.py": "import pytest\n\n@pytest.fixture\ndef shared() -> int:\n    return 1\n",
+                "tests/new/conftest.py": "import pytest\n\n@pytest.fixture\ndef shared() -> int:\n    return 2\n",
+                "tests/same/conftest.py": "import pytest\n\n@pytest.fixture\ndef shared() -> int:\n    return 1\n",
+                old_rel_path: (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_case(shared: int) -> None:\n    assert shared == 1\n"
+                ),
+            },
+            message="base",
+        )
+        run_command(command=["git", "checkout", "-qb", "feature"], cwd=git_repo, check=True)
+        (git_repo / new_rel_path).parent.mkdir(parents=True, exist_ok=True)
+        run_command(command=["git", "mv", old_rel_path, new_rel_path], cwd=git_repo, check=True)
+        run_command(command=["git", "commit", "-qm", "move test file"], cwd=git_repo, check=True)
+
+        new_path = (git_repo / new_rel_path).resolve()
+        node_id = f"{new_rel_path}::test_case"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=new_path,
+                test_name="test_case",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[new_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"local move {old_rel_path} -> {new_rel_path} expected should_run_tests={expect_selected}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"local move {old_rel_path} -> {new_rel_path} expected {expected_node_ids}, got {actual_node_ids}"
+        )
+        if expect_selected:
+            affected_deps = [dep for entry in impact.affected_tests for dep in entry["dependencies"]]
+            assert any("test file moved across directories" in dep for dep in affected_deps), (
+                f"expected 'test file moved across directories' dependency reason, got {impact.affected_tests}"
+            )
+
+    def test_local_same_directory_test_rename_with_edit_selects_modified_test(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Round-1: local same-directory test rename + edit selects modified test instead of classifying it as new."""
+        old_rel_path = "tests/dir_a/test_old.py"
+        new_rel_path = "tests/dir_a/test_new.py"
+        base_test_source = (
+            "import pytest\n\n"
+            "@pytest.mark.smoke\n"
+            "def test_case() -> None:\n"
+            "    value = 1\n"
+            "    assert value == 1\n\n"
+            "@pytest.mark.smoke\n"
+            "def test_untouched() -> None:\n"
+            "    items = [1, 2, 3, 4]\n"
+            "    assert sum(items) == 10\n"
+        )
+        commit_repo_files(
+            repo_path=git_repo,
+            files={old_rel_path: base_test_source},
+            message="base",
+        )
+        run_command(command=["git", "checkout", "-qb", "feature"], cwd=git_repo, check=True)
+        run_command(command=["git", "mv", old_rel_path, new_rel_path], cwd=git_repo, check=True)
+        new_path = (git_repo / new_rel_path).resolve()
+        new_path.write_text(
+            data=base_test_source.replace("    value = 1\n", "    value = 2\n"),
+            encoding="utf-8",
+        )
+        run_command(command=["git", "add", new_rel_path], cwd=git_repo, check=True)
+        run_command(command=["git", "commit", "-qm", "rename and edit test"], cwd=git_repo, check=True)
+        _, name_status_out, _ = run_command(
+            command=["git", "diff", "--find-renames", "--name-status", "main...HEAD"],
+            cwd=git_repo,
+            check=True,
+        )
+        assert "\nR" in f"\n{name_status_out}" and new_rel_path in name_status_out, (
+            f"test precondition violated: expected git rename for {new_rel_path}, got:\n{name_status_out}"
+        )
+
+        modified_node_id = f"{new_rel_path}::test_case"
+        untouched_node_id = f"{new_rel_path}::test_untouched"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            modified_node_id: MarkedTest(
+                file_path=new_path,
+                test_name="test_case",
+                node_id=modified_node_id,
+            ),
+            untouched_node_id: MarkedTest(
+                file_path=new_path,
+                test_name="test_untouched",
+                node_id=untouched_node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[new_path])
+
+        assert impact.should_run_tests is True, f"renamed and edited test must be selected, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {modified_node_id}, (
+            f"expected only modified renamed test {modified_node_id}, got {actual_node_ids}"
+        )
+        deps = [dep for entry in impact.affected_tests for dep in entry["dependencies"]]
+        assert any("test modified: test_case" in dep for dep in deps), (
+            f"expected 'test modified: test_case' reason, got {deps}"
+        )
+
+    def test_local_commit_with_rename_and_heavily_edited_cross_dir_move_selects_moved_test(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Round-1: local commit with both git rename and heavily-edited D+A cross-dir move selects moved test."""
+        commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "tests/dir_a/conftest.py": "import pytest\n\n@pytest.fixture\ndef shared() -> int:\n    return 1\n",
+                "tests/dir_b/conftest.py": "import pytest\n\n@pytest.fixture\ndef shared() -> int:\n    return 2\n",
+                "tests/dir_a/test_ren_old.py": (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_renamed(shared: int) -> None:\n    assert shared == 1\n"
+                ),
+                "tests/dir_a/test_moved.py": (
+                    "import pytest\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_moved_case(shared: int) -> None:\n"
+                    "    alpha = 1\n"
+                    "    beta = 2\n"
+                    "    gamma = 3\n"
+                    "    assert shared + alpha + beta + gamma == 7\n"
+                ),
+            },
+            message="base",
+        )
+        run_command(command=["git", "checkout", "-qb", "feature"], cwd=git_repo, check=True)
+        run_command(
+            command=["git", "mv", "tests/dir_a/test_ren_old.py", "tests/dir_a/test_ren_new.py"],
+            cwd=git_repo,
+            check=True,
+        )
+        run_command(command=["git", "rm", "-q", "tests/dir_a/test_moved.py"], cwd=git_repo, check=True)
+        moved_new_rel = "tests/dir_b/test_moved.py"
+        moved_new_path = (git_repo / moved_new_rel).resolve()
+        moved_new_path.write_text(
+            data=(
+                "import pytest\n\n"
+                "EXPECTED_OFFSET = 100\n"
+                "EXTRA_ONE = 11\n"
+                "EXTRA_TWO = 22\n"
+                "EXTRA_THREE = 33\n"
+                "EXTRA_FOUR = 44\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_moved_case(shared: int) -> None:\n"
+                "    computed = shared + EXPECTED_OFFSET + EXTRA_ONE + EXTRA_TWO + EXTRA_THREE + EXTRA_FOUR\n"
+                "    assert computed > 0\n"
+            ),
+            encoding="utf-8",
+        )
+        run_command(command=["git", "add", moved_new_rel], cwd=git_repo, check=True)
+        run_command(
+            command=["git", "commit", "-qm", "rename one test and heavily edit cross-dir move"],
+            cwd=git_repo,
+            check=True,
+        )
+        _, name_status_out, _ = run_command(
+            command=["git", "diff", "--find-renames", "--name-status", "main...HEAD"],
+            cwd=git_repo,
+            check=True,
+        )
+        assert "tests/dir_a/test_ren_new.py" in name_status_out and "\nR" in f"\n{name_status_out}", (
+            f"test precondition violated: expected git rename for test_ren_new.py, got:\n{name_status_out}"
+        )
+        assert (
+            "D\ttests/dir_a/test_moved.py" in name_status_out and "A\ttests/dir_b/test_moved.py" in name_status_out
+        ), f"test precondition violated: expected D+A for heavily-edited move, got:\n{name_status_out}"
+
+        ren_new_path = (git_repo / "tests/dir_a/test_ren_new.py").resolve()
+        moved_old_path = (git_repo / "tests/dir_a/test_moved.py").resolve()
+        ren_node_id = "tests/dir_a/test_ren_new.py::test_renamed"
+        moved_node_id = f"{moved_new_rel}::test_moved_case"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            ren_node_id: MarkedTest(
+                file_path=ren_new_path,
+                test_name="test_renamed",
+                node_id=ren_node_id,
+            ),
+            moved_node_id: MarkedTest(
+                file_path=moved_new_path,
+                test_name="test_moved_case",
+                node_id=moved_node_id,
+            ),
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[ren_new_path, moved_old_path, moved_new_path])
+
+        assert impact.should_run_tests is True, f"cross-dir D+A moved test must be selected, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {moved_node_id}, (
+            f"expected moved test {moved_node_id} selected and same-dir rename excluded, got {actual_node_ids}"
+        )
+        deps = [dep for entry in impact.affected_tests for dep in entry["dependencies"]]
+        assert any("test file moved across directories" in dep for dep in deps), (
+            f"expected 'test file moved across directories' reason, got {deps}"
+        )
+
+    def test_deep_conftest_reachability_alongside_shallow_safe_test_import_selects_test(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Round-1: deep conftest chain reaching modified leaf selects test even with shallow safe test import."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/leaf.py": "def modified_fn() -> int:\n    return 1\n\ndef unrelated() -> int:\n    return 10\n",
+                "pkg/c3.py": "from pkg.leaf import modified_fn\n\ndef step3() -> int:\n    return modified_fn()\n",
+                "pkg/c2.py": "from pkg.c3 import step3\n\ndef step2() -> int:\n    return step3()\n",
+                "pkg/c1.py": "from pkg.c2 import step2\n\ndef step1() -> int:\n    return step2()\n",
+                "tests/conftest.py": (
+                    "import pytest\nfrom pkg.c1 import step1\n\n@pytest.fixture\ndef deep_fx() -> int:\n    return step1()\n"
+                ),
+                "tests/test_case.py": (
+                    "import pytest\n"
+                    "from pkg.leaf import unrelated\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_shallow_safe_and_deep_conftest(deep_fx: int) -> None:\n"
+                    "    assert unrelated() == 10 and deep_fx == 1\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/leaf.py": "def modified_fn() -> int:\n    return 2\n\ndef unrelated() -> int:\n    return 10\n",
+            },
+            message="modify leaf.modified_fn",
+        )
+        leaf_path = feature_paths["pkg/leaf.py"].resolve()
+        node_id = "tests/test_case.py::test_shallow_safe_and_deep_conftest"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_case.py"].resolve(),
+                test_name="test_shallow_safe_and_deep_conftest",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        marked = analyzer.marked_tests[node_id]
+        assert leaf_path in marked.symbol_imports, (
+            f"test precondition violated: {leaf_path} must be a shallow direct test import"
+        )
+        assert leaf_path not in marked.conftest_dependencies, (
+            f"test precondition violated: {leaf_path} must be beyond shallow conftest closure"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[leaf_path])
+        assert impact.should_run_tests is True, f"deep conftest chain to modified_fn must select test, got {impact}"
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {node_id}, f"expected {node_id} selected, got {actual_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("conftest_source", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "from pkg.mod import modified_fn\n\ndef pytest_configure(config) -> int:\n    return modified_fn()\n",
+                True,
+                id="direct-symbol-import-hook",
+            ),
+            pytest.param(
+                "import inter\n\ndef pytest_configure(config) -> int:\n    return inter.call_modified()\n",
+                True,
+                id="intermediate-module-import-hook",
+            ),
+            pytest.param(
+                (
+                    "from pkg.mod import modified_fn\n\n"
+                    "def _cfg(config) -> int:\n"
+                    "    return modified_fn()\n\n"
+                    "pytest_configure = _cfg\n"
+                ),
+                True,
+                id="assigned-hook",
+            ),
+            pytest.param(
+                (
+                    "from pkg.mod import modified_fn\n\n"
+                    "if True:\n"
+                    "    def pytest_configure(config) -> int:\n"
+                    "        return modified_fn()\n"
+                ),
+                True,
+                id="conditional-hook",
+            ),
+            pytest.param(
+                (
+                    "import pytest\n"
+                    "from pkg.mod import modified_fn, unrelated_fn\n\n"
+                    "def pytest_configure(config) -> int:\n"
+                    "    return unrelated_fn()\n\n"
+                    "@pytest.fixture\n"
+                    "def unused_fixture() -> int:\n"
+                    "    return modified_fn()\n"
+                ),
+                False,
+                id="unrelated-hook-and-unused-fixture-control",
+            ),
+        ],
+    )
+    def test_pytest_hooks_in_non_opaque_conftest_paths(
+        self,
+        git_repo: Path,
+        conftest_source: str,
+        expect_selected: bool,
+    ) -> None:
+        """Round-1: pytest_* hooks in non-opaque conftest select fixtureless tests; unrelated hook stays excluded."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/mod.py": (
+                    "def modified_fn() -> int:\n    return 1\n\ndef unrelated_fn() -> int:\n    return 10\n"
+                ),
+                "inter.py": (
+                    "from pkg.mod import modified_fn\n\ndef call_modified() -> int:\n    return modified_fn()\n"
+                ),
+                "tests/conftest.py": conftest_source,
+                "tests/test_plain.py": (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_no_fixtures() -> None:\n    assert True\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/mod.py": (
+                    "def modified_fn() -> int:\n    return 2\n\ndef unrelated_fn() -> int:\n    return 10\n"
+                ),
+            },
+            message="modify pkg.mod.modified_fn",
+        )
+        mod_path = feature_paths["pkg/mod.py"].resolve()
+        node_id = "tests/test_plain.py::test_no_fixtures"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_plain.py"].resolve(),
+                test_name="test_no_fixtures",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[mod_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"expected should_run_tests={expect_selected} for conftest={conftest_source!r}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"expected affected node_ids={expected_node_ids}, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("source_code", "expected_names"),
+        argvalues=[
+            pytest.param(
+                'import sys\nVALUE = 0\nOTHER = 1\ndel sys.modules["pkg.mod"].VALUE\n',
+                frozenset({"sys", "OTHER"}),
+                id="del-sys-modules-attr-excludes-value",
+            ),
+            pytest.param(
+                'VALUE = 0\nOTHER = 1\nexec("del VALUE")\n',
+                frozenset(),
+                id="exec-invalidates-all-static-names",
+            ),
+            pytest.param(
+                'VALUE = 0\nOTHER = 1\ndict.pop(globals(), "VALUE")\n',
+                frozenset(),
+                id="dict-pop-globals-invalidates-all-static-names",
+            ),
+            pytest.param(
+                'VALUE = 0\nOTHER = 1\ndef f(x: globals().pop("VALUE")):\n    return x\n',
+                frozenset({"OTHER", "f"}),
+                id="param-annotation-globals-pop-excludes-value",
+            ),
+        ],
+    )
+    def test_static_top_level_defined_names_bypasses(
+        self,
+        source_code: str,
+        expected_names: frozenset[str],
+    ) -> None:
+        """Round-1: sys.modules del, exec, dict.pop(globals()), and param-annotation pop exclude/invalidate VALUE."""
+        parsed = ast.parse(source=source_code)
+        actual_names = _static_top_level_defined_names(module=parsed)
+        assert "VALUE" not in actual_names, f"VALUE must be excluded for {source_code!r}, got {actual_names}"
+        assert actual_names == expected_names, (
+            f"expected static names {expected_names}, got {actual_names} for {source_code!r}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("preamble_stmt", "expect_safe_exemption"),
+        argvalues=[
+            pytest.param(
+                'ns = globals()\nns |= {"TYPE_CHECKING": True}\n',
+                False,
+                id="aliased-globals-ior-disables-exemption",
+            ),
+            pytest.param(
+                'import sys\nsys._getframe().f_globals["TYPE_CHECKING"] = True\n',
+                False,
+                id="sys-getframe-disables-exemption",
+            ),
+            pytest.param(
+                'import os\nos.sys._getframe().f_globals["TYPE_CHECKING"] = True\n',
+                False,
+                id="os-sys-getframe-disables-exemption",
+            ),
+            pytest.param(
+                "dict.update(globals(), TYPE_CHECKING=True)\n",
+                False,
+                id="dict-update-globals-disables-exemption",
+            ),
+            pytest.param(
+                "import os\nPLATFORM = os.sys.platform\n",
+                True,
+                id="os-sys-platform-keeps-exemption-control",
+            ),
+        ],
+    )
+    def test_safe_type_checking_stmt_indices_bypasses(
+        self,
+        preamble_stmt: str,
+        expect_safe_exemption: bool,
+    ) -> None:
+        """Round-1: globals |=, sys._getframe, os.sys._getframe, and dict.update disable exemption; os.sys.platform keeps it."""
+        source_code = f"from typing import TYPE_CHECKING\n{preamble_stmt}\nif TYPE_CHECKING:\n    import pathlib\n"
+        parsed = ast.parse(source=source_code)
+        safe_indices = _safe_type_checking_stmt_indices(body=parsed.body)
+        if expect_safe_exemption:
+            assert len(safe_indices) == 1, (
+                f"expected TYPE_CHECKING exemption preserved for {preamble_stmt!r}, got {safe_indices}"
+            )
+        else:
+            assert safe_indices == set(), (
+                f"expected TYPE_CHECKING exemption disabled for {preamble_stmt!r}, got {safe_indices}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("base_provider", "updated_provider", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                (
+                    "def _resolve(name: str) -> int:\n"
+                    '    if name == "DYN":\n'
+                    "        return 10\n"
+                    "    return 20\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    "    return _resolve(name)\n"
+                ),
+                (
+                    "def _resolve(name: str) -> int:\n"
+                    "    return 20\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    "    return _resolve(name)\n"
+                ),
+                True,
+                id="def-getattr-helper-deletion-only-selects-dynamic-caller",
+            ),
+            pytest.param(
+                (
+                    "def _resolve(name: str) -> int:\n"
+                    '    if name == "DYN":\n'
+                    "        return 10\n"
+                    "    return 20\n\n"
+                    "__getattr__ = _resolve\n"
+                ),
+                ("def _resolve(name: str) -> int:\n    return 20\n\n__getattr__ = _resolve\n"),
+                True,
+                id="assigned-getattr-helper-deletion-only-selects-dynamic-caller",
+            ),
+            pytest.param(
+                (
+                    "def _resolve(name: str) -> int:\n"
+                    "    # remove-only comment\n"
+                    "    return 20\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    "    return _resolve(name)\n"
+                ),
+                (
+                    "def _resolve(name: str) -> int:\n"
+                    "    return 20\n\n"
+                    "def __getattr__(name: str) -> int:\n"
+                    "    return _resolve(name)\n"
+                ),
+                False,
+                id="def-getattr-helper-comment-only-deletion-control",
+            ),
+        ],
+    )
+    def test_deletion_only_edit_in_getattr_helper_selects_dynamic_caller(
+        self,
+        git_repo: Path,
+        base_provider: str,
+        updated_provider: str,
+        expect_selected: bool,
+    ) -> None:
+        """Round-1: deletion-only edit inside helper called/aliased by __getattr__ selects dynamic callers."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/provider.py": base_provider,
+                "tests/test_provider.py": (
+                    "import pytest\n"
+                    "from pkg.provider import DYN\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_reads_dyn() -> None:\n"
+                    "    assert DYN == 20\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/provider.py": updated_provider},
+            message="deletion-only edit in __getattr__ helper",
+        )
+        provider_path = feature_paths["pkg/provider.py"].resolve()
+        node_id = "tests/test_provider.py::test_reads_dyn"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_provider.py"].resolve(),
+                test_name="test_reads_dyn",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[provider_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"expected should_run_tests={expect_selected} for deletion-only helper edit, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"expected affected node_ids={expected_node_ids}, got {actual_node_ids}"
+        )
+
+    def test_clean_depth4_conftest_chain_unmodified_symbol_excluded(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Round-2: clean depth-4+ conftest chain importing only unmodified symbol excludes test."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/leaf.py": (
+                    "def modified_func() -> int:\n    return 1\n\ndef other_func() -> int:\n    return 10\n"
+                ),
+                "pkg/c3.py": "from pkg.leaf import other_func\n\ndef step3() -> int:\n    return other_func()\n",
+                "pkg/c2.py": "from pkg.c3 import step3\n\ndef step2() -> int:\n    return step3()\n",
+                "pkg/c1.py": "from pkg.c2 import step2\n\ndef step1() -> int:\n    return step2()\n",
+                "tests/conftest.py": (
+                    "import pytest\nfrom pkg.c1 import step1\n\n@pytest.fixture\ndef deep_fx() -> int:\n    return step1()\n"
+                ),
+                "tests/test_case.py": (
+                    "import pytest\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_clean_depth4(deep_fx: int) -> None:\n"
+                    "    assert deep_fx == 10\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/leaf.py": (
+                    "def modified_func() -> int:\n    return 2\n\ndef other_func() -> int:\n    return 10\n"
+                ),
+            },
+            message="modify only leaf.modified_func",
+        )
+        leaf_path = feature_paths["pkg/leaf.py"].resolve()
+        node_id = "tests/test_case.py::test_clean_depth4"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_case.py"].resolve(),
+                test_name="test_clean_depth4",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        marked = analyzer.marked_tests[node_id]
+        assert leaf_path not in marked.conftest_dependencies, (
+            f"test precondition violated: {leaf_path} must be beyond shallow conftest closure"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[leaf_path])
+        assert impact.should_run_tests is False, (
+            f"clean depth-4 conftest chain importing only unmodified symbol must exclude test, got {impact}"
+        )
+        assert impact.affected_tests == [], f"expected no affected tests, got {impact.affected_tests}"
+
+    def test_mixed_diff_deletion_in_getattr_helper_selects_dynamic_caller(
+        self,
+        git_repo: Path,
+    ) -> None:
+        """Round-2: mixed diff with deletion in __getattr__ helper and edit in unrelated() selects dynamic caller."""
+        base_provider = (
+            "def _resolve(name: str) -> int:\n"
+            '    if name == "DYN":\n'
+            "        return 10\n"
+            "    return 20\n\n"
+            "def __getattr__(name: str) -> int:\n"
+            "    return _resolve(name)\n\n"
+            "def unrelated() -> int:\n"
+            "    return 1\n"
+        )
+        updated_provider = (
+            "def _resolve(name: str) -> int:\n"
+            "    return 20\n\n"
+            "def __getattr__(name: str) -> int:\n"
+            "    return _resolve(name)\n\n"
+            "def unrelated() -> int:\n"
+            "    value = 2\n"
+            "    return value\n"
+        )
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/provider.py": base_provider,
+                "tests/test_provider.py": (
+                    "import pytest\n"
+                    "from pkg.provider import DYN\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_reads_dyn() -> None:\n"
+                    "    assert DYN == 20\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/provider.py": updated_provider},
+            message="delete line in _resolve and edit unrelated",
+        )
+        provider_path = feature_paths["pkg/provider.py"].resolve()
+        classification = _extract_modified_symbols(
+            file_path=provider_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification is not None and "__getattr__" in classification.modified_symbols, (
+            f"expected '__getattr__' in modified_symbols for mixed deletion diff, got {classification}"
+        )
+
+        node_id = "tests/test_provider.py::test_reads_dyn"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_provider.py"].resolve(),
+                test_name="test_reads_dyn",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[provider_path])
+        assert impact.should_run_tests is True, (
+            f"mixed-diff deletion in __getattr__ helper must select caller, got {impact}"
+        )
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {node_id}, f"expected {node_id} selected, got {actual_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("hop_three_source", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "from pkg.leaf import *\n\ndef step_three() -> int:\n    return existing()\n",
+                True,
+                id="depth3-star-import-additive-change-selects-test",
+            ),
+            pytest.param(
+                "from pkg.leaf import existing\n\ndef step_three() -> int:\n    return existing()\n",
+                False,
+                id="depth3-explicit-import-additive-change-excluded-control",
+            ),
+        ],
+    )
+    def test_deep_star_import_additive_change_selects_test(
+        self,
+        git_repo: Path,
+        hop_three_source: str,
+        expect_selected: bool,
+    ) -> None:
+        """Round-2: depth-3+ star-import selects test on purely additive leaf change; non-star control stays excluded."""
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "pkg/__init__.py": "",
+                "pkg/leaf.py": "def existing() -> int:\n    return 1\n",
+                "pkg/hop_three.py": hop_three_source,
+                "pkg/hop_two.py": (
+                    "from pkg.hop_three import step_three\n\ndef step_two() -> int:\n    return step_three()\n"
+                ),
+                "pkg/entry.py": "from pkg.hop_two import step_two\n\ndef step_one() -> int:\n    return step_two()\n",
+                "tests/test_case.py": (
+                    "import pytest\n"
+                    "from pkg.entry import step_one\n\n"
+                    "@pytest.mark.smoke\n"
+                    "def test_deep_additive() -> None:\n"
+                    "    assert step_one() == 1\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={
+                "pkg/leaf.py": "def existing() -> int:\n    return 1\n\ndef added_symbol() -> int:\n    return 2\n",
+            },
+            message="add new symbol to leaf",
+        )
+        leaf_path = feature_paths["pkg/leaf.py"].resolve()
+        classification = _extract_modified_symbols(
+            file_path=leaf_path,
+            base_branch="main",
+            repo_root=git_repo,
+            github_pr_info=None,
+        )
+        assert classification == SymbolClassification(modified_symbols=set(), new_symbols={"added_symbol"}), (
+            f"test precondition violated: expected purely additive classification, got {classification}"
+        )
+
+        node_id = "tests/test_case.py::test_deep_additive"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_case.py"].resolve(),
+                test_name="test_deep_additive",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        marked = analyzer.marked_tests[node_id]
+        assert leaf_path not in marked.dependencies, (
+            f"test precondition violated: {leaf_path} must not have a shallow dependency route"
+        )
+        assert leaf_path not in marked.transitive_test_file_dependencies, (
+            f"test precondition violated: {leaf_path} must not be in shallow transitive deps"
+        )
+
+        impact = analyzer.analyze_impact(changed_files=[leaf_path])
+        assert impact.should_run_tests is expect_selected, (
+            f"expected should_run_tests={expect_selected} for deep additive change, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"expected affected node_ids={expected_node_ids}, got {actual_node_ids}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames=("base_files", "updated_models", "expected_untouched_in_graph"),
+        argvalues=[
+            pytest.param(
+                {
+                    "pkg/__init__.py": "",
+                    "pkg/external.py": (
+                        "class ExternalBase:\n    def run(self) -> int:\n        return self.helper()\n"
+                    ),
+                    "pkg/models.py": (
+                        "from pkg.external import ExternalBase\n\n"
+                        "class Child(ExternalBase):\n"
+                        "    def caller(self) -> int:\n"
+                        "        return super().run()\n\n"
+                        "    def helper(self) -> int:\n"
+                        "        return 1\n\n"
+                        "    def untouched(self) -> int:\n"
+                        "        return 99\n"
+                    ),
+                },
+                (
+                    "from pkg.external import ExternalBase\n\n"
+                    "class Child(ExternalBase):\n"
+                    "    def caller(self) -> int:\n"
+                    "        return super().run()\n\n"
+                    "    def helper(self) -> int:\n"
+                    "        return 2\n\n"
+                    "    def untouched(self) -> int:\n"
+                    "        return 99\n"
+                ),
+                True,
+                id="unresolved-external-base-super-fails-closed",
+            ),
+            pytest.param(
+                {
+                    "pkg/__init__.py": "",
+                    "pkg/models.py": (
+                        "class Base:\n"
+                        "    def run(self) -> int:\n"
+                        "        return self.step()\n\n"
+                        "    def step(self) -> int:\n"
+                        "        return self.value\n\n"
+                        "class Child(Base):\n"
+                        "    @property\n"
+                        "    def value(self) -> int:\n"
+                        "        return 1\n\n"
+                        "    def caller(self) -> int:\n"
+                        "        return super().run()\n\n"
+                        "    def untouched(self) -> int:\n"
+                        "        return 99\n"
+                    ),
+                },
+                (
+                    "class Base:\n"
+                    "    def run(self) -> int:\n"
+                    "        return self.step()\n\n"
+                    "    def step(self) -> int:\n"
+                    "        return self.value\n\n"
+                    "class Child(Base):\n"
+                    "    @property\n"
+                    "    def value(self) -> int:\n"
+                    "        return 2\n\n"
+                    "    def caller(self) -> int:\n"
+                    "        return super().run()\n\n"
+                    "    def untouched(self) -> int:\n"
+                    "        return 99\n"
+                ),
+                False,
+                id="same-module-inherited-self-step-chain-reaches-overridden-value",
+            ),
+        ],
+    )
+    def test_super_unresolved_base_and_inherited_chain_keep_caller_impacted(
+        self,
+        git_repo: Path,
+        base_files: dict[str, str],
+        updated_models: str,
+        expected_untouched_in_graph: bool,
+    ) -> None:
+        """Round-2: super() on unresolved base fails closed; inherited self.step()->self.value keeps caller impacted."""
+        symbol_map = _build_line_to_symbol_map(source=updated_models)
+        caller_callees = symbol_map.class_members["Child"].internal_calls["caller"]
+        assert ("untouched" in caller_callees) is expected_untouched_in_graph, (
+            f"unexpected Child.caller callees {caller_callees} "
+            f"(expected_untouched_in_graph={expected_untouched_in_graph})"
+        )
+
+        files = {
+            **base_files,
+            "tests/test_models.py": (
+                "import pytest\n"
+                "from pkg.models import Child\n\n"
+                "@pytest.mark.smoke\n"
+                "def test_calls_child_caller() -> None:\n"
+                "    assert Child().caller() == 2\n"
+            ),
+        }
+        base_paths = commit_repo_files(repo_path=git_repo, files=files, message="base")
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"pkg/models.py": updated_models},
+            message="modify Child member reached via super().run()",
+        )
+        models_path = feature_paths["pkg/models.py"].resolve()
+        node_id = "tests/test_models.py::test_calls_child_caller"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_models.py"].resolve(),
+                test_name="test_calls_child_caller",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[models_path])
+
+        assert impact.should_run_tests is True, (
+            f"modifying Child member via super().run() must select caller, got {impact}"
+        )
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == {node_id}, f"expected {node_id} selected, got {actual_node_ids}"
+
+    @pytest.mark.parametrize(
+        argnames=("conftest_source", "updated_helpers", "expect_selected"),
+        argvalues=[
+            pytest.param(
+                "from helpers import my_hook as pytest_configure\n",
+                (
+                    "def my_hook(config) -> int:\n"
+                    "    return 2\n\n"
+                    "def pytest_configure(config) -> int:\n"
+                    "    return 10\n\n"
+                    "def unrelated() -> int:\n"
+                    "    return 100\n"
+                ),
+                True,
+                id="aliased-reexported-pytest-configure-hook",
+            ),
+            pytest.param(
+                "from helpers import pytest_configure\n",
+                (
+                    "def my_hook(config) -> int:\n"
+                    "    return 1\n\n"
+                    "def pytest_configure(config) -> int:\n"
+                    "    return 20\n\n"
+                    "def unrelated() -> int:\n"
+                    "    return 100\n"
+                ),
+                True,
+                id="direct-reexported-pytest-configure-hook",
+            ),
+            pytest.param(
+                "from helpers import my_hook as pytest_configure\n",
+                (
+                    "def my_hook(config) -> int:\n"
+                    "    return 1\n\n"
+                    "def pytest_configure(config) -> int:\n"
+                    "    return 10\n\n"
+                    "def unrelated() -> int:\n"
+                    "    return 200\n"
+                ),
+                False,
+                id="unrelated-helper-edit-stays-excluded-control",
+            ),
+        ],
+    )
+    def test_reexported_pytest_hook_in_conftest_selects_fixtureless_test(
+        self,
+        git_repo: Path,
+        conftest_source: str,
+        updated_helpers: str,
+        expect_selected: bool,
+    ) -> None:
+        """Round-2: conftest.py re-exporting pytest_configure (aliased or direct) selects fixtureless marked test."""
+        base_helpers = (
+            "def my_hook(config) -> int:\n"
+            "    return 1\n\n"
+            "def pytest_configure(config) -> int:\n"
+            "    return 10\n\n"
+            "def unrelated() -> int:\n"
+            "    return 100\n"
+        )
+        base_paths = commit_repo_files(
+            repo_path=git_repo,
+            files={
+                "helpers.py": base_helpers,
+                "tests/conftest.py": conftest_source,
+                "tests/test_plain.py": (
+                    "import pytest\n\n@pytest.mark.smoke\ndef test_no_fixtures() -> None:\n    assert True\n"
+                ),
+            },
+            message="base",
+        )
+        feature_paths = create_feature_commit(
+            repo_path=git_repo,
+            files={"helpers.py": updated_helpers},
+            message="modify helpers",
+        )
+        helpers_path = feature_paths["helpers.py"].resolve()
+        node_id = "tests/test_plain.py::test_no_fixtures"
+        analyzer = MarkerTestAnalyzer(marker_expression="smoke", repo_root=git_repo, base_branch="main")
+        analyzer.marked_tests = {
+            node_id: MarkedTest(
+                file_path=base_paths["tests/test_plain.py"].resolve(),
+                test_name="test_no_fixtures",
+                node_id=node_id,
+            )
+        }
+        analyzer.analyze_dependencies()
+        impact = analyzer.analyze_impact(changed_files=[helpers_path])
+
+        assert impact.should_run_tests is expect_selected, (
+            f"expected should_run_tests={expect_selected} for conftest={conftest_source!r}, got {impact}"
+        )
+        expected_node_ids = {node_id} if expect_selected else set()
+        actual_node_ids = {entry["node_id"] for entry in impact.affected_tests}
+        assert actual_node_ids == expected_node_ids, (
+            f"expected affected node_ids={expected_node_ids}, got {actual_node_ids}"
         )
