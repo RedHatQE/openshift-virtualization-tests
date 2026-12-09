@@ -89,10 +89,13 @@ def passt_running_vm_pair(
 
 @pytest.mark.ipv4
 @pytest.mark.single_nic
-@pytest.mark.polarion("CNV-12427")
 def test_passt_connectivity_is_preserved_during_client_live_migration(
     admin_client: DynamicClient, passt_running_vm_pair: tuple[BaseVirtualMachine, BaseVirtualMachine]
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-52140 # <skip-jira-utils-check>
+    Polarion: CNV-12427
+    """
     with client_server_active_connection(
         client_vm=passt_running_vm_pair[0],
         server_vm=passt_running_vm_pair[1],
@@ -104,10 +107,13 @@ def test_passt_connectivity_is_preserved_during_client_live_migration(
 
 @pytest.mark.ipv4
 @pytest.mark.single_nic
-@pytest.mark.polarion("CNV-12428")
 def test_passt_connectivity_is_preserved_during_server_live_migration(
     admin_client: DynamicClient, passt_running_vm_pair: tuple[BaseVirtualMachine, BaseVirtualMachine]
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-52140 # <skip-jira-utils-check>
+    Polarion: CNV-12428
+    """
     with client_server_active_connection(
         client_vm=passt_running_vm_pair[0],
         server_vm=passt_running_vm_pair[1],
