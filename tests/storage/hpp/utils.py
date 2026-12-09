@@ -4,6 +4,7 @@ Utilities for Hostpath Provisioner CSI Custom Resource permutations tests
 
 import logging
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError
@@ -29,6 +30,9 @@ from utilities.storage import (
     verify_hpp_pool_pvcs_are_bound,
     wait_for_hpp_pods,
 )
+
+if TYPE_CHECKING:
+    from ocp_resources.namespace import Namespace
 
 LOGGER = logging.getLogger(__name__)
 
@@ -262,7 +266,7 @@ def verify_hpp_cr_deleted_successfully(
         )
 
 
-def clean_up_hpp_pool_resources(admin_client: DynamicClient, hco_namespace):
+def clean_up_hpp_pool_resources(admin_client: DynamicClient, hco_namespace: Namespace) -> None:
     """
     Delete the HPP pool PVCs and their Released PVs left behind after a pvcTemplate CR is deleted.
 
