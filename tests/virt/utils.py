@@ -4,13 +4,19 @@ import logging
 import re
 import shlex
 from contextlib import contextmanager
+from functools import cache
+from typing import Any, Generator
 
 import bitmath
+from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
+from ocp_resources.data_source import DataSource
 from ocp_resources.kubevirt import KubeVirt
+from ocp_resources.namespace import Namespace
 from ocp_resources.pod import Pod
 from ocp_resources.resource import Resource
 from pyhelper_utils.shell import run_ssh_commands
+from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.virt.constants import VIRT_PROCESS_MEMORY_LIMITS
@@ -33,6 +39,7 @@ from utilities.constants import (
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
     TIMEOUT_15SEC,
+    TIMEOUT_30MIN,
     TIMEOUT_30SEC,
 )
 from utilities.hco import (
@@ -41,7 +48,13 @@ from utilities.hco import (
     update_hco_annotations,
     wait_for_hco_conditions,
 )
-from utilities.infra import get_pod_by_name_prefix
+from utilities.infra import get_pod_by_name_prefix, is_jira_open
+from utilities.storage import (
+    create_dv,
+    create_or_update_data_source,
+    data_volume_template_with_source_ref_dict,
+    get_test_artifact_server_url,
+)
 from utilities.virt import (
     VirtualMachineForTests,
     fetch_pid_from_linux_vm,
@@ -194,6 +207,7 @@ def start_stress_on_vm(vm, stress_command):
         verify_wsl2_guest_works(vm=vm)
         command = f"wsl nohup bash -c '{stress_command}'"
     else:
+        run_ssh_commands(host=vm.ssh_exec, commands=shlex.split("sudo dnf install -y stress-ng"))
         command = stress_command
     run_ssh_commands(
         host=vm.ssh_exec,
@@ -507,3 +521,109 @@ def verify_guest_boot_time(vm_list, initial_boot_time):
         if initial_boot_time[vm.name] != current_boot_time:
             rebooted_vms[vm.name] = {"initial": initial_boot_time[vm.name], "current": current_boot_time}
     assert not rebooted_vms, f"Boot time changed for VMs:\n {rebooted_vms}"
+
+
+@cache
+def is_jira_67515_open():
+    return is_jira_open(jira_id="CNV-67515")
+
+
+def build_node_affinity_dict(values, key=None):
+    return {
+        "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [
+                    {
+                        "matchExpressions": [
+                            {
+                                "key": key or f"{Resource.ApiGroup.KUBERNETES_IO}/hostname",
+                                "operator": "In",
+                                "values": values,
+                            }
+                        ]
+                    }
+                ]
+            },
+        }
+    }
+
+
+def get_pod_memory_requests(pod_instance):
+    """Sum all memory requests of the pod's containers"""
+    memory_requests = bitmath.Byte(value=0)
+    for container in pod_instance.spec.containers:
+        if hasattr(container.resources.requests, "memory"):
+            memory_requests += bitmath.parse_string_unsafe(s=container.resources.requests.memory).to_KiB()
+    return memory_requests
+
+
+def get_non_terminated_pods(client, node):
+    return list(
+        Pod.get(
+            dyn_client=client,
+            field_selector=f"spec.nodeName={node.name},status.phase!=Succeeded,status.phase!=Failed",
+        )
+    )
+
+
+def get_or_create_golden_image_data_source(
+    admin_client: DynamicClient, golden_images_namespace: Namespace, os_dict: dict[str, Any]
+) -> Generator[DataSource, None, None]:
+    """Retrieves or creates a DataSource object in golden image namespace specified in the OS matrix.
+
+    Args:
+        admin_client (DynamicClient): Kubernetes dynamic client.
+        golden_images_namespace (Namespace): Namespace where golden images are stored.
+        os_dict (dict[str, Any]): dict of os params
+
+    Yields:
+        DataSource: DataSource object.
+    """
+
+    data_source_name = os_dict.get("data_source", "dummy")
+
+    data_source = DataSource(client=admin_client, name=data_source_name, namespace=golden_images_namespace.name)
+    if data_source.exists and data_source.source.exists:
+        LOGGER.info(f"DataSource {data_source_name} already exists and has a source pvc/snapshot.")
+        yield data_source
+    else:
+        LOGGER.warning(f"No DataSource {data_source_name} found or it doesn't have a source pvc/snapshot.")
+
+        with create_dv(
+            dv_name=data_source_name,
+            namespace=golden_images_namespace.name,
+            storage_class=py_config["default_storage_class"],
+            url=f"{get_test_artifact_server_url()}{os_dict['image_path']}",
+            size=os_dict["dv_size"],
+            client=admin_client,
+        ) as dv:
+            dv.wait_for_dv_success(timeout=TIMEOUT_30MIN)
+            yield from create_or_update_data_source(admin_client=admin_client, dv=dv)
+
+
+def get_data_volume_template_dict_with_default_storage_class(
+    data_source: DataSource, params: dict[str, Any] | None = None
+) -> dict[str, dict]:
+    """
+    Generates a dataVolumeTemplate dict with the py_config based storage class.
+
+    Args:
+        data_source (DataSource): The data source object used to create the data volume template.
+        params (dict[str, Any]): dict of request.param passed to pytest fixture.
+
+    Returns:
+        dict[str, dict]: A dict representing the dataVolumeTemplate to be used in VM spec.
+    """
+    params = params or {}
+    data_volume_template = data_volume_template_with_source_ref_dict(data_source=data_source)
+    if storage_class_params := params.get("storage_class"):
+        data_volume_template["spec"]["storage"]["storageClassName"] = storage_class_params["name"]
+        data_volume_template["spec"]["storage"]["accessModes"] = [storage_class_params["access_mode"]]
+        data_volume_template["spec"]["storage"]["volumeMode"] = storage_class_params["volume_mode"]
+    else:
+        default_sc_config = py_config["default_storage_class_configuration"]
+        data_volume_template["spec"]["storage"]["storageClassName"] = py_config["default_storage_class"]
+        data_volume_template["spec"]["storage"]["accessModes"] = [default_sc_config["access_mode"]]
+        data_volume_template["spec"]["storage"]["volumeMode"] = default_sc_config["volume_mode"]
+
+    return data_volume_template

@@ -3,14 +3,21 @@ import logging
 import re
 import shlex
 from datetime import datetime, timedelta, timezone
+from typing import Generator, Optional
 
 import bitmath
 import pytest
+from kubernetes.dynamic import DynamicClient
+from ocp_resources.data_source import DataSource
+from ocp_resources.namespace import Namespace
+from ocp_resources.template import Template
 from packaging import version
 from pyhelper_utils.shell import run_ssh_commands
+from pytest import FixtureRequest
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.virt.cluster.common_templates.constants import HYPERV_FEATURES_LABELS_DOM_XML
+from tests.virt.utils import get_or_create_golden_image_data_source
 from utilities.constants import (
     OS_FLAVOR_RHEL,
     OS_FLAVOR_WINDOWS,
@@ -25,7 +32,7 @@ from utilities.infra import (
     run_virtctl_command,
 )
 from utilities.ssp import get_windows_os_info
-from utilities.virt import delete_guestosinfo_keys, get_virtctl_os_info
+from utilities.virt import VirtualMachineForTestsFromTemplate, delete_guestosinfo_keys, get_virtctl_os_info
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,24 +55,7 @@ def vm_os_version(vm):
 
 
 def restart_qemu_guest_agent_service(vm):
-    qemu_kvm_version = vm.privileged_vmi.virt_launcher_pod.execute(
-        command=shlex.split("/usr/libexec/qemu-kvm --version | grep kvm"),
-        container="compute",
-    )
-    qemu_guest_agent_version = get_linux_guest_agent_version(ssh_exec=vm.ssh_exec)
-    if version.parse(qemu_kvm_version.split()[3]) >= version.parse("5.1.0") and version.parse(
-        qemu_guest_agent_version
-    ) >= version.parse("4.2.0-40"):
-        return
-
-    LOGGER.warning(
-        f"Restart qemu-guest-agent service, qemu KVM version: {qemu_kvm_version},"
-        f"qemu-guest-agent version: {qemu_guest_agent_version}"
-    )
-    run_ssh_commands(
-        host=vm.ssh_exec,
-        commands=shlex.split("sudo systemctl restart qemu-guest-agent"),
-    )
+    run_ssh_commands(host=vm.ssh_exec, commands=shlex.split("sudo systemctl restart qemu-guest-agent"))
 
 
 # Guest agent data comparison functions.
@@ -379,16 +369,16 @@ def get_virtctl_user_info(vm):
         return
     for user in json.loads(output)["items"]:
         return {
-            "userName": user["userName"],
-            "loginTime": int(user["loginTime"]),
+            "userName": user.get("userName"),
+            "loginTime": int(user.get("loginTime", 0)),
         }
 
 
 def get_cnv_user_info(vm):
     for user in vm.vmi.guest_user_info["items"]:
         return {
-            "userName": user["userName"],
-            "loginTime": int(user["loginTime"]),
+            "userName": user.get("userName"),
+            "loginTime": int(user.get("loginTime", 0)),
         }
 
 
@@ -396,8 +386,8 @@ def get_libvirt_user_info(vm):
     userinfo = execute_virsh_qemu_agent_command(vm=vm, command="guest-get-users")
     for user in userinfo:
         return {
-            "userName": user["user"],
-            "loginTime": int(user["login-time"]),
+            "userName": user.get("user"),
+            "loginTime": int(user.get("login-time", 0)),
         }
 
 
@@ -618,3 +608,44 @@ def assert_windows_efi(vm):
         tcp_timeout=TCP_TIMEOUT_30SEC,
     )[0]
     assert "\\EFI\\Microsoft\\Boot\\bootmgfw.efi" in out, f"EFI boot not found in path. bcdedit output:\n{out}"
+
+
+def get_matrix_os_golden_image_data_source(
+    admin_client: DynamicClient, golden_images_namespace: Namespace, os_matrix: dict[str, dict]
+) -> Generator[DataSource, None, None]:
+    """Retrieves or creates a DataSource object in golden image namespace specified in the OS matrix.
+
+    Args:
+        admin_client (DynamicClient): Kubernetes dynamic client.
+        golden_images_namespace (Namespace): Namespace where golden images are stored.
+        os_matrix (dict[str, dict]): *_os_matrix dict
+
+    Yields:
+        DataSource: DataSource object.
+    """
+
+    yield from get_or_create_golden_image_data_source(
+        admin_client=admin_client, golden_images_namespace=golden_images_namespace, os_dict=os_matrix[[*os_matrix][0]]
+    )
+
+
+def matrix_os_vm_from_template(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    data_source_object: DataSource,
+    os_matrix: dict[str, dict],
+    request: Optional[FixtureRequest] = None,
+    data_volume_template: Optional[dict[str, dict]] = None,
+) -> VirtualMachineForTestsFromTemplate:
+    param_dict = request.param if request else {}
+    os_matrix_key = [*os_matrix][0]
+
+    return VirtualMachineForTestsFromTemplate(
+        name=os_matrix_key,
+        namespace=namespace.name,
+        client=unprivileged_client,
+        data_source=data_source_object,
+        labels=Template.generate_template_labels(**os_matrix[os_matrix_key]["template_labels"]),
+        data_volume_template=data_volume_template,
+        vm_dict=param_dict.get("vm_dict"),
+    )
