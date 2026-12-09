@@ -144,7 +144,7 @@ def vm_localnet_1(
     namespace_localnet_1: Namespace,
     cudn_localnet: libcudn.ClusterUserDefinedNetwork,
     cudn_localnet_no_vlan: libcudn.ClusterUserDefinedNetwork,
-    cpu_for_migration: str | None,
+    modern_cpu_for_migration: str | None,
 ) -> Generator[BaseVirtualMachine]:
     """
     Creates a VM with two interfaces:
@@ -188,7 +188,7 @@ def vm_localnet_1(
             )
         ),
         affinity=LOCALNET_VM_ANTI_AFFINITY,
-        cpu_model=cpu_for_migration,
+        cpu_model=modern_cpu_for_migration,
     ) as vm:
         yield vm
 
@@ -200,7 +200,7 @@ def vm_localnet_2(
     ipv6_localnet_address_pool: Generator[IPv6Interface],
     cudn_localnet: libcudn.ClusterUserDefinedNetwork,
     unprivileged_client: DynamicClient,
-    cpu_for_migration: str | None,
+    modern_cpu_for_migration: str | None,
 ) -> Generator[BaseVirtualMachine]:
     with localnet_vm(
         namespace=namespace_localnet_2.name,
@@ -224,7 +224,7 @@ def vm_localnet_2(
             )
         ),
         affinity=LOCALNET_VM_ANTI_AFFINITY,
-        cpu_model=cpu_for_migration,
+        cpu_model=modern_cpu_for_migration,
     ) as vm:
         yield vm
 
