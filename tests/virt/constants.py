@@ -1,5 +1,8 @@
+from copy import deepcopy
+
 import bitmath
 
+from tests.os_params import WINDOWS_10, WINDOWS_11
 from utilities.constants import Images
 
 VIRT_PROCESS_MEMORY_LIMITS = {
@@ -14,6 +17,12 @@ CIRROS_OS = {
     "image_path": f"{Images.Cirros.DIR}/{Images.Cirros.QCOW2_IMG}",
     "dv_size": Images.Cirros.DEFAULT_DV_SIZE,
 }
+
+
+WINDOWS_10_WSL = deepcopy(WINDOWS_10)
+WINDOWS_11_WSL = deepcopy(WINDOWS_11)
+WINDOWS_10_WSL["image_path"] = f"{Images.Windows.UEFI_WIN_DIR}/{Images.Windows.WIN10_WSL2_IMG}"
+WINDOWS_11_WSL["image_path"] = f"{Images.Windows.DIR}/{Images.Windows.WIN11_WSL2_IMG}"
 
 
 # ACRQ

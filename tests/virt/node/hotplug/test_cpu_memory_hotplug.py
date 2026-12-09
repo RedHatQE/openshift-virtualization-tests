@@ -3,8 +3,8 @@ import logging
 import pytest
 from kubernetes.dynamic.exceptions import UnprocessibleEntityError
 from ocp_resources.virtual_machine_snapshot import VirtualMachineSnapshot
-from pytest_testconfig import config as py_config
 
+from tests.os_params import RHEL_LATEST, RHEL_LATEST_LABELS, WINDOWS_LATEST, WINDOWS_LATEST_LABELS
 from tests.utils import (
     assert_guest_os_memory_amount,
     assert_restart_required_condition,
@@ -13,11 +13,12 @@ from tests.utils import (
 )
 from utilities.constants import (
     FIVE_GI_MEMORY,
+    FOUR_CPU_SOCKETS,
     FOUR_GI_MEMORY,
+    SIX_CPU_SOCKETS,
     SIX_GI_MEMORY,
     TEN_CPU_SOCKETS,
     TWELVE_GI_MEMORY,
-    Images,
 )
 from utilities.virt import (
     migrate_vm_and_verify,
@@ -29,16 +30,6 @@ pytestmark = [pytest.mark.rwx_default_storage, pytest.mark.data_collector_scope(
 
 LOGGER = logging.getLogger(__name__)
 TESTS_CLASS_NAME = "TestCPUHotPlug"
-
-LATEST_WINDOWS_OS_DICT = py_config.get("latest_windows_os_dict", {})
-
-INITIAL_CPU_SOCKETS = 2
-INITIAL_CPU_CORES = 2
-INITIAL_CPU_THREADS = 1
-
-TARGET_CPU_SOCKETS = INITIAL_CPU_SOCKETS + 1
-
-EXPECTED_GUEST_VCPUS = INITIAL_CPU_CORES * TARGET_CPU_SOCKETS * INITIAL_CPU_THREADS
 
 
 @pytest.fixture()
@@ -59,38 +50,16 @@ def hotplug_vm_snapshot(hotplugged_vm):
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_scope_class, hotplugged_vm",
+    "golden_image_data_source_for_test_scope_class, hotplugged_vm",
     [
         pytest.param(
-            {
-                "dv_name": "dv-rhel-latest-vm",
-                "image": py_config["latest_rhel_os_dict"]["image_path"],
-                "storage_class": py_config["default_storage_class"],
-                "dv_size": Images.Rhel.DEFAULT_DV_SIZE,
-            },
-            {
-                "template_labels": py_config["latest_rhel_os_dict"]["template_labels"],
-                "vm_name": "rhel-latest-cpu-hotplug-vm",
-                "cpu_cores": INITIAL_CPU_CORES,
-                "cpu_sockets": INITIAL_CPU_SOCKETS,
-                "cpu_threads": INITIAL_CPU_THREADS,
-            },
+            {"os_dict": RHEL_LATEST},
+            {"template_labels": RHEL_LATEST_LABELS, "vm_name": "rhel-latest-cpu-hotplug-vm"},
             id="RHEL-VM",
         ),
         pytest.param(
-            {
-                "dv_name": "dv-windows-latest-vm",
-                "image": LATEST_WINDOWS_OS_DICT.get("image_path"),
-                "storage_class": py_config["default_storage_class"],
-                "dv_size": Images.Windows.DEFAULT_DV_SIZE,
-            },
-            {
-                "template_labels": LATEST_WINDOWS_OS_DICT.get("template_labels"),
-                "vm_name": "windows-latest-cpu-hotplug-vm",
-                "cpu_cores": INITIAL_CPU_CORES,
-                "cpu_sockets": INITIAL_CPU_SOCKETS,
-                "cpu_threads": INITIAL_CPU_THREADS,
-            },
+            {"os_dict": WINDOWS_LATEST},
+            {"template_labels": WINDOWS_LATEST_LABELS, "vm_name": "windows-latest-cpu-hotplug-vm"},
             id="WIN-VM",
             marks=[pytest.mark.special_infra, pytest.mark.high_resource_vm],
         ),
@@ -99,12 +68,12 @@ def hotplug_vm_snapshot(hotplugged_vm):
 )
 class TestCPUHotPlug:
     @pytest.mark.parametrize(
-        "hotplugged_sockets_memory_guest", [pytest.param({"sockets": TARGET_CPU_SOCKETS})], indirect=True
+        "hotplugged_sockets_memory_guest", [pytest.param({"sockets": SIX_CPU_SOCKETS})], indirect=True
     )
     @pytest.mark.dependency(name=f"{TESTS_CLASS_NAME}::hotplug_cpu")
     @pytest.mark.polarion("CNV-10695")
     def test_hotplug_cpu(self, hotplugged_sockets_memory_guest, hotplugged_vm):
-        wait_for_guest_os_cpu_count(vm=hotplugged_vm, spec_cpu_amount=EXPECTED_GUEST_VCPUS)
+        wait_for_guest_os_cpu_count(vm=hotplugged_vm, spec_cpu_amount=SIX_CPU_SOCKETS)
 
     @pytest.mark.dependency(depends=[f"{TESTS_CLASS_NAME}::hotplug_cpu"])
     @pytest.mark.polarion("CNV-10696")
@@ -118,7 +87,7 @@ class TestCPUHotPlug:
 
     @pytest.mark.parametrize(
         "hotplugged_sockets_memory_guest",
-        [pytest.param({"sockets": INITIAL_CPU_SOCKETS, "skip_migration": True})],
+        [pytest.param({"sockets": FOUR_CPU_SOCKETS, "skip_migration": True})],
         indirect=True,
     )
     @pytest.mark.dependency(depends=[f"{TESTS_CLASS_NAME}::hotplug_cpu"])
@@ -137,33 +106,16 @@ class TestCPUHotPlug:
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_scope_class, hotplugged_vm",
+    "golden_image_data_source_for_test_scope_class, hotplugged_vm",
     [
         pytest.param(
-            {
-                "dv_name": "dv-rhel-latest-vm",
-                "image": py_config["latest_rhel_os_dict"]["image_path"],
-                "storage_class": py_config["default_storage_class"],
-                "dv_size": Images.Rhel.DEFAULT_DV_SIZE,
-            },
-            {
-                "template_labels": py_config["latest_rhel_os_dict"]["template_labels"],
-                "vm_name": "rhel-latest-memory-hotplug-vm",
-            },
+            {"os_dict": RHEL_LATEST},
+            {"template_labels": RHEL_LATEST_LABELS, "vm_name": "rhel-latest-memory-hotplug-vm"},
             id="RHEL-VM",
         ),
         pytest.param(
-            {
-                "dv_name": "dv-windows-latest-vm",
-                "image": f"{Images.Windows.DIR}/{Images.Windows.WIN11_IMG}",
-                "storage_class": py_config["default_storage_class"],
-                "dv_size": Images.Windows.DEFAULT_DV_SIZE,
-            },
-            {
-                "template_labels": py_config.get("latest_windows_os_dict", {}).get("template_labels"),
-                "vm_name": "windows-latest-cpu-hotplug-vm",
-                "cpu_cores": INITIAL_CPU_CORES,
-            },
+            {"os_dict": WINDOWS_LATEST},
+            {"template_labels": WINDOWS_LATEST_LABELS, "vm_name": "windows-latest-memory-hotplug-vm"},
             id="WIN-VM",
             marks=[pytest.mark.special_infra, pytest.mark.high_resource_vm],
         ),
