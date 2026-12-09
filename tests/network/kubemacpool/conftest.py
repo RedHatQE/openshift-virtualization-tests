@@ -1,14 +1,15 @@
 import pytest
 from ocp_resources.network_addons_config import NetworkAddonsConfig
 from ocp_resources.resource import ResourceEditor
+from utilities.constants.networking import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
+from utilities.data_utils import name_prefix
 
-from utilities.constants import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
+from libs.vm.oper import run_vm
+from tests.network.kubemacpool import utils as kmp_utils
 from utilities.hco import ResourceEditorValidateHCOReconcile
-from utilities.infra import create_ns, get_node_selector_dict, name_prefix
+from utilities.infra import create_ns, get_node_selector_dict
 from utilities.network import network_device, network_nad
 from utilities.virt import VirtualMachineForTests, fedora_vm_body
-
-from . import utils as kmp_utils
 
 
 @pytest.fixture(scope="module")
@@ -221,16 +222,22 @@ def vm_b(
 
 @pytest.fixture(scope="class")
 def running_vm_a(vm_a):
-    vm_a.start(wait=True)
-    vm_a.wait_for_agent_connected()
-    return vm_a
+    return run_vm(
+        vm=vm_a,
+        ip_addresses_by_spec_net_name={
+            iface_config.name: [str(iface_config.ip_address)] for iface_config in vm_a.iface_config.values()
+        },
+    )
 
 
 @pytest.fixture(scope="class")
 def running_vm_b(vm_b):
-    vm_b.start(wait=True)
-    vm_b.wait_for_agent_connected()
-    return vm_b
+    return run_vm(
+        vm=vm_b,
+        ip_addresses_by_spec_net_name={
+            iface_config.name: [str(iface_config.ip_address)] for iface_config in vm_b.iface_config.values()
+        },
+    )
 
 
 @pytest.fixture(scope="function")

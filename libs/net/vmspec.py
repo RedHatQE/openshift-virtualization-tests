@@ -1,5 +1,11 @@
+import ipaddress
 from collections.abc import Callable
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
+
+from ocp_resources.utils.resource_constants import ResourceConstants
+
+if TYPE_CHECKING:
+    from utilities.virt import VirtualMachineForTests
 
 from kubernetes.dynamic.client import ResourceField
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
@@ -110,3 +116,165 @@ def add_volume_disk(vmi_spec: VMISpec, volume: Volume, disk: SpecDisk) -> VMISpe
     vmi_spec.domain.devices.disks = vmi_spec.domain.devices.disks or []
     vmi_spec.domain.devices.disks.append(disk)
     return vmi_spec
+
+
+def _lookup_first_ip_address(
+    ip_addresses: list[str],
+    ip_family: int,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    return next((ip for ip_addr in ip_addresses if (ip := ipaddress.ip_address(ip_addr)).version == ip_family), None)
+
+
+def wait_for_ifaces_status(
+    vm: BaseVirtualMachine | VirtualMachineForTests,
+    ip_addresses_by_spec_net_name: dict[str, list[str]],
+) -> None:
+    """Wait for all VM interfaces to be ready.
+
+    Args:
+        vm: The virtual machine to wait for.
+        ip_addresses_by_spec_net_name: Mapping of spec network name to its expected IP addresses.
+            Primary (masquerade) interfaces are detected automatically from the VM spec.
+    """
+    for iface in vm.instance.spec.template.spec.domain.devices.interfaces:
+        if iface.masquerade is not None:
+            lookup_iface_status(vm=vm, iface_name=iface.name)
+        else:
+            lookup_iface_status(
+                vm=vm,
+                iface_name=iface.name,
+                predicate=lambda iface_status: (
+                    "guest-agent" in iface_status["infoSource"]
+                    and all(
+                        ip in iface_status.get("ipAddresses", []) for ip in ip_addresses_by_spec_net_name[iface.name]
+                    )
+                ),
+            )
+
+
+def wait_for_vmi_condition_status(
+    vm: BaseVirtualMachine,
+    condition: str,
+    status: str = ResourceConstants.Condition.Status.TRUE,
+    timeout: int = 300,
+    resource_version: str | None = None,
+) -> None:
+    """Wait for a VMI status condition using the Kubernetes Watch API.
+
+    Args:
+        vm: The virtual machine to watch.
+        condition: Condition type to wait for (e.g. "MigrationRequired").
+        status: Expected condition status ("True" or "False"). Defaults to "True".
+        timeout: Maximum seconds to wait.
+        resource_version: VMI resource version captured before the triggering action.
+            Ensures no condition transitions are missed between the action and this call.
+
+    Raises:
+        VMIConditionNotReachedError: If the condition is not reached within timeout.
+    """
+    vmi = vm.vmi
+    vmi_instance = vmi.instance
+    existing_conditions = vmi_instance.status.conditions
+    if existing_conditions and _vmi_condition_set(
+        existing_conditions=existing_conditions, required_condition=condition, status=status
+    ):
+        return
+
+    watch_from_resource_version = resource_version or vmi_instance.metadata.resourceVersion
+    for event in vmi.watcher(timeout=timeout, resource_version=watch_from_resource_version):
+        if event["type"] != "MODIFIED":
+            continue
+        existing_conditions = event["object"].status.conditions
+        if existing_conditions and _vmi_condition_set(
+            existing_conditions=existing_conditions, required_condition=condition, status=status
+        ):
+            return
+
+    raise VMIConditionNotReachedError(
+        f"VMI {vm.name}: condition {condition}={status} was not reached within {timeout}s."
+    )
+
+
+def wait_for_no_vmi_condition(
+    vm: BaseVirtualMachine,
+    condition: str,
+    timeout: int = 300,
+    resource_version: str | None = None,
+) -> None:
+    """Wait until a VMI status condition is absent or False.
+
+    Succeeds when the condition is either removed from the array or set to False.
+
+    Args:
+        vm: The virtual machine to watch.
+        condition: Condition type to wait on (e.g. "MigrationRequired").
+        timeout: Maximum seconds to wait.
+        resource_version: VMI resource version captured before the triggering action.
+            Ensures no condition transitions are missed between the action and this call.
+
+    Raises:
+        VMIConditionStillPresentError: If the condition is still True or present after timeout.
+    """
+    vmi = vm.vmi
+    vmi_instance = vmi.instance
+    existing_conditions = vmi_instance.status.conditions
+    if existing_conditions and _vmi_condition_not_set(
+        existing_conditions=existing_conditions, required_condition=condition
+    ):
+        return
+
+    watch_from_resource_version = resource_version or vmi_instance.metadata.resourceVersion
+    for event in vmi.watcher(timeout=timeout, resource_version=watch_from_resource_version):
+        if event["type"] != "MODIFIED":
+            continue
+        existing_conditions = event["object"].status.conditions
+        if existing_conditions and _vmi_condition_not_set(
+            existing_conditions=existing_conditions, required_condition=condition
+        ):
+            return
+
+    raise VMIConditionStillPresentError(f"VMI {vm.name}: condition {condition} is still present after {timeout}s.")
+
+
+def _vmi_condition_set(existing_conditions: list[ResourceField], required_condition: str, status: str) -> bool:
+    return any(cond.type == required_condition and cond.status == status for cond in existing_conditions)
+
+
+def _vmi_condition_not_set(existing_conditions: list[ResourceField], required_condition: str) -> bool:
+    return all(
+        cond.status == ResourceConstants.Condition.Status.FALSE
+        for cond in existing_conditions
+        if cond.type == required_condition
+    )
+
+
+def patch_nad_references(vm: BaseVirtualMachine, nad_name_by_net: dict[str, str]) -> None:
+    """Patch network NAD references without waiting for the change to be applied.
+
+    The caller is responsible for waiting on the appropriate VMI condition after this call.
+
+    Args:
+        vm: The virtual machine to update.
+        nad_name_by_net: Mapping of spec network name to new NAD name.
+    """
+    networks = deepcopy(vm.template_spec.networks) or []
+    for network in networks:
+        if network.name in nad_name_by_net and network.multus:
+            network.multus.networkName = nad_name_by_net[network.name]
+    vm.set_networks(networks=networks)
+
+
+def update_nad_references(vm: BaseVirtualMachine, nad_name_by_net: dict[str, str]) -> None:
+    """Update network NAD references and wait for the change to be fully applied.
+
+    Patches the VM spec atomically, then waits for the MigrationRequired condition to
+    appear (change detected) and disappear (migration completed).
+
+    Args:
+        vm: The virtual machine to update.
+        nad_name_by_net: Mapping of spec network name to new NAD name.
+    """
+    resource_version = vm.vmi.instance.metadata.resourceVersion
+    patch_nad_references(vm=vm, nad_name_by_net=nad_name_by_net)
+    wait_for_vmi_condition_status(vm=vm, condition="MigrationRequired", resource_version=resource_version)
+    wait_for_no_vmi_condition(vm=vm, condition="MigrationRequired")
