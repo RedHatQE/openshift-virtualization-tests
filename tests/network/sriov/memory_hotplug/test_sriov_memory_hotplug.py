@@ -32,17 +32,18 @@ class TestSriovMemoryHotplug:
           SR-IOV network
     """
 
-    @pytest.mark.polarion("CNV-16278")
     def test_vmi_status(
         self,
         sriov_vm_with_max_guest,
         sriov_network,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-69778 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-78566 # <skip-jira-utils-check>
+        Polarion: CNV-16278
+
         Test that after memory hot-plug on SR-IOV VM, the VMI status reflects the
         new memory and the SR-IOV interface is present in the VMI status.
-
-        Jira: https://redhat.atlassian.net/browse/CNV-69778  # <skip-jira-utils-check>
 
         Preconditions:
             - A running under-test VM with an SR-IOV interface, 1Gi initial
@@ -65,7 +66,6 @@ class TestSriovMemoryHotplug:
             predicate=lambda iface: all(source in iface["infoSource"] for source in ("domain", "guest-agent")),
         )
 
-    @pytest.mark.polarion("CNV-16279")
     def test_connectivity(
         self,
         subtests,
@@ -74,9 +74,11 @@ class TestSriovMemoryHotplug:
         sriov_network,
     ):
         """
-        Test that SR-IOV connectivity is preserved after memory hot-plug.
+        Jira: https://redhat.atlassian.net/browse/CNV-69778 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-78566 # <skip-jira-utils-check>
+        Polarion: CNV-16279
 
-        Jira: https://redhat.atlassian.net/browse/CNV-69778  # <skip-jira-utils-check>
+        Test that SR-IOV connectivity is preserved after memory hot-plug.
 
         Preconditions:
             - Under-test VM after memory hot-plug with SR-IOV interface present
