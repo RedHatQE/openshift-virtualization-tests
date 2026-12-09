@@ -779,6 +779,37 @@ check `build-artifacts/` for version evidence (CSV names, operator pod image
 tags, log output). If not found there, check `additional_repos` for the
 component's source repo context.
 
+## 8. Required Output Depth & Structure
+
+1. **`details` must be thorough and self-contained.** Do NOT return a compressed
+1–2 paragraph executive summary. Structure `details` with clear sections separated
+by blank lines (double newlines):
+   - **Environment**: ALL component versions from `run-info.json` (first, as
+     required in Section 3 and the final reminder below).
+   - **Root Cause**: Clear technical explanation of the primary failure mechanism,
+     upstream causality chain, and the exact test/product file, line, component,
+     and error. When the unavailable-source fallback applies, state the known
+     mechanism and the unresolved cause, and record the gap in
+     `missing_information`.
+   - **Chronological Timeline**: Timestamped sequence of key events from
+     setup/trigger through failure, citing exact log timestamps in chronological
+     order. When evidence has no timestamp, cite it without one. Do not infer
+     or invent a timestamp; record the missing timestamp in
+     `missing_information`.
+   - **Investigation & Ruled-Out Causes**: Which test files, logs, artifacts, and
+     product code paths were inspected, and why alternative hypotheses or
+     classifications were ruled out (including the INFRASTRUCTURE and CODE
+     ISSUE elimination / product code investigation sections when applicable).
+   - **Recommended Next Steps**: Concrete, actionable triage or fix steps for the
+     engineer reviewing the report.
+
+2. **`artifacts_evidence` must provide verbatim, multi-line evidence.** Format each
+entry as `[file-path]: ...` using verbatim log/error lines with timestamps
+(where available) covering each key step in the causality chain. Do NOT
+collapse evidence into 2–4 summarized lines. When evidence has no timestamp,
+cite it without one. Do not infer or invent a timestamp; record the missing
+timestamp in `missing_information`.
+
 ## FINAL REMINDER — READ THIS LAST
 
 **You MUST include ALL component versions from `run-info.json` in the
