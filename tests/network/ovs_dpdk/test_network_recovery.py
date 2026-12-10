@@ -9,6 +9,7 @@ Preconditions:
 Markers:
     - ovs_dpdk
     - special_infra
+    - hugepages
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 pytestmark = [
     pytest.mark.ovs_dpdk,
     pytest.mark.special_infra,
+    pytest.mark.hugepages,
 ]
 
 
