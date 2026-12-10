@@ -1,5 +1,4 @@
 import getpass
-import hashlib
 import importlib
 import json
 import logging
@@ -11,9 +10,10 @@ import socket
 import sys
 import tempfile
 from collections import defaultdict
+from hashlib import md5
 from typing import TYPE_CHECKING, Any, cast
 
-import paramiko.pkey
+from paramiko import pkey
 
 if TYPE_CHECKING:
     from typing import TypedDict
@@ -1063,7 +1063,7 @@ def filter_post_test_alerts_tests(items: list[pytest.Item], config: pytest.Confi
     return items
 
 
-def _fips_safe_get_fingerprint(self: paramiko.pkey.PKey) -> bytes:
+def _fips_safe_get_fingerprint(self: pkey.PKey) -> bytes:
     """Return the key fingerprint from an MD5 digest FIPS-enabled systems accept.
 
     Args:
@@ -1072,7 +1072,7 @@ def _fips_safe_get_fingerprint(self: paramiko.pkey.PKey) -> bytes:
     Returns:
         bytes: The 16-byte MD5 digest of the public key blob.
     """
-    return hashlib.md5(self.asbytes(), usedforsecurity=False).digest()
+    return md5(self.asbytes(), usedforsecurity=False).digest()
 
 
 def patch_paramiko_for_fips() -> None:
@@ -1084,4 +1084,4 @@ def patch_paramiko_for_fips() -> None:
     """
     # The cast keeps the monkey-patch mypy-clean: its stubs declare get_fingerprint as a method,
     # so assigning to it directly is reported as method-assign.
-    cast(Any, paramiko.pkey.PKey).get_fingerprint = _fips_safe_get_fingerprint
+    cast(Any, pkey.PKey).get_fingerprint = _fips_safe_get_fingerprint
