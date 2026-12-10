@@ -78,8 +78,13 @@ def shared_iscsi_luns(
     )
     storage_class = StorageClass(name=TRIDENT_ISCSI_STORAGE_CLASS, client=admin_client)
     assert storage_class.exists, f"Create StorageClass {storage_class.name} before running the WSFC test"
-    assert storage_class.instance.provisioner == TRIDENT_CSI_PROVISIONER, (
+    storage_class_info = storage_class.instance
+    assert storage_class_info.provisioner == TRIDENT_CSI_PROVISIONER, (
         f"StorageClass {storage_class.name} must use the Trident CSI provisioner"
+    )
+    assert storage_class_info.reclaimPolicy == StorageClass.ReclaimPolicy.DELETE, (
+        f"StorageClass {storage_class.name} must use reclaimPolicy Delete for disposable LUNs, "
+        f"got {storage_class_info.reclaimPolicy}"
     )
     with ExitStack() as stack:
         claims = []
