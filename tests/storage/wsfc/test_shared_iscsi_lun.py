@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 @mark.tier3
 @mark.special_infra
+@mark.windows
+@mark.high_resource_vm
 def test_windows_vms_see_shared_iscsi_luns(
     admin_client: DynamicClient,
     workers_utility_pods: list[Pod],
@@ -33,6 +35,7 @@ def test_windows_vms_see_shared_iscsi_luns(
 
     Preconditions:
         - Trident iSCSI provides a ReadWriteMany Block StorageClass and multipath access on three workers.
+        - The Trident iSCSI StorageClass uses the Delete reclaim policy for test LUN cleanup.
         - All three workers have multipathd and either iscsid.service or iscsid.socket active.
         - The multipath defaults include find_multipaths no and reservation_key file.
         - OpenShift Virtualization has SCSI persistent reservations enabled.
@@ -51,6 +54,8 @@ def test_windows_vms_see_shared_iscsi_luns(
     Markers:
         - tier3: Requires three workers with access to a Trident iSCSI multipath backend.
         - special_infra: Requires a QE environment with the iSCSI StorageClass configured.
+        - windows: Requires Windows Server golden images.
+        - high_resource_vm: Runs three Windows VMs with 16 GiB each.
     """
     lun_sizes = {claim.name: int(parse_quantity(quantity=claim.size)) for claim in shared_iscsi_luns}
     expected_versions = {preference: version for version, preference in WINDOWS_VMS.values()}

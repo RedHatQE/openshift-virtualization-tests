@@ -5,10 +5,12 @@ TRIDENT_ISCSI_STORAGE_CLASS = "trident-csi-iscsi"
 TRIDENT_CSI_PROVISIONER = "csi.trident.netapp.io"
 WINDOWS_SERVER_2019 = "2019"
 WINDOWS_SERVER_2025 = "2025"
+WINDOWS_2K19_PREFERENCE = "windows.2k19"
+WINDOWS_2K25_PREFERENCE = "windows.2k25"
 WINDOWS_VMS = {
-    "vm-wsc1": (WINDOWS_SERVER_2025, "windows.2k25"),
-    "vm-wsc2": (WINDOWS_SERVER_2019, "windows.2k19"),
-    "vm-wsc3": (WINDOWS_SERVER_2019, "windows.2k19"),
+    "vm-wsc1": (WINDOWS_SERVER_2025, WINDOWS_2K25_PREFERENCE),
+    "vm-wsc2": (WINDOWS_SERVER_2019, WINDOWS_2K19_PREFERENCE),
+    "vm-wsc3": (WINDOWS_SERVER_2019, WINDOWS_2K19_PREFERENCE),
 }
 WINDOWS_MEMORY = "16Gi"
 WINDOWS_CPU_CORES = 2
@@ -37,16 +39,9 @@ MULTIPATH_UUID_COMMAND = "cat /sys/dev/block/{major}:{minor}/dm/uuid"
 _MULTIPATH_PATH_FORMAT = MULTIPATH_FIELD_SEPARATOR.join(("%w", "%d", "%P", "%t", "%o", "%T"))
 MULTIPATH_PATHS_COMMAND = f'multipathd show paths raw format "{_MULTIPATH_PATH_FORMAT}"'
 
-WINDOWS_INVENTORY_COMMAND = (
-    "powershell",
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-    (
-        "$ErrorActionPreference = 'Stop';"
-        " $os = (Get-CimInstance -ClassName Win32_OperatingSystem).Caption;"
-        " $disks = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem }"
-        " | Select-Object Size,UniqueId);"
-        " @{OS = $os; Disks = $disks} | ConvertTo-Json -Depth 3 -Compress"
-    ),
+WINDOWS_INVENTORY_SCRIPT = (
+    "$os = (Get-CimInstance -ClassName Win32_OperatingSystem).Caption;"
+    " $disks = @(Get-Disk | Where-Object { -not $_.IsBoot -and -not $_.IsSystem }"
+    " | Select-Object Size,UniqueId);"
+    " @{OS = $os; Disks = $disks} | ConvertTo-Json -Depth 3 -Compress"
 )

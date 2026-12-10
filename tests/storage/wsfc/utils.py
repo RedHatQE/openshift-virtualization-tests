@@ -8,7 +8,8 @@ from typing import TYPE_CHECKING
 
 from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
 from ocp_resources.node import Node
-from pyhelper_utils.shell import run_ssh_commands
+from paramiko import SSHException
+from timeout_sampler import TimeoutSampler
 
 from tests.storage.wsfc.constants import (
     BLOCK_DEVICE_NUMBER_COMMAND,
@@ -27,11 +28,12 @@ from tests.storage.wsfc.constants import (
     MULTIPATHD_STATUS_COMMAND,
     SYSTEMD_ACTIVE_STATE,
     VIRT_LAUNCHER_COMPUTE_CONTAINER,
-    WINDOWS_INVENTORY_COMMAND,
+    WINDOWS_INVENTORY_SCRIPT,
 )
-from utilities.constants.timeouts import TCP_TIMEOUT_30SEC, TIMEOUT_1MIN, TIMEOUT_25MIN
+from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_5SEC, TIMEOUT_25MIN
 from utilities.exceptions import UtilityPodNotFoundError
 from utilities.infra import ExecCommandOnPod
+from utilities.windows import run_powershell_commands
 
 if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
@@ -40,12 +42,16 @@ if TYPE_CHECKING:
     from utilities.virt import VirtualMachineForTests
 
 
-# This function checks if the iSCSI and multipath prerequisites are met on the worker before provisioning a LUN.
-# It checks if the multipathd.service and iscsid.service or iscsid.socket are running on the Trident iSCSI worker.
-# It also checks if the multipathd show config has the correct defaults section and if the reservation_key file is set.
-# It returns None if the prerequisites are met.
 def verify_iscsi_worker_prerequisites(worker: Node, utility_pods: list[Pod]) -> None:
-    """Check iSCSI and multipath prerequisites on the worker before provisioning a LUN."""
+    """Check iSCSI and multipath prerequisites on the worker before provisioning a LUN.
+
+    Args:
+        worker: Node where the VM will use the shared LUNs.
+        utility_pods: Pods used to inspect the worker's services and configuration.
+
+    Returns:
+        None when the worker meets all prerequisites.
+    """
     executor = ExecCommandOnPod(utility_pods=utility_pods, node=worker)
     assert executor.exec(command=MULTIPATHD_STATUS_COMMAND, ignore_rc=True) == SYSTEMD_ACTIVE_STATE, (
         f"{worker.name}: multipathd.service must be running on the Trident iSCSI worker"
@@ -67,13 +73,16 @@ def verify_iscsi_worker_prerequisites(worker: Node, utility_pods: list[Pod]) -> 
     )
 
 
-def verify_vm_lun_multipath(
-    vm: VirtualMachineForTests,
-    lun_name: str,
-    admin_client: DynamicClient,
-    utility_pods: list[Pod],
-) -> str:
-    """Return the WWID of the attached multipath LUN after checking its iSCSI paths.
+def _get_vm_lun_device(vm: VirtualMachineForTests, lun_name: str, admin_client: DynamicClient) -> tuple[str, int, int]:
+    """Locate a guest LUN's block device through the virt-launcher pod.
+
+    Args:
+        vm: VM with the shared LUN attached.
+        lun_name: Disk and volume name in the VM spec.
+        admin_client: Client used to access virt-launcher and libvirt.
+
+    Returns:
+        Worker name and the device's major and minor numbers.
 
     Raises:
         LookupError: A VM resource or a field needed to locate the LUN is missing.
@@ -120,14 +129,39 @@ def verify_vm_lun_multipath(
     except ValueError as error:
         raise LookupError(f"{context}: could not read a device number for {source}") from error
 
+    return node_name, major, minor
+
+
+def verify_vm_lun_multipath(
+    vm: VirtualMachineForTests,
+    lun_name: str,
+    admin_client: DynamicClient,
+    utility_pods: list[Pod],
+) -> str:
+    """Verify that the attached LUN has at least two healthy iSCSI paths.
+
+    Args:
+        vm: VM with the shared LUN attached.
+        lun_name: Disk and volume name in the VM spec.
+        admin_client: Client used to look up the VM's worker and launcher.
+        utility_pods: Pods used to read the worker's device and multipath state.
+
+    Returns:
+        WWID of the attached multipath LUN.
+
+    Raises:
+        LookupError: A resource or value needed to identify the device is missing.
+    """
+    context = f"VM {vm.name}, LUN {lun_name}"
+    node_name, major, minor = _get_vm_lun_device(vm=vm, lun_name=lun_name, admin_client=admin_client)
     try:
         worker = Node(client=admin_client, name=node_name)
         executor = ExecCommandOnPod(utility_pods=utility_pods, node=worker)
-        uuid = executor.exec(command=MULTIPATH_UUID_COMMAND.format(major=major, minor=minor), ignore_rc=True)
+        uuid = executor.exec(command=MULTIPATH_UUID_COMMAND.format(major=major, minor=minor))
         if not uuid:
-            raise LookupError(f"{context}: no device-mapper UUID for {source} on {node_name}")
+            raise LookupError(f"{context}: device {major}:{minor} has an empty device-mapper UUID on {node_name}")
         assert uuid.startswith(MULTIPATH_UUID_PREFIX), (
-            f"{context} on {node_name}: {source} (device {major}:{minor}) is not a multipath map: {uuid!r}"
+            f"{context} on {node_name}: device {major}:{minor} is not a multipath map: {uuid!r}"
         )
         paths = executor.exec(command=MULTIPATH_PATHS_COMMAND)
     except (NotFoundError, ResourceNotFoundError, UtilityPodNotFoundError) as error:
@@ -151,18 +185,29 @@ def verify_vm_lun_multipath(
 
 
 def windows_lun_ids(vm: VirtualMachineForTests, expected_version: str, lun_sizes: dict[str, int]) -> dict[str, str]:
-    """Verify the Windows version and return each shared LUN's guest identity by size."""
+    """Verify the Windows version and match the guest's shared disks by size.
+
+    Args:
+        vm: Windows VM with the shared LUNs attached.
+        expected_version: Server release expected in the guest OS caption.
+        lun_sizes: Expected capacity in bytes for each shared LUN name.
+
+    Returns:
+        Windows disk unique ID for each shared LUN name.
+    """
     assert len(set(lun_sizes.values())) == len(lun_sizes), (
         f"{vm.name}: shared LUN sizes must be distinct for disk matching, got {lun_sizes}"
     )
-    output = run_ssh_commands(
-        host=vm.ssh_exec,
-        commands=list(WINDOWS_INVENTORY_COMMAND),
-        tcp_timeout=TCP_TIMEOUT_30SEC,
-        timeout=TIMEOUT_1MIN,
+    samples = TimeoutSampler(
         wait_timeout=TIMEOUT_25MIN,
-    )[0]
-    inventory = loads(s=output)
+        sleep=TIMEOUT_5SEC,
+        func=run_powershell_commands,
+        exceptions_dict={SSHException: [], OSError: [], EOFError: []},
+        ssh_exec=vm.ssh_exec,
+        script=WINDOWS_INVENTORY_SCRIPT,
+        timeout=TIMEOUT_1MIN,
+    )
+    inventory = loads(s=next(iter(samples)))
     assert expected_version in inventory["OS"], (
         f"{vm.name}: expected Windows Server {expected_version}, got {inventory['OS']!r}"
     )
