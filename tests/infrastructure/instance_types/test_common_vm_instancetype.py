@@ -60,12 +60,12 @@ def test_common_instancetype_owner(base_vm_cluster_instancetypes):
     assert not failed_ins_type, f"The following instance types do no have {VIRT_OPERATOR} owner: {failed_ins_type}"
 
 
-@pytest.mark.windows
 @pytest.mark.usefixtures(
     "windows_validating_admission_policy",
     "windows_validating_admission_policy_binding",
 )
 class TestDedicatedInstancetypeProfile:
+    @pytest.mark.windows
     @pytest.mark.parametrize(
         "windows_vm_for_dedicated_cpu",
         [
@@ -88,6 +88,7 @@ class TestDedicatedInstancetypeProfile:
         """
         running_vm(vm=windows_vm_for_dedicated_cpu)
 
+    @pytest.mark.windows
     @pytest.mark.parametrize(
         "windows_vm_for_dedicated_cpu",
         [

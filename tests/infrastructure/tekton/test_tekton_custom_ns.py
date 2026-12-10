@@ -20,6 +20,7 @@ from utilities.constants.virt import (
 pytestmark = [pytest.mark.tier3, pytest.mark.special_infra, pytest.mark.tekton]
 
 
+@pytest.mark.windows
 @pytest.mark.usefixtures("extracted_kubevirt_tekton_resources", "processed_yaml_files")
 @pytest.mark.dependency(name="TestTektonResources")
 class TestTektonResources:

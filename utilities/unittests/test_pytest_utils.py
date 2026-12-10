@@ -5,8 +5,8 @@
 from unittest.mock import MagicMock, mock_open, patch
 from xml.etree import ElementTree
 
-import paramiko
 import pytest
+from paramiko import RSAKey, pkey
 
 import utilities.constants
 
@@ -3684,11 +3684,11 @@ class TestInjectFailureJunit:
 class TestPatchParamikoForFips:
     def test_get_fingerprint_returns_fips_safe_md5(self, monkeypatch):
         """patch_paramiko_for_fips patches get_fingerprint to call hashlib.md5 with usedforsecurity=False."""
-        monkeypatch.setattr(paramiko.pkey.PKey, "get_fingerprint", paramiko.pkey.PKey.get_fingerprint)
+        monkeypatch.setattr(pkey.PKey, "get_fingerprint", pkey.PKey.get_fingerprint)
         pytest_utils_module.patch_paramiko_for_fips()
-        key = paramiko.RSAKey.generate(bits=2048)
+        key = RSAKey.generate(bits=2048)
 
-        with patch("utilities.pytest_utils.hashlib.md5") as mock_md5:
+        with patch("utilities.pytest_utils.md5") as mock_md5:
             mock_md5.return_value.digest.return_value = b"\x00" * 16
             key.get_fingerprint()
             mock_md5.assert_called_once_with(key.asbytes(), usedforsecurity=False)
