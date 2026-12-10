@@ -92,7 +92,6 @@ def vm_console_connection_ready(running_vm_for_migration):
 
 
 @pytest.mark.gating
-@pytest.mark.polarion("CNV-6733")
 @pytest.mark.s390x
 @pytest.mark.single_nic
 # conformance candidate
@@ -105,6 +104,9 @@ def test_connectivity_after_migration(
     vm_console_connection_ready,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-12655 # <skip-jira-utils-check>
+    Polarion: CNV-6733
+
     test for connectivity of a migrated vm with masquerade.
     Tests all available IP families (IPv4 and IPv6 if configured).
     Using console to ping from migrated_vmi to running_vm_static.
