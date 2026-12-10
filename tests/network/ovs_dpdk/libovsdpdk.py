@@ -13,7 +13,9 @@ from libs.net.vmspec import wait_for_ifaces_status
 from libs.vm.factory import base_vmspec, fedora_vm
 from libs.vm.spec import (
     Devices,
+    Hugepages,
     Interface,
+    Memory,
     NetBinding,
     Network,
     NetworkResourceClaim,
@@ -41,6 +43,8 @@ OVS_DPDK_VHOSTUSER_SIDECAR_IMAGE: Final[str] = (
 )
 OVS_DPDK_INTERFACE_NAME: Final[str] = "ovs-dpdk-iface"
 OVS_DPDK_SECOND_INTERFACE_NAME: Final[str] = "ovs-dpdk-iface-2"
+OVS_DPDK_VM_GUEST_MEMORY: Final[str] = "1Gi"
+OVS_DPDK_VM_HUGEPAGES_PAGE_SIZE: Final[str] = "1Gi"
 _OVS_DPDK_HCO_FEATURE_GATE_NETWORK_DEVICES_WITH_DRA: Final[str] = "NetworkDevicesWithDRA"
 
 
@@ -210,6 +214,9 @@ def ovs_dpdk_vm_spec(ifaces: list[OvsDpdkIface]) -> VMSpec:
     vmi_spec.domain.devices.interfaces = [
         Interface(name=iface.spec_name, binding=NetBinding(name=OVS_DPDK_NETWORK_BINDING_NAME)) for iface in ifaces
     ]
+    vmi_spec.domain.memory = Memory(
+        guest=OVS_DPDK_VM_GUEST_MEMORY, hugepages=Hugepages(pageSize=OVS_DPDK_VM_HUGEPAGES_PAGE_SIZE)
+    )
     return spec
 
 
