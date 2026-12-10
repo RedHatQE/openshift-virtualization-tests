@@ -11,11 +11,6 @@ from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from ocp_resources.bare_metal_host import BareMetalHost
 from ocp_resources.secret import Secret
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
-from websocket import WebSocketConnectionClosedException
-
-from tests.infrastructure.workload_availability.remediation_fencing.constants import (
-    NODE_ACTIONS_DICT,
-)
 from utilities.constants.namespaces import NamespacesNames
 from utilities.constants.timeouts import (
     TIMEOUT_1MIN,
@@ -23,6 +18,11 @@ from utilities.constants.timeouts import (
     TIMEOUT_5SEC,
     TIMEOUT_6MIN,
     TIMEOUT_9MIN,
+)
+from websocket import WebSocketConnectionClosedException
+
+from tests.infrastructure.workload_availability.remediation_fencing.constants import (
+    NODE_ACTIONS_DICT,
 )
 from utilities.exceptions import ResourceMissingFieldError, ResourceValueError
 from utilities.infra import ExecCommandOnPod, wait_for_node_status
