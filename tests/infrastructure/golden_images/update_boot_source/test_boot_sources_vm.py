@@ -14,12 +14,10 @@ LOGGER = logging.getLogger(__name__)
 
 @pytest.fixture()
 def boot_source_preference_from_data_source_dict(
-    request, data_source_from_data_import_cron, data_import_cron_matrix__function__
+    data_source_from_data_import_cron,
+    data_import_cron_matrix__function__,
 ):
-    preference_name = data_import_cron_matrix__function__[[*data_import_cron_matrix__function__][0]]["preference"]
-    if "fedora" in data_source_from_data_import_cron.name:
-        preference_name = f"fedora{request.getfixturevalue('latest_fedora_release_version')}"
-    return preference_name
+    return data_import_cron_matrix__function__[[*data_import_cron_matrix__function__][0]]["preference"]
 
 
 @pytest.fixture()
