@@ -31,3 +31,5 @@ NO_STORAGE_CLASS_FAILURE_MESSAGE = (
     f"--tc={STORAGE_CLASS_A}:<storage_class_name> "
     f"--tc={STORAGE_CLASS_B}:<storage_class_name>"
 )
+
+DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION = "cdi.kubevirt.io/storage.import.imageStreamDockerRef"
