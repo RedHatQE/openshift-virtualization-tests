@@ -63,18 +63,20 @@ def delete_cdi_configmap_and_secret(hco_namespace_name, admin_client):
         resource.clean_up()
 
 
-def assert_mismatch_related_objects(actual, expected):
-    mismatch_objects = []
-    for idx, obj_record in enumerate(expected):
-        if (
-            obj_record["name"] != actual[idx]["name"]
-            or obj_record["kind"] != actual[idx]["kind"]
-            or (obj_record.get("namespace") and obj_record["namespace"] != actual[idx]["namespace"])
-        ):
-            mismatch_objects.append(obj_record)
+def assert_mismatch_related_objects(actual: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
+    """Asserts that actual and expected HCO related objects match by name, kind, and namespace."""
 
-    assert not mismatch_objects, (
-        f"Related Objects missing after hco recreationList of missing related objects are: {mismatch_objects}"
+    def _obj_key(obj: dict[str, str]) -> tuple[str, str, str]:
+        return (obj["name"], obj["kind"], obj.get("namespace", ""))
+
+    actual_keys = {_obj_key(obj) for obj in actual}
+    expected_keys = {_obj_key(obj) for obj in expected}
+
+    missing_from_actual = expected_keys - actual_keys
+    extra_in_actual = actual_keys - expected_keys
+
+    assert not missing_from_actual and not extra_in_actual, (
+        f"Related Objects mismatch after hco recreation. Missing: {missing_from_actual}, Extra: {extra_in_actual}"
     )
 
 
