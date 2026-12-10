@@ -449,7 +449,7 @@ def _backup_pod_volumes(backup_pvc_name: str) -> tuple[list[dict[str, Any]], lis
     )
 
 
-def deploy_restore_target_pvc(
+def restore_target_pvc_handle(
     vm_name: str,
     virtual_size_bytes: int,
     storage_class: str,
@@ -458,10 +458,11 @@ def deploy_restore_target_pvc(
     namespace: str,
     client: DynamicClient,
 ) -> PersistentVolumeClaim:
-    """Create an empty PVC large enough for the backup image.
+    """Return an undeployed PVC sized for the backup image.
 
-    The claim is not waited on here. A WaitForFirstConsumer storage class binds when the
-    restore pod mounts it.
+    The caller deploys the claim so its cleanup is already in place if creation fails
+    after the PVC is posted. A WaitForFirstConsumer storage class binds when the restore
+    pod mounts the claim.
 
     Args:
         vm_name: VM name recorded by the backup. Used in the claim name.
@@ -473,9 +474,9 @@ def deploy_restore_target_pvc(
         client: Client used to create the claim.
 
     Returns:
-        PersistentVolumeClaim: The created claim.
+        PersistentVolumeClaim: Claim handle. The claim does not exist yet.
     """
-    pvc = PersistentVolumeClaim(
+    return PersistentVolumeClaim(
         name=f"cbt-rst-{vm_name}",
         namespace=namespace,
         client=client,
@@ -484,21 +485,19 @@ def deploy_restore_target_pvc(
         storage_class=storage_class,
         volume_mode=volume_mode,
     )
-    LOGGER.info(f"Creating restore target PVC {pvc.name} for VM {vm_name}")
-    pvc.deploy()
-    return pvc
 
 
-def deploy_restored_vm(
+def restored_vm_handle(
     vm_name: str,
     target_pvc: PersistentVolumeClaim,
     namespace: str,
     client: DynamicClient,
 ) -> VirtualMachineForTests:
-    """Create a halted VM that boots the restored disk under the backup's VM name.
+    """Return a halted VM that boots the restored disk under the backup's VM name.
 
-    A VirtualMachineBackup does not store instancetype, preference, or OS.
-    Push restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``:
+    The caller deploys the VM so its cleanup is already in place if creation fails
+    after the VM is posted. A VirtualMachineBackup does not store instancetype, preference,
+    or OS. Push restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``:
     ``U1_SMALL``, the RHEL 9 preference, and the RHEL OS flavor.
 
     Args:
@@ -508,9 +507,9 @@ def deploy_restored_vm(
         client: Client used to create the VM.
 
     Returns:
-        VirtualMachineForTests: Halted restored VM.
+        VirtualMachineForTests: VM handle. The VM does not exist yet.
     """
-    restored_vm = VirtualMachineForTests(
+    return VirtualMachineForTests(
         name=vm_name,
         namespace=namespace,
         client=client,
@@ -521,8 +520,6 @@ def deploy_restored_vm(
         label=CBT_ENABLED_LABEL,
         generate_unique_name=False,
     )
-    restored_vm.deploy()
-    return restored_vm
 
 
 def _files_for_backup(

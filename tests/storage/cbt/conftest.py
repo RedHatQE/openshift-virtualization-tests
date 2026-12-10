@@ -18,11 +18,11 @@ from tests.storage.cbt.constants import (
 from tests.storage.cbt.restore import (
     delete_restore_target_pvc,
     delete_restored_vm,
-    deploy_restore_target_pvc,
-    deploy_restored_vm,
     read_push_full_backup_image,
     read_source_vm_boot_disk_claim,
     require_vm_deleted,
+    restore_target_pvc_handle,
+    restored_vm_handle,
     start_restored_vm,
     write_restored_push_volume,
 )
@@ -384,7 +384,7 @@ def restore_target_pvc(
     Raises:
         CbtRestoreError: When the PVC delete times out.
     """
-    target_pvc = deploy_restore_target_pvc(
+    target_pvc = restore_target_pvc_handle(
         vm_name=push_full_backup_image.vm_name,
         virtual_size_bytes=push_full_backup_image.virtual_size_bytes,
         storage_class=source_vm_boot_disk_claim.storage_class,
@@ -393,10 +393,20 @@ def restore_target_pvc(
         namespace=namespace.name,
         client=unprivileged_client,
     )
+    setup_failed = True
     try:
+        LOGGER.info(f"Creating restore target PVC {target_pvc.name} for VM {push_full_backup_image.vm_name}")
+        target_pvc.deploy()
+        setup_failed = False
         yield target_pvc
     finally:
-        delete_restore_target_pvc(pvc=target_pvc)
+        try:
+            delete_restore_target_pvc(pvc=target_pvc)
+        except Exception as cleanup_error:
+            # Keep a deploy failure when PVC deletion also fails.
+            if not setup_failed:
+                raise
+            LOGGER.error(f"Restore PVC {target_pvc.name} cleanup failed: {cleanup_error}")
 
 
 @pytest.fixture()
@@ -446,7 +456,7 @@ def restored_vm_from_push_chain(
         CbtRestoreError: When the restored VM is still present after deletion.
     """
     LOGGER.info(f"Creating restored VM {push_full_backup_image.vm_name} from PVC {restored_push_disk.name}")
-    restored_vm = deploy_restored_vm(
+    restored_vm = restored_vm_handle(
         vm_name=push_full_backup_image.vm_name,
         target_pvc=restored_push_disk,
         namespace=namespace.name,
@@ -454,6 +464,7 @@ def restored_vm_from_push_chain(
     )
     setup_failed = True
     try:
+        restored_vm.deploy()
         start_restored_vm(vm=restored_vm)
         setup_failed = False
         yield restored_vm
@@ -461,7 +472,7 @@ def restored_vm_from_push_chain(
         try:
             delete_restored_vm(vm=restored_vm)
         except Exception as cleanup_error:
-            # Keep a startup failure when VM deletion also fails.
+            # Keep a deploy or startup failure when VM deletion also fails.
             if not setup_failed:
                 raise
             LOGGER.error(f"Restored VM {restored_vm.name} cleanup failed: {cleanup_error}")

@@ -4,7 +4,7 @@ CBT (Changed Block Tracking) backup validation.
 The push-mode full backup test checks the boot volume and restored guest data.
 The other tests check backup success only.
 
-STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
 Preconditions:
     - incrementalBackup feature gate enabled
@@ -62,7 +62,7 @@ class TestFullBackup:
 
         Test that a full backup in push mode records the boot disk and the VM can be restored from it.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Backup PVC available
@@ -101,7 +101,7 @@ class TestFullBackup:
 
         Test that a full backup in pull mode becomes ready for export.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Scratch PVC available for pull mode
@@ -154,7 +154,7 @@ class TestIncrementalBackup:
 
         Test that an incremental backup in push mode completes successfully.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Backup PVC available
@@ -190,7 +190,7 @@ class TestIncrementalBackup:
 
         Test that an incremental backup in pull mode becomes ready for export.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Scratch PVC available for pull mode
@@ -245,7 +245,7 @@ class TestMultipleIncrementalBackups:
         Test that a full backup followed by multiple sequential incremental backups all complete
         successfully in push mode.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Backup PVC available
@@ -289,7 +289,7 @@ class TestMultipleIncrementalBackups:
         Test that a full backup followed by multiple sequential incremental backups all become
         ready for export in pull mode.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Scratch PVC available for pull mode
@@ -351,7 +351,7 @@ class TestMultipleDiskBackup:
 
         Test that a full backup in push mode completes successfully for a VM with multiple disks.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running CBT-enabled VM with a boot disk and two data disks
@@ -393,7 +393,7 @@ class TestMultipleDiskBackup:
 
         Test that a full backup in pull mode becomes ready for export for a VM with multiple disks.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running CBT-enabled VM with a boot disk and two data disks
@@ -451,7 +451,7 @@ class TestBackupAfterLiveMigration:
 
         Test that an incremental backup in push mode completes successfully after live migration.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running CBT-enabled VM with disks on RWX storage
@@ -486,7 +486,7 @@ class TestBackupAfterLiveMigration:
 
         Test that an incremental backup in pull mode becomes ready for export after live migration.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running CBT-enabled VM with disks on RWX storage
@@ -535,7 +535,7 @@ class TestHotplugBackup:
 
         Test that a VM with hotplugged disk can be backed up (push mode) and restored with hotplugged disk data accessible.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Backup PVC available
@@ -562,7 +562,7 @@ class TestHotplugBackup:
 
         Test that a VM with hotplugged disk can be backed up (pull mode) and restored with hotplugged disk data accessible.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Scratch PVC available for pull mode
@@ -601,7 +601,7 @@ class TestBackupErrorHandling:
 
         [NEGATIVE] Test that backup fails gracefully when backup PVC is full.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Backup PVC with insufficient capacity for the VM's data
@@ -623,7 +623,7 @@ class TestBackupErrorHandling:
 
         [NEGATIVE] Test that backup fails gracefully when scratch PVC is full in pull mode.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Scratch PVC with insufficient capacity for the VM's data
@@ -672,7 +672,7 @@ class TestConcurrentBackups:
 
         Test that simultaneous push-mode full and incremental backups all complete.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Five running CBT-enabled VMs with test data written to each VM
@@ -716,7 +716,7 @@ class TestConcurrentBackups:
 
         Test that simultaneous pull-mode full and incremental backups all become ready for export.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Five running CBT-enabled VMs with test data written to each VM
@@ -785,11 +785,11 @@ class TestWindowsVMFullBackup:
         """
         Polarion: CNV-16013
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Test that a Windows VM full backup in push mode completes successfully.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running Windows VM with CBT enabled and persistent vTPM
@@ -824,11 +824,11 @@ class TestWindowsVMFullBackup:
         """
         Polarion: CNV-16014
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Test that a Windows VM full backup in pull mode becomes ready for export.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running Windows VM with CBT enabled and persistent vTPM
@@ -885,11 +885,11 @@ class TestWindowsVMIncrementalBackup:
         """
         Polarion: CNV-16015
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Test that a Windows VM incremental backup in push mode completes successfully.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running Windows VM with CBT enabled and persistent vTPM
@@ -925,11 +925,11 @@ class TestWindowsVMIncrementalBackup:
         """
         Polarion: CNV-16016
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Test that a Windows VM incremental backup in pull mode becomes ready for export.
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
+        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Preconditions:
             - Running Windows VM with CBT enabled and persistent vTPM
