@@ -146,7 +146,6 @@ def network_sanity(
     cluster_network_mtu,
     network_overhead,
     sriov_workers,
-    conformance_tests,
     nmstate_namespace,
     mtv_namespace_scope_session,
     sriov_namespace,
@@ -161,33 +160,26 @@ def network_sanity(
     failure_msgs = []
     collected_tests = request.session.items
 
-    def _verify_multi_nic(_request):
-        marker_args = _request.config.getoption("-m")
-        # TODO: add multi_nic marker to tests that require multiple NICs
-        if marker_args and "single_nic" in marker_args and "not single_nic" not in marker_args:
-            LOGGER.info("Running only single-NIC network cases, no need to verify multi NIC support")
-            return
+    def _verify_multi_nic(_request, nmstate_healthy: bool) -> None:
+        if any(test.get_closest_marker("multi_nic") for test in collected_tests):
+            LOGGER.info("Verifying if the cluster has multiple NICs for network tests")
+            if not nmstate_healthy:
+                LOGGER.warning("Skipping multi-NIC verification because K-NMState is unavailable or unhealthy")
+                return
 
-        # TODO: network tests should be marked with multi_nic to allow explicit checks based on markers
-        if conformance_tests:
-            LOGGER.info(
-                "Running conformance tests which run only single-nic tests, no need to verify multi NIC support"
-            )
-            return
-
-        if any(test.get_closest_marker("ovs_dpdk") for test in collected_tests):
-            LOGGER.info("OVS-DPDK tests do not require multiple host NICs; skipping multi NIC verification")
-            return
-
-        LOGGER.info("Verifying if the cluster has multiple NICs for network tests")
-        # Lazily resolve hosts_common_available_ports only when needed
-        hosts_common_available_ports = _request.getfixturevalue(argname="hosts_common_available_ports")
-        if len(hosts_common_available_ports) <= 1:
-            failure_msgs.append(
-                f"Cluster lacks multiple NICs, only {hosts_common_available_ports} common available ports found"
-            )
-        else:
-            LOGGER.info(f"Validated network lane is running against a multinic-cluster: {hosts_common_available_ports}")
+            # Lazily resolve hosts_common_available_ports only when needed.
+            # NEVER add hosts_common_available_ports or nodes_available_nics to network_sanity's
+            # fixture signature: mark_multi_nic_tests inspects item.fixturenames, so adding them
+            # to this autouse=True fixture would mark every tests/network/ test as multi_nic.
+            hosts_common_available_ports = _request.getfixturevalue(argname="hosts_common_available_ports")
+            if len(hosts_common_available_ports) <= 1:
+                failure_msgs.append(
+                    f"Cluster lacks multiple NICs, only {hosts_common_available_ports} common available ports found"
+                )
+            else:
+                LOGGER.info(
+                    f"Validated network lane is running against a multinic-cluster: {hosts_common_available_ports}"
+                )
 
     def _verify_dpdk():
         if any(test.get_closest_marker("dpdk") for test in collected_tests):
@@ -271,12 +263,12 @@ def network_sanity(
             else:
                 LOGGER.info(f"Validated network lane is running against an {family} supported cluster")
 
-    def _verify_nmstate_running_pods(_admin_client, namespace):
-        if any(test.get_closest_marker("nmstate") for test in collected_tests):
+    def _verify_nmstate_running_pods(_admin_client, namespace) -> bool:
+        if any(test.get_closest_marker("nmstate") or test.get_closest_marker("multi_nic") for test in collected_tests):
             LOGGER.info("Verifying if the cluster supports running K-NMState dependent tests")
             if not namespace:
                 failure_msgs.append(f"Knmstate namespace '{NamespacesNames.OPENSHIFT_NMSTATE}' does not exist.")
-                return
+                return False
 
             LOGGER.info("Verifying all pods in nmstate namespace are running")
             try:
@@ -286,6 +278,8 @@ def network_sanity(
                 )
             except TimeoutExpiredError:
                 failure_msgs.append(f"Some pods are not running in nmstate namespace '{namespace.name}'")
+                return False
+        return True
 
     def _verify_mtv_installed():
         if any(test.get_closest_marker("mtv") for test in collected_tests):
@@ -300,7 +294,8 @@ def network_sanity(
                     f"'{mtv_namespace_scope_session.name}' namespace"
                 )
 
-    _verify_multi_nic(_request=request)
+    nmstate_healthy = _verify_nmstate_running_pods(_admin_client=admin_client, namespace=nmstate_namespace)
+    _verify_multi_nic(_request=request, nmstate_healthy=nmstate_healthy)
     _verify_dpdk()
     _verify_ovsdpdk()
     _verify_service_mesh()
@@ -308,7 +303,6 @@ def network_sanity(
     _verify_sriov()
     _verify_ip_family(family="ipv4", is_supported_in_cluster=ipv4_supported_cluster())
     _verify_ip_family(family="ipv6", is_supported_in_cluster=ipv6_supported_cluster())
-    _verify_nmstate_running_pods(_admin_client=admin_client, namespace=nmstate_namespace)
     _verify_mtv_installed()
 
     if failure_msgs:

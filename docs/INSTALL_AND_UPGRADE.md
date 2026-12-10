@@ -126,9 +126,15 @@ Note: custom upgrades should not be combined, to exclude unnecessary components 
 
 
 ## Network tests
-Upgrade tests must be run against a large deployment(24GiB RAM, 250GB volume size)
-Upgrade network tests can't be run against a non-multi-nic cluster. To run upgrade against
-such clusters, we must ignore the network component.
+Upgrade tests must be run against a large deployment (24GiB RAM, 250GB volume size).
+
+On clusters without multiple available secondary NICs, exclude multi-NIC upgrade tests with `-m "not multi_nic"` (or `-m "not multi_nic and not vlan"` without VLAN trunking) so single-NIC upgrade network tests (e.g., `tests/network/upgrade/test_udn.py`) can still run:
+
+```bash
+-m "not multi_nic"
+```
+
+Use `--ignore=tests/network/` only when skipping all network tests:
 
 ```bash
 --ignore=tests/network/

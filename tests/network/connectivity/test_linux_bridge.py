@@ -34,6 +34,7 @@ class TestConnectivityLinuxBridge:
     @pytest.mark.post_upgrade
     @pytest.mark.polarion("CNV-11123")
     @pytest.mark.ipv4
+    @pytest.mark.vlan
     @pytest.mark.s390x
     def test_positive_vlan_linux_bridge(
         self,
@@ -52,6 +53,7 @@ class TestConnectivityLinuxBridge:
 
     @pytest.mark.polarion("CNV-11131")
     @pytest.mark.ipv4
+    @pytest.mark.vlan
     @pytest.mark.s390x
     def test_negative_vlan_linux_bridge(
         self,

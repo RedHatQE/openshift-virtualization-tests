@@ -27,7 +27,7 @@ from tests.network.libs.stuntime import (
 )
 from utilities.virt import migrate_vm_and_verify
 
-pytestmark = [pytest.mark.tier3]
+pytestmark = [pytest.mark.tier3, pytest.mark.vlan]
 
 """
 Preconditions:

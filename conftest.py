@@ -69,6 +69,7 @@ from utilities.pytest_utils import (
     get_cnv_version_explorer_url,
     get_matrix_params,
     get_tests_cluster_markers,
+    mark_multi_nic_tests,
     mark_nmstate_dependent_tests,
     patch_paramiko_for_fips,
     reorder_early_fixtures,
@@ -569,9 +570,10 @@ def pytest_collection_modifyitems(session, config, items):
     1. Adds test ID markers for Jira to user properties.
     2. Marks tests by team.
     3. Adds the tier2 marker for tests without an exclusion marker.
-    4. Filters upgrade tests based on the --upgrade option.
-    5. Dynamically mark NMState-dependent tests.
-    6. Auto-adds the quarantined marker for xfail-quarantined tests.
+    4. Auto-adds the quarantined marker for xfail-quarantined tests.
+    5. Filters upgrade tests based on the --upgrade option.
+    6. Dynamically marks NMState-dependent tests.
+    7. Dynamically marks multi-NIC tests.
 
     Args:
         session (pytest.Session): The pytest session object.
@@ -621,6 +623,7 @@ def pytest_collection_modifyitems(session, config, items):
     items[:] = filter_hpp_tests(items=items, config=config)
     items[:] = filter_ocs_tests(items=items, config=config)
     items[:] = mark_nmstate_dependent_tests(items=items)
+    items[:] = mark_multi_nic_tests(items=items)
 
 
 def pytest_report_teststatus(report, config):

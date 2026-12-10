@@ -637,6 +637,31 @@ def mark_nmstate_dependent_tests(items: list[pytest.Item]) -> list[pytest.Item]:
     return items
 
 
+def mark_multi_nic_tests(items: list[pytest.Item]) -> list[pytest.Item]:
+    """
+    Dynamically mark tests that depend on multiple node NICs with the 'multi_nic' marker.
+
+    Tests are identified by checking if they depend (directly or indirectly) on the
+    nodes_available_nics fixture, which discovers available secondary NICs across worker
+    nodes (used by hosts_common_available_ports, bridge/localnet secondary-NIC fixtures,
+    etc.). This allows filtering tests using pytest markers (e.g., -m multi_nic or
+    -m "not multi_nic").
+
+    Args:
+        items: List of collected test items.
+
+    Returns:
+        List of collected test items.
+    """
+    for item in items:
+        if "nodes_available_nics" in getattr(item, "fixturenames", []) and not item.get_closest_marker(
+            name="multi_nic"
+        ):
+            item.add_marker(marker=pytest.mark.multi_nic)
+
+    return items
+
+
 def validate_cpu_arch_params(cpu_arch_option: str) -> None:
     """Validate the interplay between `--cpu-arch` CLI option and actual cluster architecture.
 

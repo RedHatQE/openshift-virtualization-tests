@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
     from libs.net.traffic_generator import TcpServer, VMTcpClient
 
+pytestmark = pytest.mark.vlan
+
 
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet_on_secondary_node_nic")

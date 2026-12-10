@@ -38,6 +38,7 @@ class TestL2Bridge:
             dst_ip=l2_bridge_running_vm_b.mpls_local_ip,
         )
 
+    @pytest.mark.vlan
     @pytest.mark.polarion("CNV-2282")
     def test_dhcp_broadcast(
         self,

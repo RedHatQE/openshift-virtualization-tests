@@ -28,6 +28,8 @@ from tests.network.l2_bridge.nad_ref_change.lib_helpers import (
     assert_no_connectivity,
 )
 
+pytestmark = pytest.mark.vlan
+
 
 @pytest.mark.usefixtures("baseline_connectivity")
 @pytest.mark.incremental
