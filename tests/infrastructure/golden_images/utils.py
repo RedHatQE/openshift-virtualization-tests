@@ -48,8 +48,9 @@ def assert_os_version_mismatch_in_vm(vm: VirtualMachineForTests, expected_os: st
         pytest.fail(f"Did not find matching os_name and os_ver for {expected_os}")
     expected_os_name = match.group("os_name")
     expected_os_ver = match.group("os_ver")
+    expected_os_ver_pattern = expected_os_ver or r"\d+"
     if expected_os_name == OS_FLAVOR_RHEL:
         expected_os_name = "red hat"
-    assert re.match(rf"({expected_os_name}).*({expected_os_ver}).*", vm_os), (
-        f"Wrong VM OS, expected name: {expected_os_name}, ver: {expected_os_ver}, actual: {vm_os}"
+    assert re.match(rf"({expected_os_name}).*({expected_os_ver_pattern}).*", vm_os), (
+        f"Wrong VM OS, expected name: {expected_os_name}, ver: {expected_os_ver or 'any'}, actual: {vm_os}"
     )

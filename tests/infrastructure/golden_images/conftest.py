@@ -1,15 +1,9 @@
-import json
-import logging
-from pathlib import Path
-
 import pytest
 from ocp_resources.data_source import DataSource
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.storage_class import StorageClass
 
 from utilities.constants.images import OS_FLAVOR_FEDORA
-
-LOGGER = logging.getLogger(__name__)
 
 
 @pytest.fixture()
@@ -31,16 +25,6 @@ def updated_default_storage_class_scope_function(
         }
     ):
         yield sc
-
-
-@pytest.fixture(scope="module")
-def latest_fedora_release_version() -> str:
-    """Return the latest Fedora major version maintained by Renovate."""
-    release_metadata_path = Path(__file__).with_name("fedora_release.json")
-    with release_metadata_path.open(encoding="utf-8") as release_metadata_file:
-        latest_fedora_version = json.load(release_metadata_file)["latest_major_version"]
-    LOGGER.info(f"Latest Fedora release: {latest_fedora_version}")
-    return latest_fedora_version
 
 
 @pytest.fixture(scope="module")
