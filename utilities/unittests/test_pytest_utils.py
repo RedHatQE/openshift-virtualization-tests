@@ -31,10 +31,13 @@ from utilities.pytest_utils import (
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
     exit_pytest_execution,
+    filter_deprecated_api_tests,
     filter_hpp_tests,
     filter_multiarch_tests,
     filter_ocs_tests,
     filter_post_test_alerts_tests,
+    filter_sno_only_tests,
+    filter_upgrade_tests,
     generate_common_template_matrix_dicts,
     generate_instance_type_matrix_dicts,
     get_artifactory_server_url,
@@ -46,6 +49,7 @@ from utilities.pytest_utils import (
     mark_nmstate_dependent_tests,
     ocs_storage_class_in_matrix,
     remove_tests_from_list,
+    remove_upgrade_tests_based_on_config,
     reorder_early_fixtures,
     run_in_progress_config_map,
     separator,
@@ -1680,9 +1684,9 @@ class TestGenerateCommonTemplateMatrixDicts:
         """Sample RHEL OS matrix for testing"""
         return [
             {
-                "rhel-9-6": {
-                    "os_version": "9.6",
-                    "image_name": "rhel-9.6.qcow2",
+                "rhel-9-8": {
+                    "os_version": "9.8",
+                    "image_name": "rhel-9.8.qcow2",
                     "latest_released": True,
                 }
             }
@@ -1713,13 +1717,13 @@ class TestGenerateCommonTemplateMatrixDicts:
     ):
         """Test generating RHEL OS matrix from rhel_os_list"""
         mock_generate_os_matrix.return_value = sample_rhel_matrix
-        mock_generate_latest.return_value = sample_rhel_matrix[0]["rhel-9-6"]
+        mock_generate_latest.return_value = sample_rhel_matrix[0]["rhel-9-8"]
 
-        os_dict = {"rhel_os_list": ["rhel-9-6"]}
+        os_dict = {"rhel_os_list": ["rhel-9-8"]}
         generate_common_template_matrix_dicts(os_dict=os_dict)
 
         mock_generate_os_matrix.assert_called_once_with(
-            os_name="rhel", supported_operating_systems=["rhel-9-6"], arch=None
+            os_name="rhel", supported_operating_systems=["rhel-9-8"], arch=None
         )
         mock_generate_latest.assert_called_once()
         assert mock_py_config["rhel_os_matrix"] == sample_rhel_matrix
@@ -1821,12 +1825,12 @@ class TestGenerateCommonTemplateMatrixDicts:
         """Test generating multiple OS matrices in a single call"""
         mock_generate_os_matrix.side_effect = [sample_rhel_matrix, sample_fedora_matrix]
         mock_generate_latest.side_effect = [
-            sample_rhel_matrix[0]["rhel-9-6"],
+            sample_rhel_matrix[0]["rhel-9-8"],
             sample_fedora_matrix[0]["fedora-43"],
         ]
 
         os_dict = {
-            "rhel_os_list": ["rhel-9-6"],
+            "rhel_os_list": ["rhel-9-8"],
             "fedora_os_list": ["fedora-43"],
         }
         generate_common_template_matrix_dicts(os_dict=os_dict)
@@ -1847,10 +1851,10 @@ class TestGenerateCommonTemplateMatrixDicts:
     ):
         """Test that latest_rhel_os_dict is populated correctly"""
         mock_generate_os_matrix.return_value = sample_rhel_matrix
-        expected_latest = {"os_version": "9.6", "image_name": "rhel-9.6.qcow2", "latest_released": True}
+        expected_latest = {"os_version": "9.8", "image_name": "rhel-9.8.qcow2", "latest_released": True}
         mock_generate_latest.return_value = expected_latest
 
-        os_dict = {"rhel_os_list": ["rhel-9-6"]}
+        os_dict = {"rhel_os_list": ["rhel-9-8"]}
         generate_common_template_matrix_dicts(os_dict=os_dict)
 
         assert mock_py_config["latest_rhel_os_dict"] == expected_latest
@@ -1867,13 +1871,13 @@ class TestGenerateCommonTemplateMatrixDicts:
     ):
         """Test generating OS matrix with cpu_arch parameter"""
         mock_generate_os_matrix.return_value = sample_rhel_matrix
-        mock_generate_latest.return_value = sample_rhel_matrix[0]["rhel-9-6"]
+        mock_generate_latest.return_value = sample_rhel_matrix[0]["rhel-9-8"]
 
-        os_dict = {"rhel_os_list": ["rhel-9-6"]}
+        os_dict = {"rhel_os_list": ["rhel-9-8"]}
         generate_common_template_matrix_dicts(os_dict=os_dict, cpu_arch="arm64")
 
         mock_generate_os_matrix.assert_called_once_with(
-            os_name="rhel", supported_operating_systems=["rhel-9-6"], arch="arm64"
+            os_name="rhel", supported_operating_systems=["rhel-9-8"], arch="arm64"
         )
 
 
@@ -2118,7 +2122,7 @@ class TestUpdateLatestOsConfig:
         """Test that rhel_os_matrix is saved to system_rhel_os_matrix"""
         mock_session_config = MagicMock()
         mock_session_config.getoption.return_value = False
-        rhel_matrix = [{"rhel-9-6": {"os_version": "9.6"}}]
+        rhel_matrix = [{"rhel-9-8": {"os_version": "9.8"}}]
         mock_py_config["rhel_os_matrix"] = rhel_matrix
 
         update_latest_os_config(session_config=mock_session_config)
@@ -2132,14 +2136,16 @@ class TestUpdateLatestOsConfig:
         mock_session_config.getoption.side_effect = lambda opt: opt == "latest_rhel"
         mock_py_config["rhel_os_matrix"] = [
             {"rhel-8-10": {"os_version": "8.10"}},
-            {"rhel-9-6": {"os_version": "9.6", "latest_released": True}},
+            {"rhel-9-8": {"os_version": "9.8", "latest_released": True}},
         ]
-        mock_py_config["latest_rhel_os_dict"] = {"os_version": "9.6", "latest_released": True}
+        mock_py_config["latest_rhel_os_dict"] = {"os_version": "9.8", "latest_released": True}
         mock_py_config["latest_instance_type_rhel_os_dict"] = {"preference": "rhel.9", "latest_released": True}
 
         update_latest_os_config(session_config=mock_session_config)
 
-        assert mock_py_config["rhel_os_matrix"] == [{"rhel.9.6": {"os_version": "9.6", "latest_released": True}}]
+        assert mock_py_config["rhel_os_matrix"] == [{"rhel.9.8": {"os_version": "9.8", "latest_released": True}}], (
+            "expected only RHEL 9.8 when latest is selected"
+        )
         assert mock_py_config["instance_type_rhel_os_matrix"] == [
             {"rhel.9": {"preference": "rhel.9", "latest_released": True}}
         ]
@@ -2190,7 +2196,7 @@ class TestUpdateLatestOsConfig:
         """Test that matrices are not updated when latest_* options are not set"""
         mock_session_config = MagicMock()
         mock_session_config.getoption.return_value = False
-        original_rhel_matrix = [{"rhel-8-10": {"os_version": "8.10"}}, {"rhel-9-6": {"os_version": "9.6"}}]
+        original_rhel_matrix = [{"rhel-8-10": {"os_version": "8.10"}}, {"rhel-9-8": {"os_version": "9.8"}}]
         mock_py_config["rhel_os_matrix"] = original_rhel_matrix.copy()
 
         update_latest_os_config(session_config=mock_session_config)
@@ -2202,7 +2208,7 @@ class TestUpdateLatestOsConfig:
         """Test fallback to default values when latest_rhel_os_dict is missing"""
         mock_session_config = MagicMock()
         mock_session_config.getoption.side_effect = lambda opt: opt == "latest_rhel"
-        mock_py_config["rhel_os_matrix"] = [{"rhel-9-6": {"os_version": "9.6"}}]
+        mock_py_config["rhel_os_matrix"] = [{"rhel-9-8": {"os_version": "9.8"}}]
 
         update_latest_os_config(session_config=mock_session_config)
 
@@ -2235,15 +2241,17 @@ class TestUpdateLatestOsConfig:
         """Test handling multiple latest_* options simultaneously"""
         mock_session_config = MagicMock()
         mock_session_config.getoption.side_effect = lambda opt: opt in ("latest_rhel", "latest_windows")
-        mock_py_config["rhel_os_matrix"] = [{"rhel-9-6": {"os_version": "9.6"}}]
-        mock_py_config["latest_rhel_os_dict"] = {"os_version": "9.6"}
+        mock_py_config["rhel_os_matrix"] = [{"rhel-9-8": {"os_version": "9.8"}}]
+        mock_py_config["latest_rhel_os_dict"] = {"os_version": "9.8"}
         mock_py_config["latest_instance_type_rhel_os_dict"] = {"preference": "rhel.9"}
         mock_py_config["windows_os_matrix"] = [{"win-2025": {"os_version": "2025"}}]
         mock_py_config["latest_windows_os_dict"] = {"os_version": "2025"}
 
         update_latest_os_config(session_config=mock_session_config)
 
-        assert mock_py_config["rhel_os_matrix"] == [{"rhel.9.6": {"os_version": "9.6"}}]
+        assert mock_py_config["rhel_os_matrix"] == [{"rhel.9.8": {"os_version": "9.8"}}], (
+            "expected only RHEL 9.8 when latest is selected"
+        )
         assert mock_py_config["windows_os_matrix"] == [{"windows.2025": {"os_version": "2025"}}]
 
 
@@ -2349,13 +2357,13 @@ class TestUpdateCpuArchRelatedConfig:
         dic_matrix = [{"rhel10-amd64": {"instance_type": "u1.medium", "preference": "rhel.10"}}]
         auto_update_matrix = [{"centos-stream9-amd64": {"template_os": "centos-stream9"}}]
         os_matrix_amd64 = {
-            "rhel_os_list": ["rhel-9-6"],
+            "rhel_os_list": ["rhel-9-8"],
             "data_import_cron_matrix": dic_matrix,
             "auto_update_data_source_matrix": auto_update_matrix,
         }
         mock_py_config = {
             "cluster_type": "multiarch",
-            "os_matrix": {"amd64": os_matrix_amd64, "arm64": {"rhel_os_list": ["rhel-9-5"]}},
+            "os_matrix": {"amd64": os_matrix_amd64, "arm64": {"rhel_os_list": ["rhel-9-8"]}},
         }
         with (
             patch("utilities.pytest_utils.py_config", mock_py_config),
@@ -2444,7 +2452,7 @@ class TestUpdateCpuArchRelatedConfig:
         mock_generate_instance,
     ):
         """Test that AMD64 cluster uses py_config without cpu_arch for instance type"""
-        mock_py_config = {"cluster_type": "amd64", "rhel_os_list": ["rhel-9-6"]}
+        mock_py_config = {"cluster_type": "amd64", "rhel_os_list": ["rhel-9-8"]}
         with (
             patch("utilities.pytest_utils.py_config", mock_py_config),
             patch("utilities.constants.images.ArchImages") as mock_arch_images,
@@ -2471,7 +2479,7 @@ class TestUpdateCpuArchRelatedConfig:
         mock_generate_instance,
     ):
         """Test that non-AMD64 cluster uses py_config with cpu_arch for instance type"""
-        mock_py_config = {"cluster_type": "arm64", "rhel_os_list": ["rhel-9-6"]}
+        mock_py_config = {"cluster_type": "arm64", "rhel_os_list": ["rhel-9-8"]}
         with (
             patch("utilities.pytest_utils.py_config", mock_py_config),
             patch("utilities.constants.images.ArchImages") as mock_arch_images,
@@ -2525,13 +2533,13 @@ class TestUpdateCpuArchRelatedConfig:
         dic_matrix = [{"rhel10-arm64": {"instance_type": "u1.medium", "preference": "rhel.10.arm64"}}]
         auto_update_matrix = [{"fedora-arm64": {"template_os": "fedora"}}]
         os_matrix_arm64 = {
-            "rhel_os_list": ["rhel-9-5"],
+            "rhel_os_list": ["rhel-9-8"],
             "data_import_cron_matrix": dic_matrix,
             "auto_update_data_source_matrix": auto_update_matrix,
         }
         mock_py_config = {
             "cluster_type": "multiarch",
-            "os_matrix": {"amd64": {"rhel_os_list": ["rhel-9-6"]}, "arm64": os_matrix_arm64},
+            "os_matrix": {"amd64": {"rhel_os_list": ["rhel-9-8"]}, "arm64": os_matrix_arm64},
         }
         with (
             patch("utilities.pytest_utils.py_config", mock_py_config),
@@ -2541,12 +2549,14 @@ class TestUpdateCpuArchRelatedConfig:
             mock_arch_images.ARM64 = MagicMock()
             update_cpu_arch_related_config(cpu_arch_option="arm64")
 
-            assert mock_py_config["cpu_arch"] == "arm64"
-            assert utilities.constants.Images is mock_arch_images.ARM64
+            assert mock_py_config["cpu_arch"] == "arm64", "expected architecture arm64"
+            assert utilities.constants.Images is mock_arch_images.ARM64, "expected arm64 image set"
             mock_generate_common.assert_called_once_with(os_dict=os_matrix_arm64, cpu_arch="arm64")
             mock_generate_instance.assert_called_once_with(os_dict=os_matrix_arm64, cpu_arch="arm64")
-            assert mock_py_config["data_import_cron_matrix"] == dic_matrix
-            assert mock_py_config["auto_update_data_source_matrix"] == auto_update_matrix
+            assert mock_py_config["data_import_cron_matrix"] == dic_matrix, "expected arm64 import entries"
+            assert mock_py_config["auto_update_data_source_matrix"] == auto_update_matrix, (
+                "expected arm64 source updates"
+            )
 
     @patch("utilities.pytest_utils.generate_instance_type_matrix_dicts")
     @patch("utilities.pytest_utils.generate_common_template_matrix_dicts")
@@ -3034,6 +3044,285 @@ class TestFilterMultiarchTests:
         result = filter_multiarch_tests(items=[item_other], config=config)
 
         assert result == [item_other]
+        config.hook.pytest_deselected.assert_not_called()
+
+
+class TestFilterUpgradeTests:
+    """Test cases for filter_upgrade_tests function."""
+
+    def _config(
+        self,
+        upgrade: bool = False,
+        upgrade_custom: bool = False,
+        cnv_source: str = "production",
+    ) -> MagicMock:
+        config = MagicMock()
+        config.getoption.side_effect = lambda name: {
+            "--upgrade": upgrade,
+            "--upgrade_custom": upgrade_custom,
+            "--cnv-source": cnv_source,
+        }[name]
+        return config
+
+    def test_no_upgrade_marker_discards_all_upgrade_tests(self):
+        """Without upgrade options, upgrade tests are discarded and the rest kept."""
+        item_upgrade = MagicMock()
+        item_upgrade.keywords = {"upgrade": True}
+        item_other = MagicMock()
+        item_other.keywords = {"storage": True}
+
+        keep, discard = filter_upgrade_tests(items=[item_upgrade, item_other], config=self._config())
+
+        assert keep == [item_other], f"Expected only non-upgrade item to be kept, got: {keep}"
+        assert discard == [item_upgrade], f"Expected only upgrade item to be discarded, got: {discard}"
+
+    def test_post_test_alerts_always_kept(self):
+        """post_test_alerts tests are kept even without upgrade options."""
+        item_alerts = MagicMock()
+        item_alerts.keywords = {"post_test_alerts": True, "upgrade": True}
+
+        keep, discard = filter_upgrade_tests(items=[item_alerts], config=self._config())
+
+        assert keep == [item_alerts], f"Expected post_test_alerts item to be kept, got: {keep}"
+        assert discard == [], f"Expected nothing to be discarded, got: {discard}"
+
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "ocp"})
+    def test_upgrade_marker_keeps_matching_upgrade_tests(self):
+        """With --upgrade set, only tests matching the upgraded product marker are kept."""
+        item_ocp_upgrade = MagicMock()
+        item_ocp_upgrade.keywords = {"upgrade": True, "ocp_upgrade": True}
+        item_other_upgrade = MagicMock()
+        item_other_upgrade.keywords = {"upgrade": True, "cnv_upgrade": True}
+
+        keep, discard = filter_upgrade_tests(
+            items=[item_ocp_upgrade, item_other_upgrade], config=self._config(upgrade=True)
+        )
+
+        assert keep == [item_ocp_upgrade], f"Expected only ocp_upgrade item to be kept, got: {keep}"
+        assert discard == [item_other_upgrade], (
+            f"Expected non-matching upgrade item to be discarded, got discard: {discard}"
+        )
+
+    @pytest.mark.parametrize(
+        argnames="cnv_source",
+        argvalues=("production", "stage"),
+        ids=("production", "stage"),
+    )
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "cnv"})
+    def test_cnv_source_is_forwarded_and_applied(self, cnv_source: str):
+        """With --upgrade set, --cnv-source selects the matching CNV upgrade test."""
+        item_prod = MagicMock()
+        item_prod.name = "test_cnv_upgrade_process_production_source"
+        item_prod.keywords = {"upgrade": True, "cnv_upgrade": True}
+        item_stage = MagicMock()
+        item_stage.name = "test_cnv_upgrade_process_stage_source"
+        item_stage.keywords = {"upgrade": True, "cnv_upgrade": True}
+        expected_keep, expected_discard = (
+            (item_prod, item_stage) if cnv_source == "production" else (item_stage, item_prod)
+        )
+
+        keep, discard = filter_upgrade_tests(
+            items=[item_prod, item_stage],
+            config=self._config(upgrade=True, cnv_source=cnv_source),
+        )
+
+        assert keep == [expected_keep], f"Expected the {cnv_source} CNV upgrade item to be kept, got: {keep}"
+        assert discard == [expected_discard], (
+            f"Expected the other CNV source item to be discarded for {cnv_source}, got: {discard}"
+        )
+
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "ocp"})
+    def test_upgrade_custom_keeps_only_upgrade_custom_tests(self):
+        """With --upgrade_custom set, only upgrade_custom tests enter the upgrade lane."""
+        item_custom = MagicMock()
+        item_custom.keywords = {"upgrade_custom": True, "ocp_upgrade": True}
+        item_upgrade = MagicMock()
+        item_upgrade.keywords = {"upgrade": True, "ocp_upgrade": True}
+
+        keep, discard = filter_upgrade_tests(
+            items=[item_custom, item_upgrade],
+            config=self._config(upgrade_custom=True),
+        )
+
+        assert keep == [item_custom], f"Expected only upgrade_custom item to be kept, got: {keep}"
+        assert discard == [item_upgrade], f"Expected plain upgrade item to be discarded, got: {discard}"
+
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "ocp"})
+    def test_post_test_alerts_kept_when_upgrade_marker_set(self):
+        """post_test_alerts tests stay selected when an upgrade lane is active."""
+        item_alerts = MagicMock()
+        item_alerts.keywords = {"post_test_alerts": True, "upgrade": True}
+        item_upgrade = MagicMock()
+        item_upgrade.keywords = {"upgrade": True, "ocp_upgrade": True}
+
+        keep, discard = filter_upgrade_tests(
+            items=[item_upgrade, item_alerts],
+            config=self._config(upgrade=True),
+        )
+
+        assert keep == [item_upgrade, item_alerts], f"Expected upgrade and post_test_alerts items kept, got: {keep}"
+        assert discard == [], f"Expected nothing to be discarded, got: {discard}"
+
+
+class TestRemoveUpgradeTestsBasedOnConfig:
+    """Test cases for remove_upgrade_tests_based_on_config function."""
+
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "ocp"})
+    def test_non_cnv_product_keeps_matching_marker(self):
+        """For a non-CNV product, only tests whose keywords contain the product marker are kept."""
+        item_ocp = MagicMock()
+        item_ocp.name = "test_ocp_something"
+        item_ocp.keywords = {"ocp_upgrade": True}
+        item_cnv = MagicMock()
+        item_cnv.name = "test_cnv_upgrade_process"
+        item_cnv.keywords = {"cnv_upgrade": True}
+
+        keep, discard = remove_upgrade_tests_based_on_config(
+            cnv_source="production",
+            upgrade_tests=[item_ocp, item_cnv],
+        )
+
+        assert keep == [item_ocp], f"Expected only ocp_upgrade test to be kept, got: {keep}"
+        assert discard == [item_cnv], f"Expected cnv test to be discarded, got: {discard}"
+
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "cnv"})
+    def test_cnv_production_source_keeps_production_source_test(self):
+        """For CNV upgrade with production source, only the production_source variant is kept."""
+        item_prod = MagicMock()
+        item_prod.name = "test_cnv_upgrade_process_production_source"
+        item_prod.keywords = {"cnv_upgrade": True}
+        item_stage = MagicMock()
+        item_stage.name = "test_cnv_upgrade_process_stage_source"
+        item_stage.keywords = {"cnv_upgrade": True}
+
+        keep, discard = remove_upgrade_tests_based_on_config(
+            cnv_source="production",
+            upgrade_tests=[item_prod, item_stage],
+        )
+
+        assert keep == [item_prod], f"Expected production_source test to be kept, got: {keep}"
+        assert discard == [item_stage], f"Expected stage test to be discarded, got: {discard}"
+
+    @patch(target="utilities.pytest_utils.py_config", new={"upgraded_product": "cnv"})
+    def test_cnv_stage_source_keeps_non_production_source_test(self):
+        """For CNV upgrade with stage source, only the non-production_source variant is kept."""
+        item_prod = MagicMock()
+        item_prod.name = "test_cnv_upgrade_process_production_source"
+        item_prod.keywords = {"cnv_upgrade": True}
+        item_stage = MagicMock()
+        item_stage.name = "test_cnv_upgrade_process_stage_source"
+        item_stage.keywords = {"cnv_upgrade": True}
+
+        keep, discard = remove_upgrade_tests_based_on_config(
+            cnv_source="stage",
+            upgrade_tests=[item_prod, item_stage],
+        )
+
+        assert keep == [item_stage], f"Expected stage test to be kept, got: {keep}"
+        assert discard == [item_prod], f"Expected production_source test to be discarded, got: {discard}"
+
+
+class TestFilterDeprecatedApiTests:
+    """Test cases for filter_deprecated_api_tests function."""
+
+    def _config(self, **options: bool) -> MagicMock:
+        config = MagicMock()
+        option_values = {
+            "--skip-deprecated-api-test": False,
+            "--install": False,
+            "--upgrade": False,
+            "--upgrade_custom": False,
+            **options,
+        }
+        config.getoption.side_effect = lambda name: option_values[name]
+        return config
+
+    @pytest.mark.parametrize(
+        argnames="option",
+        argvalues=(
+            "--upgrade",
+            "--skip-deprecated-api-test",
+            "--install",
+            "--upgrade_custom",
+        ),
+        ids=("upgrade", "skip-deprecated-api-test", "install", "upgrade-custom"),
+    )
+    def test_removes_deprecated_api_tests_when_trigger_option_set(self, option: str):
+        """Deprecated-api tests are deselected when any trigger option is set."""
+        item_deprecated = MagicMock()
+        item_deprecated.keywords = {"deprecated_api": True}
+        item_other = MagicMock()
+        item_other.keywords = {"virt": True}
+
+        config = self._config(**{option: True})
+
+        result = filter_deprecated_api_tests(items=[item_deprecated, item_other], config=config)
+
+        assert result == [item_other], (
+            f"Expected only non-deprecated item to remain when {option} is set, got: {result}"
+        )
+        config.hook.pytest_deselected.assert_called_once_with(items=[item_deprecated])
+
+    def test_keeps_all_tests_when_no_trigger_option_set(self):
+        """No filtering happens when no trigger option is set."""
+        item_deprecated = MagicMock()
+        item_deprecated.keywords = {"deprecated_api": True}
+
+        config = self._config()
+
+        result = filter_deprecated_api_tests(items=[item_deprecated], config=config)
+
+        assert result == [item_deprecated], (
+            f"Expected deprecated item to be kept when no trigger option set, got: {result}"
+        )
+        config.hook.pytest_deselected.assert_not_called()
+
+
+class TestFilterSnoOnlyTests:
+    """Test cases for filter_sno_only_tests function."""
+
+    def test_removes_single_node_tests_when_marker_excludes_sno(self):
+        """Single-node-only tests are deselected when -m does not contain 'sno'."""
+        item_sno = MagicMock()
+        item_sno.keywords = {"single_node_tests": True}
+        item_other = MagicMock()
+        item_other.keywords = {"virt": True}
+        config = MagicMock()
+        config.getoption.return_value = "smoke"
+
+        result = filter_sno_only_tests(items=[item_sno, item_other], config=config)
+
+        assert result == [item_other], (
+            f"Expected single-node-only item to be removed when marker excludes sno, got: {result}"
+        )
+        config.hook.pytest_deselected.assert_called_once_with(items=[item_sno])
+
+    def test_keeps_single_node_tests_when_marker_contains_sno(self):
+        """Single-node-only tests are kept when -m contains 'sno'."""
+        item_sno = MagicMock()
+        item_sno.keywords = {"single_node_tests": True}
+        config = MagicMock()
+        config.getoption.return_value = "sno"
+
+        result = filter_sno_only_tests(items=[item_sno], config=config)
+
+        assert result == [item_sno], (
+            f"Expected single-node-only item to be kept when marker contains sno, got: {result}"
+        )
+        config.hook.pytest_deselected.assert_not_called()
+
+    def test_keeps_all_tests_when_no_marker_expression(self):
+        """No filtering happens when -m is not set."""
+        item_sno = MagicMock()
+        item_sno.keywords = {"single_node_tests": True}
+        config = MagicMock()
+        config.getoption.return_value = None
+
+        result = filter_sno_only_tests(items=[item_sno], config=config)
+
+        assert result == [item_sno], (
+            f"Expected single-node-only item to be kept when no marker expression set, got: {result}"
+        )
         config.hook.pytest_deselected.assert_not_called()
 
 

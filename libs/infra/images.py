@@ -37,8 +37,7 @@ class Rhel:
     RHEL8_10_IMG: str | None = None
     RHEL9_3_IMG: str | None = None
     RHEL9_4_IMG: str | None = None
-    RHEL9_5_IMG: str | None = None
-    RHEL9_6_IMG: str | None = None
+    RHEL9_8_IMG: str | None = None
     RHEL8_REGISTRY_GUEST_IMG: str = f"{Resource.ApiGroup.IMAGE_REGISTRY}/rhel8/rhel-guest-image"
     RHEL9_REGISTRY_GUEST_IMG: str = f"{Resource.ApiGroup.IMAGE_REGISTRY}/rhel9/rhel-guest-image"
     RHEL10_REGISTRY_GUEST_IMG: str = f"{Resource.ApiGroup.IMAGE_REGISTRY}/rhel10/rhel-guest-image"
@@ -65,12 +64,12 @@ class Windows:
     DOCKER_IMAGE_DIR: str = "docker-local/kubevirt-common-instancetypes"
     UEFI_WIN_DIR: str = f"{DIR}/uefi"
     HA_DIR: str = f"{DIR}/HA-images"
-    ISO_BASE_DIR = f"{DIR}/install_iso"
+    ISO_BASE_DIR: str = f"{DIR}/install_iso"
     ISO_WIN10_DIR: str = f"{ISO_BASE_DIR}/win10"
     ISO_WIN11_DIR: str = f"{ISO_BASE_DIR}/win11"
     ISO_WIN2022_DIR: str = f"{ISO_BASE_DIR}/win2022"
     ISO_WIN2025_DIR: str = f"{ISO_BASE_DIR}/win2025"
-    CONTAINER_DISK_DV_SIZE = "40Gi"
+    CONTAINER_DISK_DV_SIZE: str = "40Gi"
     DEFAULT_DV_SIZE: str = "70Gi"
     DEFAULT_MEMORY_SIZE: str = "8Gi"
     DEFAULT_MEMORY_SIZE_WSL: str = "12Gi"

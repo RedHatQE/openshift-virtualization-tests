@@ -71,18 +71,20 @@ def delete_cdi_configmap_and_secret(hco_namespace_name, admin_client):
         resource.clean_up()
 
 
-def assert_mismatch_related_objects(actual, expected):
-    mismatch_objects = []
-    for idx, obj_record in enumerate(expected):
-        if (
-            obj_record["name"] != actual[idx]["name"]
-            or obj_record["kind"] != actual[idx]["kind"]
-            or (obj_record.get("namespace") and obj_record["namespace"] != actual[idx]["namespace"])
-        ):
-            mismatch_objects.append(obj_record)
+def assert_mismatch_related_objects(actual: list[dict[str, str]], expected: list[dict[str, str]]) -> None:
+    """Asserts that actual and expected HCO related objects match by name, kind, and namespace."""
 
-    assert not mismatch_objects, (
-        f"Related Objects missing after hco recreationList of missing related objects are: {mismatch_objects}"
+    def _obj_key(obj: dict[str, str]) -> tuple[str, str, str]:
+        return (obj["name"], obj["kind"], obj.get("namespace", ""))
+
+    actual_keys = {_obj_key(obj) for obj in actual}
+    expected_keys = {_obj_key(obj) for obj in expected}
+
+    missing_from_actual = expected_keys - actual_keys
+    extra_in_actual = actual_keys - expected_keys
+
+    assert not missing_from_actual and not extra_in_actual, (
+        f"Related Objects mismatch after hco recreation. Missing: {missing_from_actual}, Extra: {extra_in_actual}"
     )
 
 
@@ -206,13 +208,15 @@ def recreated_hco(
 @pytest.mark.destructive
 @pytest.mark.parametrize("data_volume_scope_class", [pytest.param(DV_PARAMS)], indirect=True)
 class TestAttemptRemoveHCO:
-    @pytest.mark.polarion("CNV-8615")
     def test_remove_hco_with_dv_no_vms(
         self,
         hyperconverged_resource_scope_function,
         data_volume_scope_class,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8615
+
         This test validates the failure to remove HCO,
         when there is only DV exists with no VM
         """
@@ -221,7 +225,6 @@ class TestAttemptRemoveHCO:
             dv_resource=data_volume_scope_class,
         )
 
-    @pytest.mark.polarion("CNV-8613")
     @pytest.mark.usefixtures("hco_fedora_vm")
     def test_default_uninstall_strategy(
         self,
@@ -231,6 +234,9 @@ class TestAttemptRemoveHCO:
         kubevirt_resource,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8613
+
         This test validates the default uninstallStrategy 'BlockUninstallIfWorkloadsExist'
         of HCO, KubeVirt, CDI CR
         """
@@ -244,7 +250,6 @@ class TestAttemptRemoveHCO:
             expected_strategy=BLOCK_STRATEGY,
         )
 
-    @pytest.mark.polarion("CNV-8614")
     @pytest.mark.usefixtures("hco_fedora_vm")
     def test_hco_removal_with_block_strategy_with_vm_and_dv(
         self,
@@ -252,6 +257,9 @@ class TestAttemptRemoveHCO:
         hyperconverged_resource_scope_function,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8614
+
         This test validates failure of HCO removal when both VM and DV exists
         """
         assert_hco_exists_after_delete(
@@ -259,7 +267,6 @@ class TestAttemptRemoveHCO:
             dv_resource=data_volume_scope_class,
         )
 
-    @pytest.mark.polarion("CNV-8725")
     @pytest.mark.usefixtures("stopped_fedora_vm")
     def test_hco_removal_with_block_strategy_with_stopped_vm(
         self,
@@ -267,6 +274,9 @@ class TestAttemptRemoveHCO:
         data_volume_scope_class,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8725
+
         This test validates that the removal of HCO fails when VM
         exists in stopped state
         """
@@ -278,7 +288,6 @@ class TestAttemptRemoveHCO:
 
 @pytest.mark.destructive
 class TestRemoveHCO:
-    @pytest.mark.polarion("CNV-8726")
     @pytest.mark.dependency(name=BLOCK_REMOVAL_TEST_NODE_ID)
     @pytest.mark.usefixtures("removed_hco")
     def test_block_strategy_no_dv_and_no_vm(
@@ -286,12 +295,14 @@ class TestRemoveHCO:
         hyperconverged_resource_scope_function,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8726
+
         Remove HCO CR with default uninstallStrategy
         BlockUninstallIfWorkloadsExist
         """
         assert not hyperconverged_resource_scope_function.exists, "hco still exists after test removed it"
 
-    @pytest.mark.polarion("CNV-8618")
     @pytest.mark.parametrize("data_volume_scope_function", [pytest.param(DV_PARAMS)], indirect=True)
     def test_remove_strategy_with_dv_no_vm(
         self,
@@ -301,12 +312,14 @@ class TestRemoveHCO:
         removed_hco,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8618
+
         Remove HCO when DV exists with no VMs
         """
         assert not hyperconverged_resource_scope_function.exists, "hco still exists after test removed it"
         LOGGER.info(f"Successfully removed HCO  with {REMOVE_STRATEGY} uninstallStrategy, with DV and no VM in cluster")
 
-    @pytest.mark.polarion("CNV-8617")
     @pytest.mark.parametrize("data_volume_scope_function", [pytest.param(DV_PARAMS)], indirect=True)
     @pytest.mark.usefixtures("hco_fedora_vm")
     def test_remove_strategy_with_vm_and_dv(
@@ -317,13 +330,15 @@ class TestRemoveHCO:
         removed_hco,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8617
+
         Test HCO removal after setting uninstallStrategy to
         RemoveWorkloads, with VMs and DVs
         """
         assert not hyperconverged_resource_scope_function.exists, "hco still exists after test removed it"
         LOGGER.info(f"Successfully removed HCO with f{REMOVE_STRATEGY} uninstallStrategywith VM and DV in the cluster")
 
-    @pytest.mark.polarion("CNV-8751")
     @pytest.mark.usefixtures("recreated_hco")
     def test_recreate_hco(
         self,
@@ -336,6 +351,9 @@ class TestRemoveHCO:
         kubevirt_resource,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/KNIP-1218 # <skip-jira-utils-check>
+        Polarion: CNV-8751
+
         Validate the uninstallStrategy remains at BlockUninstallIfWorkloadsExists
         after removing and creating HCO again. Also make sure that related objects
         too remain the same

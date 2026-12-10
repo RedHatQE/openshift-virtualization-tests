@@ -49,11 +49,10 @@ Before writing ANY new code:
 - A fixed `apiVersion`/`kind` MUST be fetched through an installed `ocp_resources` class. When `openshift-python-wrapper` has no class for that kind, the ONLY acceptable remedy is contributing the class upstream to `openshift-python-wrapper` and using it. Hand-rolled `Resource`/`NamespacedResource` subclasses created in this repo are NOT an acceptable substitute; the existing ones (`libs/net/netattachdef.py`, `tests/storage/file_level_restore/utils.py`) are legacy, must not be extended, copied, or cited as precedent.
 - There is no exception and no fallback. If `openshift-python-wrapper` has no class for the kind, contribute it upstream and use it — a dynamic-client lookup is never the answer, and neither is a repo-local subclass nor any helper that hides one.
 - Two legacy lookups remain in `main` (`test_must_gather.py`, `role_aggregation/conftest.py`); they are outstanding migration debt to wrapper classes and must not be extended, copied, or cited as precedent.
-- **One absence contract per resource lookup.** Each helper that reads a resource MUST expose exactly one documented, contextual absence signal that names the resource, and MUST map the wrapper's raw signal onto it rather than passing the raw signal through:
-  - Wrapper signals are inputs to that contract, not the contract itself: `.instance` raises `kubernetes.dynamic.exceptions.NotFoundError`, `.exists` catches it and returns `None` without raising, and the wrapper's own existence check raises `ResourceNotFoundError` when `ensure_exists=True` was passed — evaluated at construction time, so a resource can still disappear later. `ResourceNotFoundError` is not exclusive to that path: kubernetes API discovery raises it for an unknown kind, and helpers such as `VirtualMachineInstance.get_virt_launcher_pod()` raise it for a missing dependent object. Map whichever signal the helper uses onto its documented contract at the helper boundary.
-  - A helper for which absence is a normal outcome returns an optional value and documents it; it MUST NOT both raise and return `None` for absence.
-  - Missing fields the helper depends on follow the same rule: validate the field and raise the same contextual exception type, never an undocumented `KeyError` or `IndexError`, and never a `ValueError` in one branch of the same lookup.
-  - Never list implementation-detail exceptions under a docstring `Raises:` section — name the contextual exception the helper raises.
+- **Resource lookup error handling:**
+  - **Let `openshift-python-wrapper` absence exceptions propagate.** `.instance` raises `kubernetes.dynamic.exceptions.NotFoundError`, `ensure_exists=True` (checked only at `__init__`) and dependent-resource helpers (e.g. `VirtualMachineInstance.get_virt_launcher_pod()`, which raises `NotFoundError` if the VMI is absent) raise `kubernetes.dynamic.exceptions.ResourceNotFoundError`, and unknown-kind discovery raises `ResourceNotFoundError` (fixed `api_version`) or `NotImplementedError` (`api_group`-only). Do not wrap these in `try/except` just to re-raise another exception (recovery, cleanup, retries, and intentional optional contracts remain valid).
+  - **Keep optional lookups consistent.** Helpers returning `T | None` must never both raise and return `None` for the same absence condition: use `.exists` (catches `NotFoundError` only, returns `ResourceInstance | None`) for named handles, `Resource.get(...)` for selector queries, or check parent `.exists` before narrowly catching a dependent-resource `ResourceNotFoundError`.
+  - **Validate optional/conditionally populated fields consistently.** When reading optional fields on a fetched resource/dict (`ResourceField` returns `None`, causing `AttributeError`/`TypeError` on nested access; plain dicts/lists raise `KeyError`/`IndexError`), validate and — unless returning `None` under an intentional optional contract — raise one consistent contextual exception naming the resource; do not add defensive checks on schema-guaranteed fields.
 - `cache_admin_client()` is allowed only when correctness requires it. Its call site must have a nonempty comment-only line immediately before the enclosing statement or an inline comment within that statement's header, including multiline calls, decorators, and defaults. Empty comments, trailing comments on prior code, and comments in the statement body do not qualify. The hook checks only comment presence; reviewers are responsible for verifying that the explanation is correct and states the actual reason.
 - Resource discovery parses the installed `ocp_resources` source and the staged/index snapshot of local source. It lazily follows imported local modules and transitive resource bases, never imports cluster-facing modules, and must not let worktree-only source affect staged-source classification. That local-source discovery exists only so the `client=` check keeps covering the legacy local subclasses listed above — it does not sanction creating new ones.
 
@@ -235,7 +234,8 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 ### Code Patterns (Not Enforced by Linters)
 
 **Exception Handling:**
-- **ALWAYS re-raise with context** - use `raise NewError("message") from original_error` to preserve stack trace
+- **Do not redundantly catch and re-wrap informative exceptions** - if a called property, method, or library (such as `openshift-python-wrapper`'s `.instance`) already raises an informative exception, let it propagate instead of wrapping it in a redundant `try/except` block just to re-raise another exception (catching for recovery, cleanup, retries, or an intentional optional return contract remains valid).
+- **ALWAYS re-raise with context** - when catching and translating an exception, use `raise NewError("message") from original_error` to preserve stack trace
 - **Do not catch bare `Exception`** - catch specific exception types only. **Exception:** broad `Exception` is allowed ONLY when intentionally aggregating failures across multiple targets for comprehensive reporting (e.g., verifying VM creation across all data sources); add a comment at the `except` site documenting the aggregation intent.
 - **NEVER silently swallow exceptions** - at minimum, log the error before continuing
 - **Error messages must be specific** - include what failed, expected vs actual, and resource context. Do NOT wrap multiple calls in a single generic try/except — each function should raise its own descriptive error.
@@ -252,6 +252,7 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 - **ALWAYS use `timeout_sampler`** - from `timeout_sampler` package for any operation that waits for a condition:
   ```python
   from timeout_sampler import TimeoutSampler
+
   for sample in TimeoutSampler(wait_timeout=60, sleep=5, func=check_condition):
       if sample:
           break
@@ -291,7 +292,7 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 
 **Known script behaviors (do not "fix" these):**
 - **Dockerfiles** — Bitwarden Secrets CLI (`bws`) is installed unpinned via curl and requires `unzip`; this is intentional.
-- **`tox.ini` `verify-bugs-are-open-gh`** — uses `pyutils-jira` env vars (`JIRA_TOKEN`, `JIRA_USER`); these are distinct from the `PYTEST_JIRA_*` vars used by `utilities/jira.py`. Do not conflate the two.
+- **`tox.ini` `verify-bugs-are-open-gh`** — uses `pyutils-jira` env vars (`JIRA_TOKEN`, `JIRA_USER`, `JIRA_CLOUD_ID`, `JIRA_SA_CLIENT_ID`, `JIRA_SA_CLIENT_SECRET`); these are distinct from the `PYTEST_JIRA_*` vars used by `utilities/jira.py`. Do not conflate the two.
 - **`.coderabbit.yaml`** — empty objects `code_generation: {}` and `issue_enrichment: {}` are required for schema validation; do not remove them.
 - **`scripts/coderabbit_retry/`** — idempotently retries rate-limited CodeRabbit reviews every 20 minutes, within a 15-minute workflow timeout, for eligible PRs updated in the last 2 days; it skips stale, conflicting, draft, WIP, and already-requested reviews.
 - **`scripts/reportportal/rp_utils/rp_client.py`** — uses contains-match semantics (`filter.cnt.attributeValue`) for bundle filtering; retry-upload intentionally lacks `polarion-testcase-id` preservation.

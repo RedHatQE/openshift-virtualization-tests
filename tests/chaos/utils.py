@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
-from ocp_resources.daemonset import DaemonSet
+from ocp_resources.daemon_set import DaemonSet
 from ocp_resources.deployment import Deployment
 from ocp_resources.node import Node
 from ocp_resources.pod import Pod
@@ -289,9 +289,23 @@ def terminate_process(process):
 
 @contextmanager
 def resource_log_level_error(resource):
+    """Lower the resource logger to ERROR for the duration of the context.
+
+    The previous logger level is restored on exit, including when the body
+    raises.
+
+    Args:
+        resource: Resource whose logger level is changed.
+
+    Yields:
+        Resource: The resource passed in, unchanged.
+    """
+    previous_level = resource.logger.level
     resource.logger.setLevel(level=logging.ERROR)
-    yield resource
-    resource.logger.setLevel(level=logging.INFO)
+    try:
+        yield resource
+    finally:
+        resource.logger.setLevel(level=previous_level)
 
 
 def create_vm_with_nginx_service(chaos_namespace, admin_client, utility_pods, node, node_selector_label=None):
