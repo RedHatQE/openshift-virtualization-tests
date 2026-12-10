@@ -11,10 +11,13 @@ def invalid_network_names():
     return {"networks": vm_networks, "interfaces": interfaces}
 
 
-@pytest.mark.polarion("CNV-8304")
 @pytest.mark.single_nic
 @pytest.mark.s390x
 def test_vm_with_illegal_network_name(namespace, unprivileged_client, invalid_network_names):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Polarion: CNV-8304
+    """
     vm_name = "unsupported-network-name-vm"
 
     with pytest.raises(

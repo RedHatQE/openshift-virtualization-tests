@@ -99,13 +99,17 @@ def vm_with_mac_address(
         yield vm
 
 
-@pytest.mark.polarion("CNV-7872")
 @pytest.mark.s390x
 def test_dry_run_mac_not_saved(
     dry_run_vma_mac_address,
     vm_with_mac_address,
 ):
-    """Assure that the MAC address given to a VM created in dry-run mode is still available in the MAC-pool."""
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-12135 # <skip-jira-utils-check>
+    Polarion: CNV-7872
+
+    Assure that the MAC address given to a VM created in dry-run mode is still available in the MAC-pool.
+    """
     vm_interfaces = vm_with_mac_address.get_interfaces()
     secondary_net_mac = vm_interfaces[1][MAC_ADDRESS]
     assert dry_run_vma_mac_address == secondary_net_mac, (
