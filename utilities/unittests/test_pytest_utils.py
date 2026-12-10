@@ -2,6 +2,8 @@
 
 """Unit tests for pytest_utils module"""
 
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 from xml.etree import ElementTree
 
@@ -25,8 +27,11 @@ from utilities.constants.instance_types import (
 )
 from utilities.exceptions import MissingEnvironmentVariableError, UnsupportedCPUArchitectureError
 from utilities.pytest_utils import (
+    EXCLUDED_JUNIT_MARKERS,
+    _get_project_markers,
     _validate_storage_class_options,
     assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
@@ -3692,3 +3697,109 @@ class TestPatchParamikoForFips:
             mock_md5.return_value.digest.return_value = b"\x00" * 16
             key.get_fingerprint()
             mock_md5.assert_called_once_with(key.asbytes(), usedforsecurity=False)
+
+
+class TestAttachDatadogJunitMarkers:
+    """Tests for _get_project_markers and attach_datadog_junit_markers."""
+
+    def test_get_project_markers_parses_ini_and_excludes_blocked_markers(self, tmp_path):
+        ini_file = tmp_path / "pytest.ini"
+        ini_file.write_text(
+            "[pytest]\n"
+            "markers =\n"
+            "    # comment line\n"
+            "\n"
+            "    plain_marker\n"
+            "    network: network tests with 100% coverage\n"
+            "    custom_arg(arg): parametrized marker\n"
+            "      padded_marker : extra whitespace\n"
+            "    : empty name ignored\n"
+            "    jira: excluded marker\n"
+            "    polarion: excluded marker\n"
+        )
+
+        parsed_markers = _get_project_markers(pytest_ini_path=ini_file)
+
+        assert parsed_markers == frozenset({"plain_marker", "network", "custom_arg", "padded_marker"}), (
+            f"Unexpected parsed markers: {parsed_markers}"
+        )
+
+    def test_get_project_markers_default_repo_ini(self):
+        repo_markers = _get_project_markers()
+
+        assert {"tier2", "gating", "network"}.issubset(repo_markers), "Expected core markers in repo pytest.ini"
+        assert repo_markers.isdisjoint(EXCLUDED_JUNIT_MARKERS), (
+            f"Excluded markers leaked into allowed set: {repo_markers & EXCLUDED_JUNIT_MARKERS}"
+        )
+
+    def test_get_project_markers_raises_when_ini_missing(self, tmp_path: Path):
+        missing_ini = tmp_path / "missing.ini"
+
+        with pytest.raises(expected_exception=FileNotFoundError):
+            _get_project_markers(pytest_ini_path=missing_ini)
+
+    @pytest.mark.parametrize(
+        argnames="config_option",
+        argvalues=[SimpleNamespace(xmlpath=None), SimpleNamespace()],
+        ids=["xmlpath_none", "xmlpath_missing"],
+    )
+    def test_attach_noop_when_xmlpath_absent(self, config_option, tmp_path):
+        ini_file = tmp_path / "pytest.ini"
+        ini_file.write_text("[pytest]\nmarkers =\n    network: network tests\n")
+        config = SimpleNamespace(option=config_option)
+        item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="network")])
+
+        attach_datadog_junit_markers(config=config, items=[item], pytest_ini_path=ini_file)
+
+        assert item.user_properties == [], f"Expected no properties without xmlpath, got {item.user_properties}"
+
+    @pytest.mark.parametrize(
+        argnames="ini_content",
+        argvalues=["[pytest]\n", "[pytest]\nmarkers =\n    jira: excluded only\n"],
+        ids=["empty_markers", "excluded_only"],
+    )
+    @patch("utilities.pytest_utils.LOGGER")
+    def test_attach_warns_and_returns_when_no_allowed_markers(self, mock_logger, ini_content, tmp_path):
+        ini_file = tmp_path / "pytest.ini"
+        ini_file.write_text(ini_content)
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"))
+        item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="jira")])
+
+        attach_datadog_junit_markers(config=config, items=[item], pytest_ini_path=ini_file)
+
+        assert item.user_properties == [], f"Expected no properties when allowed set is empty: {item.user_properties}"
+        mock_logger.warning.assert_called_once()
+        warning_message = mock_logger.warning.call_args.args[0]
+        assert "No allowed project markers found" in warning_message, f"Unexpected warning message: {warning_message}"
+        assert str(ini_file) in warning_message, f"Expected {ini_file} in warning message: {warning_message}"
+
+    @patch("utilities.pytest_utils.LOGGER")
+    def test_attach_annotates_sorted_deduplicated_preserves_existing_and_is_idempotent(self, mock_logger, tmp_path):
+        ini_file = tmp_path / "pytest.ini"
+        ini_file.write_text("[pytest]\nmarkers =\n    virt: virt\n    gating: gating\n    jira: excluded\n")
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"))
+        unhashable_prop = ("metadata", {"nested": ["value"]})
+        annotated_item = SimpleNamespace(
+            user_properties=[unhashable_prop],
+            iter_markers=lambda: [
+                SimpleNamespace(name=marker_name) for marker_name in ("virt", "gating", "virt", "jira", "parametrize")
+            ],
+        )
+        unmatched_item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="skip")])
+        collected_items = [annotated_item, unmatched_item]
+
+        attach_datadog_junit_markers(config=config, items=collected_items, pytest_ini_path=ini_file)
+        attach_datadog_junit_markers(config=config, items=collected_items, pytest_ini_path=ini_file)
+
+        assert annotated_item.user_properties == [
+            unhashable_prop,
+            ("dd_tags[test.marker.gating]", "true"),
+            ("dd_tags[test.marker.virt]", "true"),
+        ], f"Unexpected user_properties on annotated item: {annotated_item.user_properties}"
+        assert unmatched_item.user_properties == [], (
+            f"Expected unmatched item to have no properties, got {unmatched_item.user_properties}"
+        )
+        expected_summary = "Recorded Datadog JUnit XML marker properties for 2 collected tests using 2 allowed markers"
+        assert mock_logger.info.call_args.args[0] == expected_summary, (
+            f"Unexpected summary info log: {mock_logger.info.call_args.args[0]}"
+        )

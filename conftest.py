@@ -54,6 +54,7 @@ from utilities.logger import setup_logging
 from utilities.pytest_utils import (
     _inject_failure_junit,
     assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
@@ -839,6 +840,7 @@ def pytest_collection_finish(session):
     if session.config.getoption("--collect-tests-markers"):
         get_tests_cluster_markers(items=session.items, filepath=session.config.getoption("--tests-markers-file"))
         pytest.exit(reason="Run with --collect-tests-markers. no tests are executed", returncode=0)
+    attach_datadog_junit_markers(config=session.config, items=session.items)
 
 
 def pytest_sessionfinish(session, exitstatus):
