@@ -1,8 +1,8 @@
 """CBT push-mode full backup restore.
 
 OpenShift Virtualization has no restore API for changed-block-tracking backups.
-These helpers rebuild the boot disk from a push-mode full backup, start the VM,
-and let the test confirm the guest data survived.
+These helpers read the backup image, create the target PVC, write the boot disk,
+and start the VM. Each fixture owns one of those resources and its cleanup.
 
 The backup is the only source for the VM name, the volume, and the disk bytes.
 The caller deletes the source VM before restore so that name can be reused.
@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,25 +75,6 @@ CBT_RUNNER_POD_SECURITY_CONTEXT: dict[str, Any] = {
 
 
 @dataclass(frozen=True)
-class CbtVolumeRestoreSpec:
-    """Volume from the backup and the PVC that will hold the restored raw disk.
-
-    Attributes:
-        volume_name: Name of the backed-up volume.
-        size: Target PVC capacity as a Kubernetes quantity string, such as ``20Gi``.
-        storage_class: Storage class of the restored disk.
-        volume_mode: ``Filesystem`` or ``Block``.
-        access_mode: Access mode of the source VM boot disk, such as ``ReadWriteOnce``.
-    """
-
-    volume_name: str
-    size: str
-    storage_class: str
-    volume_mode: str
-    access_mode: str
-
-
-@dataclass(frozen=True)
 class RestoredDiskStorageClassProperties:
     """Storage class, volume mode, and access mode of the source VM boot disk.
 
@@ -104,6 +84,23 @@ class RestoredDiskStorageClassProperties:
     storage_class: str
     volume_mode: str
     access_mode: str
+
+
+@dataclass(frozen=True)
+class PushFullBackupImage:
+    """Full push backup image selected for restore.
+
+    Attributes:
+        vm_name: VM name recorded by the backup.
+        volume_name: Single full volume recorded by the backup.
+        qcow2_file: Path of that volume's qcow2 on the backup mount.
+        virtual_size_bytes: Guest-visible size of the qcow2.
+    """
+
+    vm_name: str
+    volume_name: str
+    qcow2_file: str
+    virtual_size_bytes: int
 
 
 def assert_restored_rhel_vm_data(vm: VirtualMachineForTests) -> None:
@@ -125,44 +122,30 @@ def assert_restored_rhel_vm_data(vm: VirtualMachineForTests) -> None:
     )
 
 
-@contextmanager
-def restored_cbt_vm_from_push_backup(
+def read_push_full_backup_image(
     backups: list[VirtualMachineBackup],
     backup_pvc_name: str,
-    storage_class: str,
-    volume_mode: str,
-    access_mode: str,
     namespace: str,
     client: DynamicClient,
-) -> Generator[VirtualMachineForTests]:
-    """Rebuild the boot disk from the full push backup and start a VM with the backup's VM name.
-
-    The caller records the source VM boot disk and deletes that VM first. The restored disk uses
-    the recorded storage class, volume mode, and access mode. Push restore assumes a RHEL source
-    VM matching the Linux path of ``cbt_enabled_vm``: ``U1_SMALL``, the RHEL 9 preference, and the
-    RHEL OS flavor.
+) -> PushFullBackupImage:
+    """Select the full push backup image and read its qcow2 virtual size.
 
     Args:
         backups: Completed push backups. A full-backup restore contains exactly one backup.
         backup_pvc_name: PVC that holds the qcow2 backup.
-        storage_class: Storage class of the source VM boot disk.
-        volume_mode: Volume mode of the source VM boot disk.
-        access_mode: Access mode of the source VM boot disk.
-        namespace: Namespace for the restored VM and target PVC.
-        client: Client used to create the restored VM, PVC, and restore pod.
+        namespace: Namespace of the backup and its tracker.
+        client: Client used to read the backup tracker and start the inspect pod.
 
-    Yields:
-        VirtualMachineForTests: Running restored VM.
+    Returns:
+        PushFullBackupImage: VM name, volume name, qcow2 path, and virtual size.
 
     Side effects:
-        Writes the restored boot disk, and deletes the restored VM and target PVC on exit.
+        Starts a pod that mounts the backup PVC, then deletes that pod.
 
     Raises:
         CbtRestoreError: When the backup count, type, or volume list is not one full volume; the backup
-            or tracker is missing; the backup does not contain one matching qcow2; qemu-img info, convert,
-            or compare fails or info does not return a virtual size; the restore PVC does not bind; the
-            restore pod does not start; or the restored VM or target PVC is not deleted before the wait
-            timeout. A cleanup failure is logged instead when another error is already propagating.
+            or tracker is missing; the backup does not contain one matching qcow2; or qemu-img info fails
+            or does not return a virtual size. The original error is chained.
     """
     backup = _single_full_backup(backups=backups)
     vm_name = _backed_up_vm_name(backup=backup, namespace=namespace, client=client)
@@ -175,65 +158,53 @@ def restored_cbt_vm_from_push_backup(
         namespace=namespace,
         client=client,
     )
-    volume_spec = CbtVolumeRestoreSpec(
+    return PushFullBackupImage(
+        vm_name=vm_name,
         volume_name=volume_name,
-        size=_target_pvc_size(virtual_size_bytes=virtual_size_bytes, volume_mode=volume_mode),
-        storage_class=storage_class,
-        volume_mode=volume_mode,
-        access_mode=access_mode,
+        qcow2_file=qcow2_file,
+        virtual_size_bytes=virtual_size_bytes,
     )
-    target_pvc: PersistentVolumeClaim | None = None
-    restored_vm: VirtualMachineForTests | None = None
-    try:
-        target_pvc = _deploy_target_pvc(
-            vm_name=vm_name,
-            volume_spec=volume_spec,
-            namespace=namespace,
-            client=client,
-        )
-        _restore_push_volume(
-            vm_name=vm_name,
-            volume_spec=volume_spec,
-            target_pvc=target_pvc,
-            backup_pvc_name=backup_pvc_name,
-            qcow2_file=qcow2_file,
-            namespace=namespace,
-            client=client,
-        )
-        restored_vm = _deploy_restored_vm(
-            vm_name=vm_name,
-            target_pvc=target_pvc,
-            namespace=namespace,
-            client=client,
-        )
-        LOGGER.info(f"Starting restored VM {vm_name}")
-        running_vm(vm=restored_vm, ssh_timeout=TIMEOUT_5MIN)
-        yield restored_vm
-    finally:
-        earlier_failure = sys.exc_info()[0] is not None
-        cleanup_errors: list[Exception] = []
-        if restored_vm is not None:
-            try:
-                restored_vm.clean_up(wait=True)
-                require_vm_deleted(vm=restored_vm)
-            except Exception as cleanup_error:
-                # Aggregate cleanup failures so one does not hide another or an earlier test error.
-                cleanup_errors.append(cleanup_error)
-        if target_pvc is not None:
-            try:
-                if not target_pvc.clean_up(wait=True):
-                    raise CbtRestoreError(f"Timed out deleting restore PVC {namespace}/{target_pvc.name}")
-            except Exception as cleanup_error:
-                # Aggregate cleanup failures so one does not hide another or an earlier test error.
-                cleanup_errors.append(cleanup_error)
-        if earlier_failure:
-            for reported_error in cleanup_errors:
-                LOGGER.error(f"Restore cleanup failed: {reported_error}")
-        else:
-            for reported_error in cleanup_errors[1:]:
-                LOGGER.error(f"Restore cleanup failed: {reported_error}")
-            if cleanup_errors:
-                raise cleanup_errors[0]
+
+
+def start_restored_vm(vm: VirtualMachineForTests) -> None:
+    """Start a restored VM and wait until SSH is ready.
+
+    Push restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``.
+
+    Args:
+        vm: Restored VM to start.
+
+    Side effects:
+        Starts the VM and waits for SSH.
+    """
+    LOGGER.info(f"Starting restored VM {vm.name}")
+    running_vm(vm=vm, ssh_timeout=TIMEOUT_5MIN)
+
+
+def delete_restored_vm(vm: VirtualMachineForTests) -> None:
+    """Delete a restored VM and require that it is gone.
+
+    Args:
+        vm: Restored VM to delete.
+
+    Raises:
+        CbtRestoreError: When the VM is still present after deletion.
+    """
+    vm.clean_up(wait=True)
+    require_vm_deleted(vm=vm)
+
+
+def delete_restore_target_pvc(pvc: PersistentVolumeClaim) -> None:
+    """Delete a restore target PVC and wait until it is gone.
+
+    Args:
+        pvc: Restore target PVC to delete.
+
+    Raises:
+        CbtRestoreError: When the PVC delete times out.
+    """
+    if not pvc.clean_up(wait=True):
+        raise CbtRestoreError(f"Timed out deleting restore PVC {pvc.namespace}/{pvc.name}")
 
 
 def require_vm_deleted(vm: VirtualMachineForTests) -> None:
@@ -400,31 +371,42 @@ def _inspect_backup_qcow2(
         )
 
 
-def _restore_push_volume(
+def write_restored_push_volume(
     vm_name: str,
-    volume_spec: CbtVolumeRestoreSpec,
+    volume_name: str,
+    volume_mode: str,
     target_pvc: PersistentVolumeClaim,
     backup_pvc_name: str,
     qcow2_file: str,
     namespace: str,
     client: DynamicClient,
 ) -> None:
-    """Write the full push-mode qcow2 onto the target PVC.
+    """Write the full push-mode qcow2 onto the target PVC and compare the result.
 
     The restore pod consumes the target PVC, so the Bound wait runs after that pod exists.
     A WaitForFirstConsumer storage class does not bind until then.
+
+    Args:
+        vm_name: VM name recorded by the backup.
+        volume_name: Volume recorded on the full backup.
+        volume_mode: Volume mode of the source VM boot disk.
+        target_pvc: Empty claim that receives the raw disk.
+        backup_pvc_name: PVC that holds the qcow2 backup.
+        qcow2_file: Path of the volume qcow2 on the backup mount.
+        namespace: Namespace for the restore pod.
+        client: Client used to start the restore pod.
 
     Raises:
         CbtRestoreError: When the target PVC is not Bound before the wait timeout, or qemu-img
             convert or compare fails. The original error is chained.
     """
-    target_file = _target_file(volume_mode=volume_spec.volume_mode)
+    target_file = _target_file(volume_mode=volume_mode)
     target_mounts, target_devices, target_volumes = _target_pod_volumes(
         pvc_name=target_pvc.name,
-        volume_mode=volume_spec.volume_mode,
+        volume_mode=volume_mode,
     )
     backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
-    LOGGER.info(f"Restoring push volume {volume_spec.volume_name} for VM {vm_name}")
+    LOGGER.info(f"Restoring push volume {volume_name} for VM {vm_name}")
     with _push_restore_pod(
         pod_name=f"cbt-rstr-{vm_name}",
         namespace=namespace,
@@ -467,28 +449,47 @@ def _backup_pod_volumes(backup_pvc_name: str) -> tuple[list[dict[str, Any]], lis
     )
 
 
-def _deploy_target_pvc(
+def deploy_restore_target_pvc(
     vm_name: str,
-    volume_spec: CbtVolumeRestoreSpec,
+    virtual_size_bytes: int,
+    storage_class: str,
+    volume_mode: str,
+    access_mode: str,
     namespace: str,
     client: DynamicClient,
 ) -> PersistentVolumeClaim:
-    """Create an empty PVC large enough for the backup image."""
+    """Create an empty PVC large enough for the backup image.
+
+    The claim is not waited on here. A WaitForFirstConsumer storage class binds when the
+    restore pod mounts it.
+
+    Args:
+        vm_name: VM name recorded by the backup. Used in the claim name.
+        virtual_size_bytes: Guest-visible size of the backup image.
+        storage_class: Storage class of the source VM boot disk.
+        volume_mode: Volume mode of the source VM boot disk.
+        access_mode: Access mode of the source VM boot disk.
+        namespace: Namespace for the claim.
+        client: Client used to create the claim.
+
+    Returns:
+        PersistentVolumeClaim: The created claim.
+    """
     pvc = PersistentVolumeClaim(
         name=f"cbt-rst-{vm_name}",
         namespace=namespace,
         client=client,
-        accessmodes=volume_spec.access_mode,
-        size=volume_spec.size,
-        storage_class=volume_spec.storage_class,
-        volume_mode=volume_spec.volume_mode,
+        accessmodes=access_mode,
+        size=_target_pvc_size(virtual_size_bytes=virtual_size_bytes, volume_mode=volume_mode),
+        storage_class=storage_class,
+        volume_mode=volume_mode,
     )
     LOGGER.info(f"Creating restore target PVC {pvc.name} for VM {vm_name}")
     pvc.deploy()
     return pvc
 
 
-def _deploy_restored_vm(
+def deploy_restored_vm(
     vm_name: str,
     target_pvc: PersistentVolumeClaim,
     namespace: str,
@@ -499,6 +500,15 @@ def _deploy_restored_vm(
     A VirtualMachineBackup does not store instancetype, preference, or OS.
     Push restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``:
     ``U1_SMALL``, the RHEL 9 preference, and the RHEL OS flavor.
+
+    Args:
+        vm_name: VM name recorded by the backup.
+        target_pvc: Claim that holds the restored raw disk.
+        namespace: Namespace for the restored VM.
+        client: Client used to create the VM.
+
+    Returns:
+        VirtualMachineForTests: Halted restored VM.
     """
     restored_vm = VirtualMachineForTests(
         name=vm_name,

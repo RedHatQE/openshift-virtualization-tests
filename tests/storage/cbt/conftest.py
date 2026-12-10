@@ -16,9 +16,15 @@ from tests.storage.cbt.constants import (
     CBT_ENABLED_LABEL,
 )
 from tests.storage.cbt.restore import (
+    delete_restore_target_pvc,
+    delete_restored_vm,
+    deploy_restore_target_pvc,
+    deploy_restored_vm,
+    read_push_full_backup_image,
     read_source_vm_boot_disk_claim,
     require_vm_deleted,
-    restored_cbt_vm_from_push_backup,
+    start_restored_vm,
+    write_restored_push_volume,
 )
 from tests.storage.cbt.utils import (
     cbt_backup_pvc,
@@ -50,7 +56,7 @@ if TYPE_CHECKING:
     from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
     from ocp_resources.virtual_machine_backup import VirtualMachineBackup
 
-    from tests.storage.cbt.restore import RestoredDiskStorageClassProperties
+    from tests.storage.cbt.restore import PushFullBackupImage, RestoredDiskStorageClassProperties
     from utilities.virt import VirtualMachineForTests
 
 LOGGER = getLogger(name=__name__)
@@ -337,13 +343,96 @@ def deleted_cbt_source_vm(
 
 
 @pytest.fixture()
-def restored_vm_from_push_chain(
+def push_full_backup_image(
     unprivileged_client: DynamicClient,
     namespace: Namespace,
     deleted_cbt_source_vm: VirtualMachineForTests,
     completed_push_backup_chain: list[VirtualMachineBackup],
     push_backup_pvc: PersistentVolumeClaim,
+) -> PushFullBackupImage:
+    """Full push backup image selected for restore.
+
+    The source VM is already deleted. The image is read from the backup PVC.
+
+    Returns:
+        PushFullBackupImage: VM name, volume, qcow2 path, and virtual size.
+    """
+    LOGGER.info(f"Reading push backup image for deleted source VM {deleted_cbt_source_vm.name}")
+    return read_push_full_backup_image(
+        backups=completed_push_backup_chain,
+        backup_pvc_name=push_backup_pvc.name,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    )
+
+
+@pytest.fixture()
+def restore_target_pvc(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    push_full_backup_image: PushFullBackupImage,
     source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
+) -> Generator[PersistentVolumeClaim]:
+    """Empty PVC sized for the push backup image.
+
+    The restored disk uses the source boot disk's storage class, volume mode, and access mode.
+    Binding is left to the restore pod.
+
+    Yields:
+        PersistentVolumeClaim: Restore target PVC.
+
+    Raises:
+        CbtRestoreError: When the PVC delete times out.
+    """
+    target_pvc = deploy_restore_target_pvc(
+        vm_name=push_full_backup_image.vm_name,
+        virtual_size_bytes=push_full_backup_image.virtual_size_bytes,
+        storage_class=source_vm_boot_disk_claim.storage_class,
+        volume_mode=source_vm_boot_disk_claim.volume_mode,
+        access_mode=source_vm_boot_disk_claim.access_mode,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    )
+    try:
+        yield target_pvc
+    finally:
+        delete_restore_target_pvc(pvc=target_pvc)
+
+
+@pytest.fixture()
+def restored_push_disk(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    push_full_backup_image: PushFullBackupImage,
+    restore_target_pvc: PersistentVolumeClaim,
+    push_backup_pvc: PersistentVolumeClaim,
+    source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
+) -> Generator[PersistentVolumeClaim]:
+    """Boot disk written from the push backup onto the restore target PVC.
+
+    Yields:
+        PersistentVolumeClaim: Target PVC after the backup image has been converted onto it.
+    """
+    LOGGER.info(f"Writing restored disk for VM {push_full_backup_image.vm_name} onto PVC {restore_target_pvc.name}")
+    write_restored_push_volume(
+        vm_name=push_full_backup_image.vm_name,
+        volume_name=push_full_backup_image.volume_name,
+        volume_mode=source_vm_boot_disk_claim.volume_mode,
+        target_pvc=restore_target_pvc,
+        backup_pvc_name=push_backup_pvc.name,
+        qcow2_file=push_full_backup_image.qcow2_file,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    )
+    yield restore_target_pvc
+
+
+@pytest.fixture()
+def restored_vm_from_push_chain(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    push_full_backup_image: PushFullBackupImage,
+    restored_push_disk: PersistentVolumeClaim,
 ) -> Generator[VirtualMachineForTests]:
     """Running VM restored from the completed push-mode full backup.
 
@@ -352,18 +441,30 @@ def restored_vm_from_push_chain(
 
     Yields:
         VirtualMachineForTests: Restored RHEL VM.
+
+    Raises:
+        CbtRestoreError: When the restored VM is still present after deletion.
     """
-    LOGGER.info(f"Restoring deleted source VM {deleted_cbt_source_vm.name} from the push backup")
-    with restored_cbt_vm_from_push_backup(
-        backups=completed_push_backup_chain,
-        backup_pvc_name=push_backup_pvc.name,
-        storage_class=source_vm_boot_disk_claim.storage_class,
-        volume_mode=source_vm_boot_disk_claim.volume_mode,
-        access_mode=source_vm_boot_disk_claim.access_mode,
+    LOGGER.info(f"Creating restored VM {push_full_backup_image.vm_name} from PVC {restored_push_disk.name}")
+    restored_vm = deploy_restored_vm(
+        vm_name=push_full_backup_image.vm_name,
+        target_pvc=restored_push_disk,
         namespace=namespace.name,
         client=unprivileged_client,
-    ) as restored_vm:
+    )
+    setup_failed = True
+    try:
+        start_restored_vm(vm=restored_vm)
+        setup_failed = False
         yield restored_vm
+    finally:
+        try:
+            delete_restored_vm(vm=restored_vm)
+        except Exception as cleanup_error:
+            # Keep a startup failure when VM deletion also fails.
+            if not setup_failed:
+                raise
+            LOGGER.error(f"Restored VM {restored_vm.name} cleanup failed: {cleanup_error}")
 
 
 @pytest.fixture()

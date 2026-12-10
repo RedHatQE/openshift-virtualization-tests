@@ -1,7 +1,7 @@
 """
 CBT (Changed Block Tracking) backup validation.
 
-The push-mode full backup test restores the VM and checks guest data.
+The push-mode full backup test checks the boot volume and restored guest data.
 The other tests check backup success only.
 
 STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
@@ -39,7 +39,7 @@ class TestFullBackup:
     """
     Full backup validation for push and pull modes.
 
-    Push mode restores the VM from the backup and checks guest data.
+    Push mode checks that the backup records the boot disk, restores the VM, and checks guest data.
     Pull mode checks that the backup export becomes ready.
 
     Preconditions:
@@ -52,15 +52,15 @@ class TestFullBackup:
         [{"incremental_count": 0}],
         indirect=True,
     )
-    @pytest.mark.usefixtures("completed_push_backup_chain")
     def test_full_backup_push_mode(
         self,
+        completed_push_backup_chain,
         restored_vm_from_push_chain,
     ):
         """
         Polarion: CNV-15997
 
-        Test that a full backup in push mode completes and the VM can be restored from it.
+        Test that a full backup in push mode records the boot disk and the VM can be restored from it.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt.md
 
@@ -76,8 +76,15 @@ class TestFullBackup:
             6. Start the restored VM
 
         Expected:
-            - The restored VM boots with the original test data
+            - The backup records the boot disk, and the restored VM boots with the original test data
         """
+        full_backup = completed_push_backup_chain[0]
+        assert_backup_status_includes_volumes(
+            backup_name=full_backup.name,
+            backup_status=full_backup.instance.to_dict()["status"],
+            expected_volume_names=[DV_DISK],
+            expected_backup_type=CBT_BACKUP_TYPE_FULL,
+        )
         assert_restored_rhel_vm_data(vm=restored_vm_from_push_chain)
 
     @pytest.mark.parametrize(
