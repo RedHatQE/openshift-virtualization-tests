@@ -136,6 +136,7 @@ def migrated_wsl2_vm(windows_wsl2_vm):
     ],
     indirect=True,
 )
+@pytest.mark.windows
 class TestWSL2:
     @pytest.mark.dependency(name=f"{TESTS_CLASS_NAME}::wsl2_guest")
     @pytest.mark.polarion("CNV-6023")
