@@ -31,10 +31,12 @@ pytestmark = [
 ]
 
 
-@pytest.mark.polarion("CNV-13118")
 @pytest.mark.manual
 def test_udn_vm_state_before_upgrade():
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+    Polarion: CNV-13118
+
     Test that a VM with:
     - A primary UDN network.
     - An explicit IP address specified.
@@ -62,12 +64,14 @@ test_udn_vm_state_before_upgrade.__test__ = False
 
 
 @pytest.mark.ipv4
-@pytest.mark.polarion("CNV-11617")
 @pytest.mark.order(before=IUO_UPGRADE_TEST_ORDERING_NODE_ID)
 # Post-upgrade test depends on this to skip if pre-upgrade connectivity already fails.
 @pytest.mark.dependency(name=BEFORE_UPGRADE_UDN_CONNECTIVITY_TEST_ID, scope=DEPENDENCY_SCOPE_SESSION)
 def test_connectivity_between_udn_vms_before_upgrade(running_udn_vms_upgrade):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+    Polarion: CNV-11617
+
     Test that two VMs with a primary UDN network can communicate with each other over IPv4.
 
     No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-94228 # <skip-jira-utils-check>
@@ -93,10 +97,12 @@ def test_connectivity_between_udn_vms_before_upgrade(running_udn_vms_upgrade):
         )
 
 
-@pytest.mark.polarion("CNV-13119")
 @pytest.mark.manual
 def test_udn_vm_state_after_upgrade():
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+    Polarion: CNV-13119
+
     Test that a VM with:
     - A primary UDN network.
     - An explicit IP address specified.
@@ -124,7 +130,6 @@ test_udn_vm_state_after_upgrade.__test__ = False
 
 
 @pytest.mark.ipv4
-@pytest.mark.polarion("CNV-16774")
 @pytest.mark.order(after=IUO_UPGRADE_TEST_ORDERING_NODE_ID)
 # Requires upgrade completion and pre-upgrade baseline connectivity.
 @pytest.mark.dependency(
@@ -136,6 +141,9 @@ test_udn_vm_state_after_upgrade.__test__ = False
 )
 def test_connectivity_between_udn_vms_after_upgrade(running_udn_vms_upgrade):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+    Polarion: CNV-16774
+
     Test that two VMs with a primary UDN network can communicate with each other over IPv4.
 
     No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-94228 # <skip-jira-utils-check>
