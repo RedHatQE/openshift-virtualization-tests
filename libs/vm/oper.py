@@ -4,14 +4,15 @@ from kubernetes.client import ApiException
 
 from libs.net.vmspec import wait_for_ifaces_status
 from libs.vm.vm import BaseVirtualMachine
+from utilities.virt import VirtualMachineForTests
 
 LOGGER = logging.getLogger(__name__)
 
 
 def run_vm(
-    vm: BaseVirtualMachine,
+    vm: BaseVirtualMachine | VirtualMachineForTests,
     ip_addresses_by_spec_net_name: dict[str, list[str]],
-) -> BaseVirtualMachine:
+) -> BaseVirtualMachine | VirtualMachineForTests:
     """Start a VM, wait for agent connection, and verify interface IP addresses.
 
     Args:
