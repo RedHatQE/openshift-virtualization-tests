@@ -17,6 +17,7 @@ from tests.install_upgrade_operators.constants import (
     EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES,
     FG_ENABLED,
     HCO_DEFAULT_FEATUREGATES,
+    KUBEVIRT_FEATUREGATE_VARIANTS,
     RESOURCE_NAME_STR,
     RESOURCE_NAMESPACE_STR,
     RESOURCE_TYPE_STR,
@@ -295,12 +296,39 @@ def jira_88737_open():
     return is_jira_open(jira_id="CNV-88737")
 
 
+@pytest.fixture(scope="session")
+def passt_enabled_in_hco_and_jira_92995_open(hyperconverged_resource_scope_session):
+    annotations = hyperconverged_resource_scope_session.instance.metadata.annotations or {}
+    hco_annotated = annotations.get("hco.kubevirt.io/deployPasstNetworkBinding") == "true"
+    return hco_annotated and is_jira_open(jira_id="CNV-92995")
+
+
+@pytest.fixture(scope="session")
+def kubevirt_active_featuregates(admin_client, hco_namespace):
+    """Return the current KubeVirt featureGates before any test modification.
+
+    Needed because CNV 4.22 z-streams differ in which hardcoded featuregates
+    HCO propagates to KubeVirt (see KUBEVIRT_FEATUREGATE_VARIANTS in constants).
+
+    Returns:
+        set[str]: Current featureGates from the KubeVirt CR, or empty set if unset.
+    """
+    kv = get_hyperconverged_kubevirt(admin_client=admin_client, hco_namespace=hco_namespace)
+    fgs = kv.instance.spec.configuration.developerConfiguration.featureGates
+    return set(fgs) if fgs else set()
+
+
 @pytest.fixture()
-def expected_value(request, is_s390x_cluster):
+def expected_value(request, is_s390x_cluster, kubevirt_active_featuregates):
     expected = request.param.copy()
-    if expected == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES and is_s390x_cluster:
-        expected |= S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
-    if expected == HCO_DEFAULT_FEATUREGATES:
+    if request.param == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES:
+        if is_s390x_cluster:
+            expected |= S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
+        # Different CNV 4.22 z-streams have different hardcoded featuregates.
+        if "DeclarativeHotplugVolumes" in kubevirt_active_featuregates:
+            expected = (expected - {"HotplugVolumes"}) | {"DeclarativeHotplugVolumes"}
+        expected |= (KUBEVIRT_FEATUREGATE_VARIANTS - {"DeclarativeHotplugVolumes"}) & kubevirt_active_featuregates
+    elif request.param == HCO_DEFAULT_FEATUREGATES:
         if py_config["cluster_type"] == MULTIARCH:
             expected[ENABLE_MULTI_ARCH_BOOT_IMAGE_IMPORT] = FG_ENABLED
     return expected

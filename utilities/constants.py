@@ -241,6 +241,7 @@ FLAT_OVERLAY_STR = "layer2"
 KUBEMACPOOL_CERT_MANAGER = "kubemacpool-cert-manager"
 KUBEMACPOOL_MAC_CONTROLLER_MANAGER = "kubemacpool-mac-controller-manager"
 KUBEVIRT_IPAM_CONTROLLER_MANAGER = "kubevirt-ipam-controller-manager"
+PASST_BINDING_CNI = "passt-binding-cni"
 KUBEMACPOOL_MAC_RANGE_CONFIG = "kubemacpool-mac-range-config"
 SSH_PORT_22 = 22
 PORT_80 = 80
