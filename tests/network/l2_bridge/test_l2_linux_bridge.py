@@ -23,7 +23,6 @@ class TestL2Bridge:
     transparently via Linux Bridge.
     """
 
-    @pytest.mark.polarion("CNV-2285")
     def test_mpls_connectivity_l2_bridge(
         self,
         configured_l2_bridge_vm_a,
@@ -31,6 +30,9 @@ class TestL2Bridge:
         l2_bridge_running_vm_b,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-2285
+
         Test VM to VM connectivity via mpls
         """
         wait_for_no_packet_loss_after_connection(
@@ -38,7 +40,6 @@ class TestL2Bridge:
             dst_ip=l2_bridge_running_vm_b.mpls_local_ip,
         )
 
-    @pytest.mark.polarion("CNV-2282")
     def test_dhcp_broadcast(
         self,
         dhcp_nad,
@@ -47,6 +48,9 @@ class TestL2Bridge:
         started_vmb_dhcp_client,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-2282
+
         Test broadcast traffic via L2 bridge. VM_A has dhcp server installed. VM_B dhcp client.
         """
         current_ip = TimeoutSampler(
@@ -61,7 +65,6 @@ class TestL2Bridge:
             if str(address) in IPNetwork(f"{DHCP_IP_RANGE_START}/24"):
                 return True
 
-    @pytest.mark.polarion("CNV-2284")
     def test_custom_eth_type(
         self,
         configured_l2_bridge_vm_a,
@@ -69,6 +72,9 @@ class TestL2Bridge:
         custom_eth_type_llpd_nad,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-2284
+
         Test custom type field in ethernet header.
         """
         num_of_packets = 10
@@ -81,13 +87,15 @@ class TestL2Bridge:
         )[0]
         assert f"Successful connections: {num_of_packets}" in out
 
-    @pytest.mark.polarion("CNV-2674")
     def test_icmp_multicast(
         self,
         configured_l2_bridge_vm_a,
         l2_bridge_running_vm_b,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-2674
+
         Test multicast traffic(ICMP) via L2 bridge
         """
         assert_ping_successful(src_vm=l2_bridge_running_vm_b, dst_ip="224.0.0.1")

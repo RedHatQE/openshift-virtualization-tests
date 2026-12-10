@@ -68,13 +68,15 @@ class TestRunningVMLinuxBridgeVlanChange:
         - No TCP connectivity between the under-test VM and the reference VM on NAD-VLAN-B
     """
 
-    @pytest.mark.polarion("CNV-15945")
     def test_vm_state_iface_info_preserved(
         self,
         under_test_vm_two_ifaces,
         bridge_nad_b,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
+        Polarion: CNV-15945
+
         Test that the under-test VM remains running and its secondary network metadata is unchanged
         after the NAD reference change.
 
@@ -106,7 +108,6 @@ class TestRunningVMLinuxBridgeVlanChange:
             f"Interface info changed after NAD reference update: before={iface_before}, after={iface_after}"
         )
 
-    @pytest.mark.polarion("CNV-15972")
     def test_connectivity(
         self,
         subtests,
@@ -116,6 +117,9 @@ class TestRunningVMLinuxBridgeVlanChange:
         bridge_nad_b,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
+        Polarion: CNV-15972
+
         Test that the under-test VM has TCP connectivity to the reference VM on the new NAD-VLAN-B and no TCP
         connectivity on the old NAD-VLAN-A after the NAD reference change.
 
@@ -156,7 +160,6 @@ class TestRunningVMLinuxBridgeVlanChange:
                     client_bind_dev=GUEST_IFACE_1,
                 )
 
-    @pytest.mark.polarion("CNV-15946")
     def test_two_networks(
         self,
         subtests,
@@ -166,6 +169,9 @@ class TestRunningVMLinuxBridgeVlanChange:
         bridge_nad_b,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
+        Polarion: CNV-15946
+
         Test that both secondary Linux bridge networks on a running VM can have their VLANs
         changed in a single patch, with each network switching to a different VLAN.
 
@@ -224,7 +230,6 @@ class TestRunningVMLinuxBridgeVlanChange:
 
 @pytest.mark.jira("CNV-87878", run=False)
 @pytest.mark.usefixtures("non_migratable_baseline_connectivity")
-@pytest.mark.polarion("CNV-15947")
 def test_non_migratable_vm_nad_change_not_applied(
     subtests,
     non_migratable_under_test_vm,
@@ -233,6 +238,9 @@ def test_non_migratable_vm_nad_change_not_applied(
     bridge_nad_b,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-72329 # <skip-jira-utils-check>
+    Polarion: CNV-15947
+
     [NEGATIVE] Test that changing the NAD reference on a non-migratable VM does not
     silently succeed — the VM remains connected to the original network.
 
