@@ -40,6 +40,7 @@ def localnet_stuntime_server_vm(
     namespace_localnet_1: Namespace,
     ipv4_localnet_address_pool: Generator[IPv4Interface],
     ipv6_localnet_address_pool: Generator[IPv6Interface],
+    cpu_for_migration: str | None,
 ) -> Generator[BaseVirtualMachine]:
     with localnet_vm(
         namespace=namespace_localnet_1.name,
@@ -65,6 +66,7 @@ def localnet_stuntime_server_vm(
             )
         ),
         vm_labels=dict([SERVER_VM_LABEL]),
+        cpu_model=cpu_for_migration,
     ) as server_vm:
         server_vm.start(wait=True)
         server_vm.wait_for_agent_connected()
@@ -79,6 +81,7 @@ def localnet_stuntime_client_vm(
     ipv4_localnet_address_pool: Generator[IPv4Interface],
     ipv6_localnet_address_pool: Generator[IPv6Interface],
     localnet_stuntime_server_vm: BaseVirtualMachine,
+    cpu_for_migration: str | None,
 ) -> Generator[BaseVirtualMachine]:
     with localnet_vm(
         namespace=namespace_localnet_1.name,
@@ -105,6 +108,7 @@ def localnet_stuntime_client_vm(
         ),
         affinity=new_pod_affinity(label=SERVER_VM_LABEL),
         vm_labels=dict([CLIENT_VM_LABEL]),
+        cpu_model=cpu_for_migration,
     ) as client_vm:
         client_vm.start(wait=True)
         client_vm.wait_for_agent_connected()

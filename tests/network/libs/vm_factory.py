@@ -18,6 +18,7 @@ def udn_vm(
     anti_affinity_namespaces: list[str] | None = None,
     affinity: Affinity | None = None,
     architecture: str | None = None,
+    cpu_model: str | None = None,
 ) -> BaseVirtualMachine:
     """Create a Fedora VM connected to a primary UDN using the specified binding.
 
@@ -30,6 +31,7 @@ def udn_vm(
         anti_affinity_namespaces: Optional namespaces to scope the pod anti-affinity rule.
         affinity: Optional explicit affinity rules. When set, takes precedence over auto-generated anti-affinity from template_labels.
         architecture: Optional specific desired architecture of the target VM image.
+        cpu_model: Optional CPU model common to all nodes; set for VMs destined for live migration.
 
     Returns:
         Configured BaseVirtualMachine object (not yet started).
@@ -50,4 +52,4 @@ def udn_vm(
             label, *_ = template_labels.items()
             spec.template.spec.affinity = new_pod_anti_affinity(label=label, namespaces=anti_affinity_namespaces)
 
-    return fedora_vm(namespace=namespace_name, name=name, client=client, spec=spec)
+    return fedora_vm(namespace=namespace_name, name=name, client=client, spec=spec, cpu_model=cpu_model)
