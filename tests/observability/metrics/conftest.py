@@ -1,9 +1,12 @@
 import logging
+from collections.abc import Generator
 
 import bitmath
 import pytest
+from kubernetes.dynamic import DynamicClient
 from ocp_resources.data_source import DataSource
 from ocp_resources.deployment import Deployment
+from ocp_resources.namespace import Namespace
 from ocp_resources.pod import Pod
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.storage_class import StorageClass
@@ -87,7 +90,10 @@ from utilities.storage import (
 from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
+    get_data_volume_template_dict_with_default_storage_class,
+    get_or_create_golden_image_data_source,
     running_vm,
+    vm_instance_from_template,
 )
 from utilities.vnc_utils import VNCConnection
 
@@ -263,6 +269,95 @@ def vm_with_cpu_spec(namespace, unprivileged_client, is_s390x_cluster):
         client=unprivileged_client,
     ) as vm:
         running_vm(vm=vm)
+        yield vm
+
+
+@pytest.fixture(scope="class")
+def vm_with_panic_device(namespace: Namespace, unprivileged_client: DynamicClient) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Linux virtual machine configured with an ISA panic device.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    name = "vm-with-panic-device"
+    body = fedora_vm_body(name=name)
+    body["spec"]["template"]["spec"]["domain"]["devices"]["panicDevices"] = [{"model": "isa"}]
+    with VirtualMachineForTests(
+        name=name,
+        namespace=namespace.name,
+        body=body,
+        client=unprivileged_client,
+    ) as vm:
+        running_vm(vm=vm, check_ssh_connectivity=False)
+        yield vm
+
+
+@pytest.fixture(scope="class")
+def windows_golden_image_data_source(
+    admin_client: DynamicClient, golden_images_namespace: Namespace
+) -> Generator[DataSource]:
+    """Retrieves or creates the golden image DataSource for the latest Windows OS.
+
+    Yields:
+        DataSource: the Windows golden image DataSource.
+    """
+    yield from get_or_create_golden_image_data_source(
+        admin_client=admin_client,
+        golden_images_namespace=golden_images_namespace,
+        os_dict=py_config["latest_windows_os_dict"],
+    )
+
+
+@pytest.fixture(scope="class")
+def windows_vm_without_panic_device(
+    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Windows virtual machine without a panic device.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    data_volume_template = get_data_volume_template_dict_with_default_storage_class(
+        data_source=windows_golden_image_data_source
+    )
+    with vm_instance_from_template(
+        request={
+            "vm_name": "vm-without-panic-device-windows",
+            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
+            "ssh": False,
+        },
+        unprivileged_client=unprivileged_client,
+        namespace=namespace,
+        data_volume_template=data_volume_template,
+    ) as vm:
+        yield vm
+
+
+@pytest.fixture(scope="class")
+def windows_vm_with_panic_device_metrics_test(
+    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Windows virtual machine configured with a hyperv panic device.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    data_volume_template = get_data_volume_template_dict_with_default_storage_class(
+        data_source=windows_golden_image_data_source
+    )
+    with vm_instance_from_template(
+        request={
+            "vm_name": "vm-with-panic-device-windows",
+            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
+            "ssh": False,
+            "vm_dict": {
+                "spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}
+            },
+        },
+        unprivileged_client=unprivileged_client,
+        namespace=namespace,
+        data_volume_template=data_volume_template,
+    ) as vm:
         yield vm
 
 
