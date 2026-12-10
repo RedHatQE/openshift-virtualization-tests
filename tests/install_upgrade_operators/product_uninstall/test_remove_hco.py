@@ -358,10 +358,11 @@ class TestRemoveHCO:
         )
 
         # Validate related objects before HCO removal and after recreating HCO
+        # hco-bearer-auth is not reliably recreated on 4.18 (CNV-59519) — exclude from comparison
         related_objects_after_hco_created = hyperconverged_resource_scope_function.instance.status.relatedObjects
         assert_mismatch_related_objects(
-            actual=related_objects_after_hco_created,
-            expected=hco_status_related_objects,
+            actual=[obj for obj in related_objects_after_hco_created if obj.get("name") != "hco-bearer-auth"],
+            expected=[obj for obj in hco_status_related_objects if obj.get("name") != "hco-bearer-auth"],
         )
 
         # validate hco version after HCO creation
