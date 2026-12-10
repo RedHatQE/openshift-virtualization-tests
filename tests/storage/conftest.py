@@ -195,6 +195,36 @@ def internal_http_service(cnv_tests_utilities_namespace, internal_http_deploymen
 
 
 @pytest.fixture(scope="session")
+def internal_http_route(cnv_tests_utilities_namespace, internal_http_service, admin_client):
+    """Expose the internal HTTP server via an OpenShift Route so the test runner
+    (which runs outside the cluster) can download images from it for upload tests."""
+    with Route(
+        name="internal-http",
+        namespace=cnv_tests_utilities_namespace.name,
+        client=admin_client,
+        kind_dict={
+            "apiVersion": "route.openshift.io/v1",
+            "kind": "Route",
+            "metadata": {
+                "name": "internal-http",
+                "namespace": cnv_tests_utilities_namespace.name,
+            },
+            "spec": {
+                "to": {
+                    "kind": "Service",
+                    "name": internal_http_service.name,
+                },
+                "port": {
+                    "targetPort": "http-no-auth",
+                },
+            },
+        },
+    ) as route:
+        route.wait()
+        yield route
+
+
+@pytest.fixture(scope="session")
 def images_internal_http_server(internal_http_deployment, internal_http_service):
     return {
         "http": f"http://{INTERNAL_HTTP_SERVER_ADDRESS}/",

@@ -6,8 +6,10 @@ import logging
 import uuid
 
 import pytest
+import requests
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.user_defined_network import Layer2UserDefinedNetwork
+from timeout_sampler import TimeoutSampler
 
 from libs.net.ip import random_ipv4_address
 from libs.net.udn import create_udn_namespace
@@ -21,15 +23,16 @@ LOCAL_PATH = f"/tmp/{Images.Cdi.QCOW2_IMG}"
 
 
 @pytest.fixture(scope="function")
-def upload_file_path(request, tmpdir):
-    params = request.param if hasattr(request, "param") else {}
-    remote_image_dir = params.get("remote_image_dir", Images.Cirros.DIR)
-    remote_image_name = params.get("remote_image_name", Images.Cirros.QCOW2_IMG)
-    local_name = f"{tmpdir}/{remote_image_name}"
-    get_downloaded_artifact(
-        remote_name=f"{remote_image_dir}/{remote_image_name}",
-        local_name=local_name,
-    )
+def upload_file_path(tmpdir, internal_http_route):
+    local_name = f"{tmpdir}/{Images.Alpine.QCOW2_IMG_VERSIONED}"
+    url = f"http://{internal_http_route.host}/{Images.Alpine.QCOW2_IMG_VERSIONED}"
+    for sample in TimeoutSampler(wait_timeout=TIMEOUT_2MIN, sleep=5, func=requests.head, url=url):
+        if sample.ok:
+            break
+    with requests.get(url, stream=True) as resp:
+        resp.raise_for_status()
+        with open(local_name, "wb") as f:
+            f.writelines(resp.iter_content(chunk_size=8192))
     yield local_name
 
 
