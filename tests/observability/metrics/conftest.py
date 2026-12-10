@@ -14,7 +14,7 @@ from packaging.version import Version
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
-from libs.net.vmspec import update_nad_references
+from libs.net.vmspec import IP_ADDRESS, lookup_iface_status, lookup_primary_network, update_nad_references
 from libs.vm.factory import base_vmspec, fedora_vm
 from libs.vm.spec import Devices, Interface, Multus, Network
 from tests.observability.metrics.constants import (
@@ -109,17 +109,18 @@ def unique_namespace(admin_client, unprivileged_client):
 
 
 @pytest.fixture(scope="module")
-def vm_list(unique_namespace):
+def vm_list(unique_namespace, unprivileged_client):
     """
     Creates n vms, waits for them all to go to running state and cleans them up at the end
 
     Args:
         unique_namespace (Namespace): Creates namespaces to be used by the test
+        unprivileged_client (DynamicClient): Client used to create the VMs
 
     Yields:
         list: list of VirtualMachineForTests created
     """
-    vms_list = create_vms(name_prefix="key-metric-vm", namespace_name=unique_namespace.name)
+    vms_list = create_vms(name_prefix="key-metric-vm", namespace_name=unique_namespace.name, client=unprivileged_client)
     for vm in vms_list:
         running_vm(vm=vm)
         enable_swap_fedora_vm(vm=vm)
@@ -163,10 +164,11 @@ def single_metrics_namespace(admin_client, unprivileged_client):
 
 
 @pytest.fixture(scope="module")
-def single_metric_vm(single_metrics_namespace):
+def single_metric_vm(single_metrics_namespace, unprivileged_client):
     vm = create_vms(
         name_prefix="test-single-vm",
         namespace_name=single_metrics_namespace.name,
+        client=unprivileged_client,
         vm_count=SINGLE_VM,
     )[0]
     running_vm(vm=vm)
@@ -311,6 +313,14 @@ def vm_virt_controller_ip_address(admin_client, hco_namespace, kubevirt_vmi_stat
 def vm_for_test_snapshot(vm_for_test):
     with vm_snapshot(vm=vm_for_test, name=f"{vm_for_test.name}-snapshot") as snapshot:
         yield snapshot
+
+
+@pytest.fixture()
+def vm_for_test_primary_iface_ip_address(vm_for_test: VirtualMachineForTests) -> str:
+    # The kubevirt_vmi_status_addresses metric address is published from the pod
+    # network cache before the guest agent reports the interface, so wait for the
+    # guest-agent-reported interface status before reading its IP.
+    return lookup_iface_status(vm=vm_for_test, iface_name=lookup_primary_network(vm=vm_for_test).name)[IP_ADDRESS]
 
 
 @pytest.fixture()
