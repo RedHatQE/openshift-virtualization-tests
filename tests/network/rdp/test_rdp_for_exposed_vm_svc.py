@@ -100,7 +100,6 @@ def configure_rdp_on_server_windows_vm(vm: VirtualMachineForTests) -> None:
                 "template_labels": WINDOWS_2019.get("template_labels"),
                 "network_model": "virtio",
             },
-            marks=(pytest.mark.polarion("CNV-235")),
             id="test_rdp_for_exposed_win_vm_svc",
         ),
     ],
@@ -112,6 +111,9 @@ def test_rdp_for_exposed_win_vm_as_node_port_svc(
     rdp_pod,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-6283 # <skip-jira-utils-check>
+    Polarion: CNV-235
+
     Creates a Windows VM from the latest Windows version and starts the VM.
     Exposes the VM as a NodePort service and authenticates connection to the service via RDP.
 
