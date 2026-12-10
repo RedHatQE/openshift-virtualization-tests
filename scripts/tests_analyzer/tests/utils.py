@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import ast
+from collections.abc import Mapping
 from json import dumps
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from pyhelper_utils.shell import run_command
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from pathlib import Path
     from typing import Any
 
@@ -244,3 +246,138 @@ def build_analyzer_in_git_repo(
         )
     }
     return analyzer, utils_path
+
+
+class CountingEdgeMap(Mapping[str, set[str]]):
+    """Non-copying mapping wrapper that counts weighted adjacency reads during alias propagation.
+
+    Each lookup increments the shared counter by ``len(targets) + 1`` on a hit
+    (and by ``1`` on a miss) to approximate per-target adjacency scan cost.
+    """
+
+    def __init__(self, edges: Mapping[str, set[str]], counter: list[int] | None = None) -> None:
+        """Wrap an adjacency mapping without copying it.
+
+        Args:
+            edges: Underlying source-to-targets adjacency mapping.
+            counter: Optional single-element list accumulated with weighted adjacency read counts.
+        """
+        self._edges = edges
+        self._counter = counter if counter is not None else [0]
+
+    def __getitem__(self, key: str) -> set[str]:
+        """Return adjacent targets for ``key`` and record weighted adjacency scan cost.
+
+        Increments the shared counter by ``len(targets) + 1`` on a hit and by
+        ``1`` on a miss to approximate per-target adjacency scan cost.
+
+        Args:
+            key: Source identifier to look up in the adjacency mapping.
+
+        Returns:
+            Set of target identifier names adjacent to ``key``.
+        """
+        try:
+            targets = self._edges[key]
+        except KeyError:
+            self._counter[0] += 1
+            raise
+        self._counter[0] += len(targets) + 1
+        return targets
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over source keys in the wrapped adjacency mapping.
+
+        Returns:
+            Iterator over source identifier keys.
+        """
+        return iter(self._edges)
+
+    def __len__(self) -> int:
+        """Return the number of source keys in the wrapped adjacency mapping.
+
+        Returns:
+            Number of keys in the underlying adjacency mapping.
+        """
+        return len(self._edges)
+
+
+def measure_alias_propagation_reads(
+    source: str,
+    static_names_fn: Callable[..., frozenset[str]],
+    propagate_fn: Callable[..., None],
+) -> tuple[frozenset[str], int]:
+    """Run static-name analysis while counting adjacency reads in alias propagation.
+
+    Args:
+        source: Python module source code to parse and analyze.
+        static_names_fn: Static top-level defined names analyzer function.
+        propagate_fn: Underlying ``_propagate_name_aliases`` implementation to instrument.
+
+    Returns:
+        Tuple of ``(static_names, adjacency_reads)`` returned by ``static_names_fn``
+        and recorded by ``CountingEdgeMap``.
+    """
+    tree = ast.parse(source=source)
+    adjacency_reads_counter = [0]
+
+    def instrumented_propagate(
+        alias_set: set[str],
+        name_alias_edges: Mapping[str, set[str]],
+        seeds: set[str] | frozenset[str] | None = None,
+        mirror_set: set[str] | None = None,
+    ) -> None:
+        propagate_fn(
+            alias_set=alias_set,
+            name_alias_edges=CountingEdgeMap(edges=name_alias_edges, counter=adjacency_reads_counter),
+            seeds=seeds,
+            mirror_set=mirror_set,
+        )
+
+    with patch(
+        target="scripts.tests_analyzer.pytest_marker_analyzer._propagate_name_aliases",
+        side_effect=instrumented_propagate,
+    ):
+        static_names = static_names_fn(module=tree)
+    return static_names, adjacency_reads_counter[0]
+
+
+def capture_class_visible_bindings(
+    source: str,
+    build_symbol_map_fn: Callable[..., Any],
+    analyze_call_graph_fn: Callable[..., tuple[dict[str, set[str]], bool]],
+) -> tuple[Any, dict[int, dict[str, ast.ClassDef]] | None]:
+    """Build a symbol map while capturing ``class_visible_bindings`` snapshots.
+
+    Args:
+        source: Python module source code to analyze.
+        build_symbol_map_fn: Symbol-map builder function (``_build_line_to_symbol_map``).
+        analyze_call_graph_fn: Underlying ``_analyze_intra_class_call_graph`` implementation.
+
+    Returns:
+        Tuple of ``(symbol_map, captured_bindings)`` where ``captured_bindings`` is the
+        last ``class_visible_bindings`` mapping passed to ``analyze_call_graph_fn``.
+    """
+    captured_bindings: dict[int, dict[str, ast.ClassDef]] | None = None
+
+    def capture_wrapper(
+        class_node: ast.ClassDef,
+        module_classes: dict[str, ast.ClassDef] | None = None,
+        class_visible_bindings: dict[int, dict[str, ast.ClassDef]] | None = None,
+        final_module_classes: dict[str, ast.ClassDef] | None = None,
+    ) -> tuple[dict[str, set[str]], bool]:
+        nonlocal captured_bindings
+        captured_bindings = class_visible_bindings
+        return analyze_call_graph_fn(
+            class_node=class_node,
+            module_classes=module_classes,
+            class_visible_bindings=class_visible_bindings,
+            final_module_classes=final_module_classes,
+        )
+
+    with patch(
+        target="scripts.tests_analyzer.pytest_marker_analyzer._analyze_intra_class_call_graph",
+        side_effect=capture_wrapper,
+    ):
+        symbol_map = build_symbol_map_fn(source=source)
+    return symbol_map, captured_bindings

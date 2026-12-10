@@ -880,6 +880,9 @@ class Fixture:
     fixture_deps: set[str] = field(default_factory=set)  # Other fixtures it uses
     function_calls: set[str] = field(default_factory=set)  # Functions called or symbols/attributes referenced
     is_autouse: bool = False
+    # Enclosing test class(es) joined by '::' for fixtures defined inside a class;
+    # None for module-level fixtures.
+    owner_class: str | None = None
 
 
 @dataclass
@@ -1097,6 +1100,14 @@ def _collect_namespace_written_keys(
                     record_dict_expr(dict_expr=node.value)
                 else:
                     has_unknown_key_write = True
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            inspect_target(target=node.target, in_nested_scope=in_nested_scope)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for with_item in node.items:
+                if with_item.optional_vars is not None:
+                    inspect_target(target=with_item.optional_vars, in_nested_scope=in_nested_scope)
+        elif isinstance(node, ast.comprehension):
+            inspect_target(target=node.target, in_nested_scope=in_nested_scope)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if is_ns_dict(node.func.value, in_nested_scope):
                 if node.func.attr in {"__setitem__", "setdefault"}:
@@ -1934,7 +1945,39 @@ class FixtureDefinitionVisitor(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.fixtures: dict[str, Fixture] = {}
+        self.class_fixtures: dict[str, dict[str, Fixture]] = {}
+        self.class_nodes: dict[str, ast.ClassDef] = {}
+        self.class_key_by_node_id: dict[int, str] = {}
+        self.class_visible_bindings: dict[int, dict[str, ast.ClassDef]] = {}
         self.file_path: Path | None = None
+        self._class_stack: list[str] = []
+        self._scope_classes: list[dict[str, ast.ClassDef]] = [{}]
+        self._function_depth: int = 0
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        """Track enclosing class scope and class bindings for inheritance resolution."""
+        if self._function_depth == 0:
+            visible: dict[str, ast.ClassDef] = dict(self._scope_classes[0])
+            if len(self._scope_classes) > 1:
+                visible.update(self._scope_classes[-1])
+            self.class_visible_bindings[id(node)] = visible
+            self._class_stack.append(node.name)
+            class_key = "::".join(self._class_stack)
+            self.class_nodes[class_key] = node
+            self.class_key_by_node_id[id(node)] = class_key
+            self._scope_classes[-1][node.name] = node
+            self._scope_classes.append({})
+            try:
+                self.generic_visit(node=node)
+            finally:
+                self._scope_classes.pop()
+                self._class_stack.pop()
+            return
+        self._class_stack.append(node.name)
+        try:
+            self.generic_visit(node=node)
+        finally:
+            self._class_stack.pop()
 
     def _record_fixture_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """Record fixture metadata when ``node`` is decorated as a pytest fixture."""
@@ -1952,6 +1995,7 @@ class FixtureDefinitionVisitor(ast.NodeVisitor):
             # default argument expressions, and fixture body.
             function_calls = _collect_function_symbol_references(func_node=node)
             is_autouse = any(_is_autouse_fixture_decorator(decorator=decorator) for decorator in node.decorator_list)
+            owner_class = "::".join(self._class_stack) if self._class_stack else None
 
             fixture = Fixture(
                 name=registered_name,
@@ -1959,10 +2003,18 @@ class FixtureDefinitionVisitor(ast.NodeVisitor):
                 fixture_deps=fixture_deps,
                 function_calls=function_calls,
                 is_autouse=is_autouse,
+                owner_class=owner_class,
             )
-            self.fixtures[registered_name] = fixture
+            if owner_class is not None:
+                self.class_fixtures.setdefault(owner_class, {})[registered_name] = fixture
+            else:
+                self.fixtures[registered_name] = fixture
 
-        self.generic_visit(node=node)
+        self._function_depth += 1
+        try:
+            self.generic_visit(node=node)
+        finally:
+            self._function_depth -= 1
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         """Visit function definitions to find fixtures."""
@@ -4872,9 +4924,10 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
       ``"K" in globals()``, and identity ``is``/``is not`` comparisons eligible),
       and without ``typing`` or ``typing_extensions`` being aliased, escaped, or
       mutated (including via ``sys.modules``, ``from sys import modules``,
-      chained ``*.sys.modules``, private/dunder ``sys._*`` attribute access such
-      as ``sys._getframe``, or an escaped ``sys`` alias from ``import sys`` or
-      ``from ... import sys``; public non-``_`` read-only ``sys`` attribute loads
+      ``from sys import _<private>`` (aliased or not), chained ``*.sys.modules``,
+      private/dunder ``sys._*`` attribute access such as ``sys._getframe``, or an
+      escaped ``sys`` alias from ``import sys`` or ``from ... import sys``;
+      public non-``_`` read-only ``sys`` attribute loads
       outside ``modules`` such as ``sys.platform`` and ``sys.version_info``
       remain eligible);
     - for ``if typing.TYPE_CHECKING:``, ``typing`` was imported earlier at top
@@ -4919,7 +4972,7 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
             elif isinstance(walked_node, ast.ImportFrom):
                 if walked_node.level == 0 and walked_node.module == "sys":
                     for alias in walked_node.names:
-                        if alias.name == "modules":
+                        if alias.name == "modules" or alias.name.startswith("_"):
                             sys_modules_aliases.add(alias.asname or alias.name)
                 elif walked_node.level == 0 and walked_node.module == "builtins":
                     for alias in walked_node.names:
@@ -5050,6 +5103,7 @@ def _safe_type_checking_stmt_indices(body: list[ast.stmt], allow_orelse: bool = 
         mirror_set=imported_sys_aliases,
     )
     _propagate_name_aliases(alias_set=builtins_aliases, name_alias_edges=name_alias_edges)
+    _propagate_name_aliases(alias_set=sys_modules_aliases, name_alias_edges=name_alias_edges)
     _propagate_name_aliases(alias_set=namespace_dict_aliases, name_alias_edges=name_alias_edges)
     _propagate_name_aliases(
         alias_set=aliased_builtin_funcs,
@@ -8981,6 +9035,7 @@ def _discover_static_pytest_plugin_paths(
     conftest_path: Path,
     repo_root: Path,
     unresolved_modules_out: set[str] | None = None,
+    ordered_paths_out: list[Path] | None = None,
 ) -> set[Path]:
     """Transitively discover static in-repo ``pytest_plugins`` file paths from a conftest.
 
@@ -9001,6 +9056,12 @@ def _discover_static_pytest_plugin_paths(
         unresolved_modules_out: Optional set populated in place with static
             valid-identifier ``pytest_plugins`` module names where neither
             ``<module>/__init__.py`` nor ``<module>.py`` exists on disk.
+        ordered_paths_out: Optional list populated in place with each discovered
+            plugin path in deduplicated DFS pre-order matching pytest's
+            ``import_plugin -> consider_module`` registration order. Cleared
+            whenever any discovered plugin fails to read/parse or declares
+            dynamic nested ``pytest_plugins`` so callers fall back to unordered
+            plugin resolution.
 
     Returns:
         Set of resolved in-repo ``pytest_plugins`` module file paths.
@@ -9022,10 +9083,11 @@ def _discover_static_pytest_plugin_paths(
 
     discovered_paths: set[Path] = set()
     visited_modules: set[str] = set()
-    pending_modules = list(plugin_modules)
+    pending_modules: deque[str] = deque(plugin_modules)
+    order_reliable = True
 
     while pending_modules:
-        module_name = pending_modules.pop()
+        module_name = pending_modules.popleft()
         if module_name in visited_modules:
             continue
         visited_modules.add(module_name)
@@ -9049,7 +9111,10 @@ def _discover_static_pytest_plugin_paths(
         resolved_candidate = candidate_path.resolve()
         if not resolved_candidate.is_relative_to(resolved_root):
             continue
-        discovered_paths.add(resolved_candidate)
+        if resolved_candidate not in discovered_paths:
+            discovered_paths.add(resolved_candidate)
+            if ordered_paths_out is not None and order_reliable:
+                ordered_paths_out.append(resolved_candidate)
         try:
             plugin_source = resolved_candidate.read_text(encoding="utf-8")
             plugin_tree = ast.parse(source=plugin_source, filename=str(resolved_candidate))
@@ -9058,10 +9123,17 @@ def _discover_static_pytest_plugin_paths(
                 msg="Failed to parse static pytest_plugins module",
                 extra={"file": str(resolved_candidate), "error": str(exc)},
             )
+            order_reliable = False
+            if ordered_paths_out is not None:
+                ordered_paths_out.clear()
             continue
         nested_modules, nested_is_dynamic = _extract_static_pytest_plugins(tree=plugin_tree)
-        if not nested_is_dynamic:
-            pending_modules.extend(nested_modules)
+        if nested_is_dynamic:
+            order_reliable = False
+            if ordered_paths_out is not None:
+                ordered_paths_out.clear()
+        elif nested_modules:
+            pending_modules.extendleft(reversed(nested_modules))
 
     return discovered_paths
 
@@ -12498,8 +12570,29 @@ def _resolve_submodule_import_path(
     )
 
 
-def _extract_file_fixtures(file_path: Path) -> dict[str, Fixture]:
-    """Extract ``@pytest.fixture`` definitions from a single Python file."""
+def _extract_file_fixtures(
+    file_path: Path,
+    class_fixtures_out: dict[str, dict[str, Fixture]] | None = None,
+) -> dict[str, Fixture]:
+    """Extract ``@pytest.fixture`` definitions from a single Python file.
+
+    Returns module-level fixtures only; fixtures defined inside a test class are
+    populated into ``class_fixtures_out`` when provided so they do not pollute
+    module-wide fixture resolution.  For each collector class, same-file C3 MRO
+    base-class fixtures are merged in reverse-MRO order (least-specific base
+    first, subclass overwriting base) into a single collector-class fixture
+    table matching pytest's ``pytest.Class`` namespace (cross-file base classes
+    are outside same-file AST MRO resolution).
+
+    Args:
+        file_path: Path to the Python file to inspect.
+        class_fixtures_out: Optional mapping populated in place with
+            ``class_key -> {fixture_name: Fixture}`` for each collector class
+            with its same-file MRO base fixtures merged.
+
+    Returns:
+        Mapping of module-level fixture names to ``Fixture`` instances.
+    """
     try:
         source = file_path.read_text(encoding="utf-8")
         tree = ast.parse(source=source, filename=str(file_path))
@@ -12509,6 +12602,26 @@ def _extract_file_fixtures(file_path: Path) -> dict[str, Fixture]:
     visitor = FixtureDefinitionVisitor()
     visitor.file_path = file_path
     visitor.visit(node=tree)
+    if class_fixtures_out is not None:
+        for class_key, class_node in visitor.class_nodes.items():
+            resolved_bases, _ = _resolve_same_module_base_classes(
+                class_node=class_node,
+                module_classes=visitor.class_visible_bindings.get(id(class_node), {}),
+                class_visible_bindings=visitor.class_visible_bindings,
+            )
+            merged_class_fixtures: dict[str, Fixture] = {}
+            for base_node in reversed(resolved_bases):
+                base_key = visitor.class_key_by_node_id.get(id(base_node))
+                if base_key is not None and base_key in visitor.class_fixtures:
+                    merged_class_fixtures.update(visitor.class_fixtures[base_key])
+            own_fixtures = visitor.class_fixtures.get(class_key)
+            if own_fixtures:
+                merged_class_fixtures.update(own_fixtures)
+            if merged_class_fixtures:
+                class_fixtures_out[class_key] = merged_class_fixtures
+        for class_key, class_fix_map in visitor.class_fixtures.items():
+            if class_key not in visitor.class_nodes:
+                class_fixtures_out[class_key] = dict(class_fix_map)
     return visitor.fixtures
 
 
@@ -12612,16 +12725,34 @@ def _inspect_imported_conftest_fixtures(
                         aliases[alias.asname or alias.name] = submod_path
         return aliases
 
+    def explicit_fixture_name(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+        for decorator in func_node.decorator_list:
+            if not _is_fixture_decorator_standalone(decorator=decorator):
+                continue
+            if isinstance(decorator, ast.Call):
+                for keyword in decorator.keywords:
+                    if (
+                        keyword.arg == "name"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ):
+                        return keyword.value.value
+            return None
+        return None
+
     def inspect_symbol(
         module_path: Path,
         symbol_name: str,
         visited: frozenset[tuple[Path, str]] = frozenset(),
         depth: int = 0,
-    ) -> tuple[str, str | None, Fixture | None]:
+    ) -> tuple[str, str | None, ast.FunctionDef | ast.AsyncFunctionDef | None]:
         """Classify ``symbol_name`` in ``module_path``.
 
-        Returns ``(kind, registered_name, fixture)`` where ``kind`` is one of
-        ``"fixture"``, ``"dynamic_fixture"``, ``"non_fixture"``, or ``"unknown"``.
+        Returns ``(kind, explicit_name, func_node)`` where ``kind`` is one of
+        ``"fixture"``, ``"dynamic_fixture"``, ``"non_fixture"``, or ``"unknown"``
+        and ``explicit_name`` is the literal string from ``@pytest.fixture(name=...)``
+        when present, or ``None`` when pytest registers the fixture under its local
+        binding name in the conftest/plugin module.
         """
         resolved_path = module_path.resolve()
         if depth > max_depth or (resolved_path, symbol_name) in visited:
@@ -12670,7 +12801,7 @@ def _inspect_imported_conftest_fixtures(
             if has_dynamic:
                 return "dynamic_fixture", None, None
             if reg_name is not None:
-                return "fixture", reg_name, build_fixture_from_func(func_node=stmt, registered_name=reg_name)
+                return "fixture", explicit_fixture_name(func_node=stmt), stmt
             if not stmt.decorator_list:
                 return "non_fixture", None, None
             return "unknown", None, None
@@ -12738,12 +12869,22 @@ def _inspect_imported_conftest_fixtures(
 
         return "unknown", None, None
 
-    def record_outcome(local_name: str, outcome: tuple[str, str | None, Fixture | None]) -> None:
-        kind, reg_name, fixture = outcome
-        if kind == "fixture" and reg_name is not None:
+    explicit_registered_names: set[str] = set()
+
+    def record_outcome(
+        local_name: str,
+        outcome: tuple[str, str | None, ast.FunctionDef | ast.AsyncFunctionDef | None],
+    ) -> None:
+        kind, explicit_name, func_node = outcome
+        if kind == "fixture" and func_node is not None:
+            reg_name = explicit_name if explicit_name is not None else local_name
+            if explicit_name is not None:
+                explicit_registered_names.add(reg_name)
             result.registered_to_local_bindings.setdefault(reg_name, set()).add(local_name)
-            if fixture is not None:
-                result.imported_fixtures[reg_name] = fixture
+            result.imported_fixtures[reg_name] = build_fixture_from_func(
+                func_node=func_node,
+                registered_name=reg_name,
+            )
         elif kind == "dynamic_fixture":
             result.dynamic_fixture_bindings.add(local_name)
         elif kind == "unknown":
@@ -12777,15 +12918,57 @@ def _inspect_imported_conftest_fixtures(
                         result.has_unmappable_star_or_opaque_import = True
                         continue
                     provider_safe_tc = _safe_type_checking_stmt_indices(body=provider_tree.body)
-                    exported_names: set[str] = set()
-                    for p_idx, p_stmt in enumerate(provider_tree.body):
-                        if p_idx in provider_safe_tc:
+                    all_literal_names: set[str] | None = None
+                    all_definition_count = 0
+                    all_is_dynamic = False
+                    for provider_idx, provider_stmt in enumerate(provider_tree.body):
+                        if provider_idx in provider_safe_tc:
                             continue
-                        p_bound = _bound_names_in_scope(statement=p_stmt)
-                        if "*" in p_bound:
-                            result.has_unmappable_star_or_opaque_import = True
-                        else:
-                            exported_names.update(name for name in p_bound if not name.startswith("_"))
+                        is_all_assign = (
+                            isinstance(provider_stmt, ast.Assign)
+                            and len(provider_stmt.targets) == 1
+                            and isinstance(provider_stmt.targets[0], ast.Name)
+                            and provider_stmt.targets[0].id == "__all__"
+                        )
+                        is_all_ann_assign = (
+                            isinstance(provider_stmt, ast.AnnAssign)
+                            and isinstance(provider_stmt.target, ast.Name)
+                            and provider_stmt.target.id == "__all__"
+                            and provider_stmt.value is not None
+                        )
+                        if is_all_assign or is_all_ann_assign:
+                            all_definition_count += 1
+                            value_expr = provider_stmt.value
+                            parsed_all = _literal_string_sequence(expr=value_expr) if value_expr is not None else None
+                            if parsed_all is None:
+                                all_is_dynamic = True
+                            else:
+                                all_literal_names = parsed_all
+                            continue
+                        provider_bound_check = _bound_names_in_scope(statement=provider_stmt)
+                        if "__all__" in provider_bound_check or any(
+                            (isinstance(walked_node, ast.Name) and walked_node.id == "__all__")
+                            or (isinstance(walked_node, ast.Attribute) and walked_node.attr == "__all__")
+                            for walked_node in ast.walk(node=provider_stmt)
+                        ):
+                            all_is_dynamic = True
+
+                    if all_is_dynamic or all_definition_count > 1:
+                        result.has_unmappable_star_or_opaque_import = True
+                        continue
+
+                    exported_names: set[str] = set()
+                    if all_definition_count == 1 and all_literal_names is not None:
+                        exported_names.update(all_literal_names)
+                    else:
+                        for provider_idx, provider_stmt in enumerate(provider_tree.body):
+                            if provider_idx in provider_safe_tc:
+                                continue
+                            provider_bound = _bound_names_in_scope(statement=provider_stmt)
+                            if "*" in provider_bound:
+                                result.has_unmappable_star_or_opaque_import = True
+                            else:
+                                exported_names.update(name for name in provider_bound if not name.startswith("_"))
                     for sym_name in exported_names:
                         outcome = inspect_symbol(module_path=provider_path, symbol_name=sym_name)
                         if outcome[0] == "unknown":
@@ -12831,7 +13014,20 @@ def _inspect_imported_conftest_fixtures(
                     rhs_name = stmt.value.id
                     for reg_name, bindings in list(result.registered_to_local_bindings.items()):
                         if rhs_name in bindings:
-                            bindings.add(local_name)
+                            if reg_name in explicit_registered_names:
+                                bindings.add(local_name)
+                            else:
+                                result.registered_to_local_bindings.setdefault(local_name, set()).add(local_name)
+                                orig_fixture = result.imported_fixtures.get(reg_name)
+                                if orig_fixture is not None:
+                                    result.imported_fixtures[local_name] = Fixture(
+                                        name=local_name,
+                                        file_path=orig_fixture.file_path,
+                                        fixture_deps=set(orig_fixture.fixture_deps),
+                                        function_calls=set(orig_fixture.function_calls),
+                                        is_autouse=orig_fixture.is_autouse,
+                                        owner_class=orig_fixture.owner_class,
+                                    )
                     if rhs_name in result.dynamic_fixture_bindings:
                         result.dynamic_fixture_bindings.add(local_name)
                     if rhs_name in result.potentially_fixture_bindings:
@@ -12951,17 +13147,28 @@ def _resolve_scoped_fixtures_for_test(
     fixtures_dict: dict[str, Fixture],
     fixtures_by_path: dict[Path, dict[str, Fixture]] | None,
     imported_fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
+    conftest_plugin_order: dict[Path, list[Path]] | None = None,
+    class_fixtures_by_path: dict[Path, dict[str, dict[str, Fixture]]] | None = None,
 ) -> tuple[set[str], dict[Path, dict[str, Fixture]], dict[str, Fixture]]:
     """Resolve in-scope fixtures and active fixture expansion for ``marked_test``.
 
-    When ``fixtures_by_path`` is supplied (non-empty), resolves fixtures using
-    pytest's directory-scope precedence (test file -> nearest ancestor
-    ``conftest.py`` -> root ``conftest.py`` -> static ``pytest_plugins``),
-    preventing sibling ``conftest.py`` definitions from overwriting each other
-    while still honoring super-fixture overrides (``def fix(fix):``).  Falls
-    back to flat ``fixtures_dict`` when ``fixtures_by_path`` is ``None`` or
-    empty (for backward compatibility with unit tests passing only
-    ``fixtures_dict``).
+    When ``fixtures_by_path`` (or ``class_fixtures_by_path``) is supplied,
+    resolves fixtures using pytest's scope precedence (test class (with
+    same-file MRO bases merged) -> enclosing outer classes -> test file ->
+    nearest ancestor ``conftest.py`` -> root ``conftest.py`` -> static
+    ``pytest_plugins``; cross-file base classes are outside same-file AST MRO
+    resolution), preventing sibling ``conftest.py`` definitions or other test
+    classes from shadowing each other while still honoring super-fixture
+    overrides (``def fix(fix):``).  Expands ``used_fixtures`` from the test's
+    requested fixtures plus module-level ``autouse=True`` fixtures defined in
+    the test file and ``autouse=True`` fixtures from matching enclosing/test
+    class tables (as well as active imported ``autouse=True`` fixtures),
+    matching pytest autouse application.  Plugin precedence uses statically
+    known registration order (last-registered wins) when unambiguous; when
+    plugin registration order is unknown or ambiguous, matches all matching
+    unordered plugin providers conservatively instead of resolving
+    alphabetically.  Falls back to flat ``fixtures_dict`` when neither
+    ``fixtures_by_path`` nor ``class_fixtures_by_path`` is populated.
 
     Args:
         marked_test: Test whose in-scope fixtures and dependencies are resolved.
@@ -12969,18 +13176,45 @@ def _resolve_scoped_fixtures_for_test(
             fallback when ``fixtures_by_path`` is absent or incomplete.
         fixtures_by_path: Optional mapping of provider file paths (test files,
             ``conftest.py`` files, and static ``pytest_plugins`` modules) to
-            locally defined fixtures.
+            locally defined module-level fixtures.
         imported_fixtures_by_path: Optional mapping of conftest/plugin file
             paths to imported fixture definitions resolved from provider
             modules.
+        conftest_plugin_order: Optional mapping from declaring ``conftest.py``
+            paths to their static ``pytest_plugins`` paths in DFS pre-order
+            registration order.
+        class_fixtures_by_path: Optional mapping from test file paths to
+            ``class_key -> {fixture_name: Fixture}`` for each collector class
+            with its same-file MRO base fixtures merged.
 
     Returns:
-        Tuple ``(used_fixtures, active_fixtures_by_path, visible_fixtures_dict)``.
+        Tuple ``(used_fixtures, active_fixtures_by_path, visible_fixtures_dict)``
+        where ``used_fixtures`` expands the test's requested fixtures with
+        module-level ``autouse=True`` fixtures defined in the test file and
+        ``autouse=True`` fixtures from matching enclosing/test class tables
+        (matching pytest autouse application), plus their transitive fixture
+        dependencies.
     """
     imported_map = imported_fixtures_by_path or {}
+    fixtures_by_path_map = fixtures_by_path or {}
+    class_fixtures_map = class_fixtures_by_path or {}
+    _, sep, test_qualpath = marked_test.node_id.partition("::")
+    qualpath_parts = test_qualpath.partition("[")[0].split("::") if sep else []
+    test_class_key: str | None = "::".join(qualpath_parts[:-1]) if len(qualpath_parts) >= 2 else None
 
-    if not fixtures_by_path:
-        merged_flat = dict(fixtures_dict)
+    test_file_candidates = [marked_test.file_path, marked_test.file_path.resolve()]
+    candidate_class_keys: list[str] = []
+    if test_class_key is not None:
+        key_parts = test_class_key.split("::")
+        candidate_class_keys = ["::".join(key_parts[:prefix_len]) for prefix_len in range(len(key_parts), 0, -1)]
+    allowed_class_keys = set(candidate_class_keys)
+
+    if not fixtures_by_path_map and not class_fixtures_map:
+        merged_flat = {
+            fix_name: fix
+            for fix_name, fix in fixtures_dict.items()
+            if fix.owner_class is None or fix.owner_class in allowed_class_keys
+        }
         imported_autouse: set[str] = set()
         for path_imports in imported_map.values():
             for reg_name, imp_fix in path_imports.items():
@@ -12998,21 +13232,42 @@ def _resolve_scoped_fixtures_for_test(
         return used, active_by_path, merged_flat
 
     # Build ordered provider chain from highest precedence (innermost) to lowest:
-    # test_file -> deepest in-scope conftest.py -> ... -> root conftest.py -> plugins
-    provider_paths: list[Path] = []
+    # test_class (with same-file MRO bases merged) -> enclosing outer classes -> test_file -> conftests -> plugins
+    provider_chain: list[tuple[Path, dict[str, Fixture]]] = []
     seen_paths: set[Path] = set()
+    class_autouse_names: set[str] = set()
+    test_file_autouse_names: set[str] = set()
 
-    def add_provider_path(path: Path) -> None:
-        if path not in seen_paths:
-            seen_paths.add(path)
-            provider_paths.append(path)
+    if candidate_class_keys and class_fixtures_map:
+        for test_candidate in test_file_candidates:
+            file_class_fixtures = class_fixtures_map.get(test_candidate)
+            if not file_class_fixtures:
+                continue
+            for class_key in candidate_class_keys:
+                if class_key in file_class_fixtures:
+                    matched_class_fixtures = dict(file_class_fixtures[class_key])
+                    if matched_class_fixtures:
+                        provider_chain.append((test_candidate, matched_class_fixtures))
+                        for cls_fix_name, cls_fix in matched_class_fixtures.items():
+                            if cls_fix.is_autouse:
+                                class_autouse_names.add(cls_fix_name)
+            break
 
-    test_file_candidates = [marked_test.file_path, marked_test.file_path.resolve()]
     for test_candidate in test_file_candidates:
-        if test_candidate in fixtures_by_path:
-            add_provider_path(path=test_candidate)
+        if test_candidate in fixtures_by_path_map and test_candidate not in seen_paths:
+            seen_paths.add(test_candidate)
+            filtered_test_fixtures = {
+                fix_name: fix
+                for fix_name, fix in fixtures_by_path_map[test_candidate].items()
+                if fix.owner_class is None or fix.owner_class in allowed_class_keys
+            }
+            if filtered_test_fixtures:
+                provider_chain.append((test_candidate, filtered_test_fixtures))
+                for mod_fix_name, mod_fix in filtered_test_fixtures.items():
+                    if mod_fix.owner_class is None and mod_fix.is_autouse:
+                        test_file_autouse_names.add(mod_fix_name)
 
-    all_known_paths = set(fixtures_by_path.keys()) | set(imported_map.keys())
+    all_known_paths = set(fixtures_by_path_map.keys()) | set(imported_map.keys())
     in_scope_conftests = [
         path
         for path in all_known_paths
@@ -13023,29 +13278,72 @@ def _resolve_scoped_fixtures_for_test(
         )
     ]
     in_scope_conftests.sort(key=lambda fixture_path: (-len(fixture_path.parts), str(fixture_path)))
-    for conftest_p in in_scope_conftests:
-        add_provider_path(path=conftest_p)
 
-    in_scope_plugins = sorted(
-        (path for path in all_known_paths if path in marked_test.plugin_dependencies),
-        key=str,
-    )
-    for plugin_p in in_scope_plugins:
-        add_provider_path(path=plugin_p)
-
-    provider_chain: list[tuple[Path, dict[str, Fixture]]] = []
-    for path in provider_paths:
+    def combined_provider_fixtures(provider_path: Path) -> dict[str, Fixture]:
         combined_for_path: dict[str, Fixture] = {}
-        if path in imported_map:
-            combined_for_path.update(imported_map[path])
-        if path in fixtures_by_path:
-            combined_for_path.update(fixtures_by_path[path])
-        if combined_for_path:
-            provider_chain.append((path, combined_for_path))
+        if provider_path in imported_map:
+            combined_for_path.update(imported_map[provider_path])
+        if provider_path in fixtures_by_path_map:
+            combined_for_path.update(fixtures_by_path_map[provider_path])
+        return combined_for_path
+
+    for conftest_path in in_scope_conftests:
+        if conftest_path not in seen_paths:
+            seen_paths.add(conftest_path)
+            conftest_combined = combined_provider_fixtures(provider_path=conftest_path)
+            if conftest_combined:
+                provider_chain.append((conftest_path, conftest_combined))
+
+    in_scope_plugins_set = {path for path in all_known_paths if path in marked_test.plugin_dependencies}
+    ordered_plugin_paths: list[Path] = []
+    unordered_plugin_paths: list[Path] = []
+    if in_scope_plugins_set:
+        if conftest_plugin_order:
+            declaring_in_scope = [
+                conftest_path
+                for conftest_path in conftest_plugin_order
+                if _is_conftest_in_test_scope(conftest_path=conftest_path, test_file=marked_test.file_path)
+                or conftest_path in marked_test.dependencies
+            ]
+            # Pytest loads ancestor conftests root-first (shallowest directory first).
+            declaring_in_scope.sort(key=lambda fixture_path: (len(fixture_path.parts), str(fixture_path)))
+            conftest_depths = [len(conftest_path.parts) for conftest_path in declaring_in_scope]
+            if len(conftest_depths) == len(set(conftest_depths)) and all(
+                conftest_plugin_order[conftest_path] for conftest_path in declaring_in_scope
+            ):
+                registration_order: list[Path] = []
+                seen_registered: set[Path] = set()
+                for conftest_path in declaring_in_scope:
+                    for plugin_path in conftest_plugin_order[conftest_path]:
+                        if plugin_path in in_scope_plugins_set and plugin_path not in seen_registered:
+                            seen_registered.add(plugin_path)
+                            registration_order.append(plugin_path)
+                if seen_registered == in_scope_plugins_set:
+                    # Later-registered plugins take higher fixture precedence in pytest.
+                    ordered_plugin_paths = list(reversed(registration_order))
+        if not ordered_plugin_paths:
+            unordered_plugin_paths = sorted(in_scope_plugins_set, key=str)
+
+    for plugin_path in ordered_plugin_paths:
+        if plugin_path not in seen_paths:
+            seen_paths.add(plugin_path)
+            plugin_combined = combined_provider_fixtures(provider_path=plugin_path)
+            if plugin_combined:
+                provider_chain.append((plugin_path, plugin_combined))
+
+    unordered_plugin_providers: list[tuple[Path, dict[str, Fixture]]] = []
+    for plugin_path in unordered_plugin_paths:
+        if plugin_path not in seen_paths:
+            seen_paths.add(plugin_path)
+            plugin_combined = combined_provider_fixtures(provider_path=plugin_path)
+            if plugin_combined:
+                unordered_plugin_providers.append((plugin_path, plugin_combined))
 
     # Preserve any manually injected in-scope entries in fixtures_dict not in fixtures_by_path
     fallback_entries: dict[str, Fixture] = {}
     for fix_name, fix in fixtures_dict.items():
+        if fix.owner_class is not None and fix.owner_class not in allowed_class_keys:
+            continue
         if fix.file_path is None:
             fallback_entries[fix_name] = fix
         elif fix.file_path not in seen_paths and (
@@ -13063,19 +13361,36 @@ def _resolve_scoped_fixtures_for_test(
             by_fallback_path.setdefault(fix.file_path, {})[fix_name] = fix
         for fb_path, fb_map in by_fallback_path.items():
             if fb_path is not None:
-                provider_chain.append((fb_path, fb_map))
+                if fb_path in marked_test.plugin_dependencies and not ordered_plugin_paths:
+                    unordered_plugin_providers.append((fb_path, fb_map))
+                else:
+                    provider_chain.append((fb_path, fb_map))
 
     visible_fixtures_dict: dict[str, Fixture] = {}
-    for _, p_map in reversed(provider_chain):
-        visible_fixtures_dict.update(p_map)
+    for _, plugin_map in unordered_plugin_providers:
+        for fix_name, plugin_fix in plugin_map.items():
+            existing_fix = visible_fixtures_dict.get(fix_name)
+            if existing_fix is None:
+                visible_fixtures_dict[fix_name] = plugin_fix
+            else:
+                visible_fixtures_dict[fix_name] = Fixture(
+                    name=fix_name,
+                    file_path=existing_fix.file_path,
+                    fixture_deps=existing_fix.fixture_deps | plugin_fix.fixture_deps,
+                    function_calls=existing_fix.function_calls | plugin_fix.function_calls,
+                    is_autouse=existing_fix.is_autouse or plugin_fix.is_autouse,
+                    owner_class=existing_fix.owner_class,
+                )
+    for _, provider_map in reversed(provider_chain):
+        visible_fixtures_dict.update(provider_map)
     for fix_name, fix in fallback_entries.items():
         if fix.file_path is None:
             visible_fixtures_dict.setdefault(fix_name, fix)
 
-    used_fixtures: set[str] = set(marked_test.fixtures)
+    used_fixtures: set[str] = set(marked_test.fixtures) | class_autouse_names | test_file_autouse_names
     active_by_path = {}
-    pending: list[tuple[str, int]] = [(fix_name, 0) for fix_name in marked_test.fixtures]
-    for provider_path, provider_fixtures in provider_chain:
+    pending: list[tuple[str, int]] = [(fix_name, 0) for fix_name in used_fixtures]
+    for provider_path, provider_fixtures in (*provider_chain, *unordered_plugin_providers):
         path_imported = imported_map.get(provider_path)
         if not path_imported:
             continue
@@ -13100,6 +13415,20 @@ def _resolve_scoped_fixtures_for_test(
                 found_idx = idx
                 active_by_path.setdefault(provider_path, {})[fix_name] = found_fixture
                 break
+
+        if found_fixture is None and unordered_plugin_providers:
+            matched_unordered = False
+            for plugin_path, plugin_fixtures in unordered_plugin_providers:
+                if fix_name in plugin_fixtures:
+                    plugin_fixture = plugin_fixtures[fix_name]
+                    active_by_path.setdefault(plugin_path, {})[fix_name] = plugin_fixture
+                    matched_unordered = True
+                    for dep_name in plugin_fixture.fixture_deps:
+                        used_fixtures.add(dep_name)
+                        if dep_name != fix_name and (dep_name, 0) not in visited_lookups:
+                            pending.append((dep_name, 0))
+            if matched_unordered:
+                continue
 
         if found_fixture is None and start_idx == 0:
             fb_fix = fallback_entries.get(fix_name)
@@ -13145,6 +13474,8 @@ def _check_conftest_pathway(
     depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
     fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
+    conftest_plugin_order: dict[Path, list[Path]] | None = None,
+    class_fixtures_by_path: dict[Path, dict[str, dict[str, Fixture]]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Check if a changed file affects a test via conftest or plugin imports.
 
@@ -13228,6 +13559,11 @@ def _check_conftest_pathway(
         fixtures_by_path: Optional mapping of provider file paths (test files,
             ``conftest.py`` files, and static ``pytest_plugins`` modules) to
             their locally defined fixtures for scope-precedence resolution.
+        conftest_plugin_order: Optional mapping from declaring ``conftest.py``
+            paths to static ``pytest_plugins`` paths in DFS pre-order
+            registration order.
+        class_fixtures_by_path: Optional mapping from test file paths to
+            collector-class fixture tables (with same-file MRO bases merged).
 
     Returns:
         Tuple of ``(is_affected, matching_deps)`` where ``is_affected`` is
@@ -13295,6 +13631,8 @@ def _check_conftest_pathway(
         fixtures_dict=fixtures_dict,
         fixtures_by_path=fixtures_by_path,
         imported_fixtures_by_path=imported_fixtures_by_path or None,
+        conftest_plugin_order=conftest_plugin_order,
+        class_fixtures_by_path=class_fixtures_by_path,
     )
 
     for conftest_path in candidate_conftests:
@@ -13319,6 +13657,17 @@ def _check_conftest_pathway(
         def get_conftest_used_fixture_funcs() -> set[str] | None:
             nonlocal cached_conftest_used_fixture_funcs
             if cached_conftest_used_fixture_funcs is None:
+                imp_info = load_imported_fixtures_info(path=conftest_path)
+                if imp_info is None or imp_info.has_unmappable_star_or_opaque_import:
+                    return None
+                if not used_fixtures and not conftest_active_fixtures:
+                    used_conftest_fixture_funcs: set[str] = set()
+                    for reg_name, local_bindings in imp_info.registered_to_local_bindings.items():
+                        imp_fix = imp_info.imported_fixtures.get(reg_name)
+                        if imp_fix is not None and imp_fix.is_autouse:
+                            used_conftest_fixture_funcs.update(local_bindings)
+                    cached_conftest_used_fixture_funcs = used_conftest_fixture_funcs
+                    return cached_conftest_used_fixture_funcs
                 parsed_conftest_tree = get_conftest_tree()
                 if parsed_conftest_tree is None:
                     return None
@@ -13343,32 +13692,28 @@ def _check_conftest_pathway(
                     or _is_bare_string_statement(statement=stmt)
                     for stmt in parsed_conftest_tree.body
                 )
-                used_conftest_fixture_funcs: set[str] = set()
+                used_conftest_fixture_funcs = set()
                 for fixture_name in conftest_active_fixtures:
                     if fixture_name in defined_fixture_funcs:
                         used_conftest_fixture_funcs.update(defined_fixture_funcs[fixture_name])
                     elif fixture_name in top_level_bound_names or not has_only_explicit_imports:
                         used_conftest_fixture_funcs.add(fixture_name)
 
-                imp_info = load_imported_fixtures_info(path=conftest_path)
-                if imp_info is not None:
-                    for reg_name, local_bindings in imp_info.registered_to_local_bindings.items():
-                        imp_fix = imp_info.imported_fixtures.get(reg_name)
-                        if reg_name in used_fixtures or (imp_fix is not None and imp_fix.is_autouse):
-                            used_conftest_fixture_funcs.update(local_bindings)
-                    if used_fixtures:
-                        used_conftest_fixture_funcs.update(imp_info.dynamic_fixture_bindings)
-                    explained_names = (
-                        _PYTEST_BUILTIN_FIXTURES
-                        | set(visible_fixtures_dict.keys())
-                        | set(defined_fixture_funcs.keys())
-                        | set(imp_info.registered_to_local_bindings.keys())
-                    )
-                    unmapped_used = used_fixtures - explained_names
-                    if unmapped_used:
-                        if imp_info.has_unmappable_star_or_opaque_import:
-                            return None
-                        used_conftest_fixture_funcs.update(imp_info.potentially_fixture_bindings)
+                for reg_name, local_bindings in imp_info.registered_to_local_bindings.items():
+                    imp_fix = imp_info.imported_fixtures.get(reg_name)
+                    if reg_name in used_fixtures or (imp_fix is not None and imp_fix.is_autouse):
+                        used_conftest_fixture_funcs.update(local_bindings)
+                if used_fixtures:
+                    used_conftest_fixture_funcs.update(imp_info.dynamic_fixture_bindings)
+                explained_names = (
+                    _PYTEST_BUILTIN_FIXTURES
+                    | set(visible_fixtures_dict.keys())
+                    | set(defined_fixture_funcs.keys())
+                    | set(imp_info.registered_to_local_bindings.keys())
+                )
+                unmapped_used = used_fixtures - explained_names
+                if unmapped_used:
+                    used_conftest_fixture_funcs.update(imp_info.potentially_fixture_bindings)
 
                 if used_fixtures:
                     used_conftest_fixture_funcs.update(dynamic_fixture_funcs)
@@ -14227,7 +14572,7 @@ def _check_conftest_pathway(
             ):
                 conftest_resolved = True
                 continue
-            opaque_sym_used_fixture_funcs = get_conftest_used_fixture_funcs() if used_fixtures else set()
+            opaque_sym_used_fixture_funcs = get_conftest_used_fixture_funcs()
             uses_conftest_fixture = (
                 opaque_sym_used_fixture_funcs is None
                 or bool(opaque_sym_used_fixture_funcs)
@@ -15312,6 +15657,8 @@ def _check_transitive_and_conftest_fallback(
     deep_test_reachable: bool | None = None,
     deep_conftest_reachable: bool | None = None,
     fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
+    conftest_plugin_order: dict[Path, list[Path]] | None = None,
+    class_fixtures_by_path: dict[Path, dict[str, dict[str, Fixture]]] | None = None,
 ) -> tuple[bool, list[str]]:
     """Run test-file transitive narrowing followed by conftest/plugin fallback when applicable.
 
@@ -15377,6 +15724,11 @@ def _check_transitive_and_conftest_fallback(
         fixtures_by_path: Optional mapping of provider file paths (test files,
             ``conftest.py`` files, and static ``pytest_plugins`` modules) to
             their locally defined fixtures for scope-precedence resolution.
+        conftest_plugin_order: Optional mapping from declaring ``conftest.py``
+            paths to static ``pytest_plugins`` paths in DFS pre-order
+            registration order.
+        class_fixtures_by_path: Optional mapping from test file paths to
+            collector-class fixture tables (with same-file MRO bases merged).
 
     Returns:
         Tuple ``(is_affected, matching_deps)`` from the transitive or conftest
@@ -15544,6 +15896,8 @@ def _check_transitive_and_conftest_fallback(
             depth3_path_cache=depth3_path_cache,
             depth3_path_lock=depth3_path_lock,
             fixtures_by_path=fixtures_by_path,
+            conftest_plugin_order=conftest_plugin_order,
+            class_fixtures_by_path=class_fixtures_by_path,
         )
     return False, []
 
@@ -15600,6 +15954,8 @@ def _check_test_impact(
     depth3_path_cache: dict[tuple[Any, ...], bool | frozenset[Path] | _ConftestImportedFixtures | None] | None = None,
     depth3_path_lock: threading.Lock | None = None,
     fixtures_by_path: dict[Path, dict[str, Fixture]] | None = None,
+    conftest_plugin_order: dict[Path, list[Path]] | None = None,
+    class_fixtures_by_path: dict[Path, dict[str, dict[str, Fixture]]] | None = None,
 ) -> dict[str, Any] | None:
     """Check if a single test is affected by changed files (for parallel execution).
 
@@ -15711,6 +16067,11 @@ def _check_test_impact(
         fixtures_by_path: Optional mapping of provider file paths (test files,
             ``conftest.py`` files, and static ``pytest_plugins`` modules) to
             their locally defined fixtures for scope-precedence resolution.
+        conftest_plugin_order: Optional mapping from declaring ``conftest.py``
+            paths to static ``pytest_plugins`` paths in DFS pre-order
+            registration order.
+        class_fixtures_by_path: Optional mapping from test file paths to
+            collector-class fixture tables (with same-file MRO bases merged).
 
     Returns:
         Dictionary with test info if affected, ``None`` otherwise.
@@ -15960,6 +16321,7 @@ def _check_test_impact(
                 if changed_file not in candidate_conftests:
                     candidate_conftests.append(changed_file)
                 scoped_imported_fixtures_by_path: dict[Path, dict[str, Fixture]] = {}
+                has_unmappable_imported_fixtures = False
                 for candidate_path in candidate_conftests:
                     imp_info = _load_cached_imported_conftest_fixtures(
                         conftest_path=candidate_path,
@@ -15974,8 +16336,11 @@ def _check_test_impact(
                         depth3_path_lock=depth3_path_lock,
                         local_cache=local_imported_fixtures_cache,
                     )
-                    if imp_info is not None and imp_info.imported_fixtures:
-                        scoped_imported_fixtures_by_path[candidate_path] = imp_info.imported_fixtures
+                    if imp_info is not None:
+                        if imp_info.imported_fixtures:
+                            scoped_imported_fixtures_by_path[candidate_path] = imp_info.imported_fixtures
+                        if imp_info.has_unmappable_star_or_opaque_import:
+                            has_unmappable_imported_fixtures = True
 
                 scoped_used_fixtures, scoped_active_by_path, scoped_visible_fixtures = (
                     _resolve_scoped_fixtures_for_test(
@@ -15983,6 +16348,8 @@ def _check_test_impact(
                         fixtures_dict=fixtures_dict,
                         fixtures_by_path=fixtures_by_path,
                         imported_fixtures_by_path=scoped_imported_fixtures_by_path or None,
+                        conftest_plugin_order=conftest_plugin_order,
+                        class_fixtures_by_path=class_fixtures_by_path,
                     )
                 )
                 effective_modified_fixtures = set(modified_fixtures)
@@ -16006,6 +16373,13 @@ def _check_test_impact(
                     matching_deps.append(
                         f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
                         f"(fixtures: {fixtures_str})"
+                    )
+                    continue
+                if has_unmappable_imported_fixtures and (modified_fixtures or modified_functions):
+                    test_affected = True
+                    matching_deps.append(
+                        f"{_format_repo_relative_path(file_path=changed_file, repo_root=repo_root)} "
+                        "(unmappable star/opaque fixture import in scope — conservative)"
                     )
                     continue
                 if is_conftest_file and changed_file in marked_test.symbol_imports:
@@ -16213,6 +16587,8 @@ def _check_test_impact(
                                 deep_test_reachable=deep_test_reachable,
                                 deep_conftest_reachable=deep_conftest_reachable,
                                 fixtures_by_path=fixtures_by_path,
+                                conftest_plugin_order=conftest_plugin_order,
+                                class_fixtures_by_path=class_fixtures_by_path,
                             )
                             if is_affected:
                                 test_affected = True
@@ -16303,6 +16679,8 @@ def _check_test_impact(
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
                         fixtures_by_path=fixtures_by_path,
+                        conftest_plugin_order=conftest_plugin_order,
+                        class_fixtures_by_path=class_fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -16428,6 +16806,8 @@ def _check_test_impact(
                                 depth3_path_cache=depth3_path_cache,
                                 depth3_path_lock=depth3_path_lock,
                                 fixtures_by_path=fixtures_by_path,
+                                conftest_plugin_order=conftest_plugin_order,
+                                class_fixtures_by_path=class_fixtures_by_path,
                             )
                             if is_affected:
                                 file_affected = True
@@ -16492,6 +16872,8 @@ def _check_test_impact(
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
                         fixtures_by_path=fixtures_by_path,
+                        conftest_plugin_order=conftest_plugin_order,
+                        class_fixtures_by_path=class_fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -16529,6 +16911,8 @@ def _check_test_impact(
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
                         fixtures_by_path=fixtures_by_path,
+                        conftest_plugin_order=conftest_plugin_order,
+                        class_fixtures_by_path=class_fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -16593,6 +16977,8 @@ def _check_test_impact(
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
                         fixtures_by_path=fixtures_by_path,
+                        conftest_plugin_order=conftest_plugin_order,
+                        class_fixtures_by_path=class_fixtures_by_path,
                     )
                     if is_affected:
                         file_affected = True
@@ -16629,6 +17015,8 @@ def _check_test_impact(
                             depth3_path_cache=depth3_path_cache,
                             depth3_path_lock=depth3_path_lock,
                             fixtures_by_path=fixtures_by_path,
+                            conftest_plugin_order=conftest_plugin_order,
+                            class_fixtures_by_path=class_fixtures_by_path,
                         )
                         if is_affected:
                             file_affected = True
@@ -20005,87 +20393,140 @@ def _annotation_references_class_or_self(
     Returns:
         ``True`` if ``annotation`` references ``class_name`` or ``Self``.
     """
+    may_be_class, may_be_instance = _classify_receiver_annotation(
+        annotation=annotation,
+        class_name=class_name,
+        allow_string_parse=allow_string_parse,
+    )
+    return may_be_class or may_be_instance
+
+
+def _classify_receiver_annotation(
+    annotation: ast.expr | None,
+    class_name: str,
+    allow_string_parse: bool = True,
+) -> tuple[bool, bool]:
+    """Classify whether a parameter annotation references class objects and/or instances.
+
+    Distinguishes explicit class-object annotations (``type[Cls]``, ``Type[Cls]``,
+    ``typing.Type[Self]``) from instance annotations (``Cls``, ``Self``,
+    ``Cls[int]``), while preserving unions such as ``Cls | type[Cls]`` as both.
+
+    Args:
+        annotation: Parameter type annotation AST expression, or ``None``.
+        class_name: Name of the target class.
+        allow_string_parse: Whether string literal forward references may be
+            parsed once via ``ast.parse``.
+
+    Returns:
+        Tuple ``(may_be_class, may_be_instance)``.
+    """
     if annotation is None:
-        return False
+        return False, False
     if isinstance(annotation, ast.Name):
-        return annotation.id in {class_name, "Self"}
+        return (False, True) if annotation.id in {class_name, "Self"} else (False, False)
     if isinstance(annotation, ast.Attribute):
         if annotation.attr == class_name:
-            return True
-        return (
+            return False, True
+        if (
             annotation.attr == "Self"
             and isinstance(annotation.value, ast.Name)
             and annotation.value.id in {"typing", "typing_extensions"}
-        )
+        ):
+            return False, True
+        return False, False
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
         raw_annotation = annotation.value.strip()
         if raw_annotation in {class_name, "Self", "typing.Self", "typing_extensions.Self"}:
-            return True
+            return False, True
         if not allow_string_parse:
-            return False
+            return False, False
         try:
             parsed_expr = ast.parse(source=raw_annotation, mode="eval").body
         except SyntaxError as exc:
             logger.info(
-                msg="Ignoring unparsable string annotation during receiver detection",
+                msg="Ignoring unparsable string annotation during receiver kind classification",
                 extra={"class_name": class_name, "annotation": raw_annotation, "error": str(exc)},
             )
-            return False
-        return _annotation_references_class_or_self(
+            return False, False
+        return _classify_receiver_annotation(
             annotation=parsed_expr,
             class_name=class_name,
             allow_string_parse=False,
         )
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _annotation_references_class_or_self(
+        left_cls, left_inst = _classify_receiver_annotation(
             annotation=annotation.left,
             class_name=class_name,
             allow_string_parse=allow_string_parse,
-        ) or _annotation_references_class_or_self(
+        )
+        right_cls, right_inst = _classify_receiver_annotation(
             annotation=annotation.right,
             class_name=class_name,
             allow_string_parse=allow_string_parse,
         )
+        return left_cls or right_cls, left_inst or right_inst
     if isinstance(annotation, ast.Subscript):
         if _annotation_references_class_or_self(
             annotation=annotation.value,
             class_name=class_name,
             allow_string_parse=allow_string_parse,
         ):
-            return True
+            return False, True
         wrapper_name: str | None = None
         if isinstance(annotation.value, ast.Name):
             wrapper_name = annotation.value.id
         elif isinstance(annotation.value, ast.Attribute):
             wrapper_name = annotation.value.attr
-        if wrapper_name in {"Optional", "Union", "type", "Type"}:
+        if wrapper_name in {"type", "Type"}:
             if isinstance(annotation.slice, ast.Tuple):
-                return any(
+                if any(
                     _annotation_references_class_or_self(
                         annotation=element,
                         class_name=class_name,
                         allow_string_parse=allow_string_parse,
                     )
                     for element in annotation.slice.elts
-                )
-            return _annotation_references_class_or_self(
+                ):
+                    return True, False
+            elif _annotation_references_class_or_self(
+                annotation=annotation.slice,
+                class_name=class_name,
+                allow_string_parse=allow_string_parse,
+            ):
+                return True, False
+            return False, False
+        if wrapper_name in {"Optional", "Union"}:
+            if isinstance(annotation.slice, ast.Tuple):
+                may_be_class = False
+                may_be_instance = False
+                for element in annotation.slice.elts:
+                    elem_cls, elem_inst = _classify_receiver_annotation(
+                        annotation=element,
+                        class_name=class_name,
+                        allow_string_parse=allow_string_parse,
+                    )
+                    may_be_class = may_be_class or elem_cls
+                    may_be_instance = may_be_instance or elem_inst
+                return may_be_class, may_be_instance
+            return _classify_receiver_annotation(
                 annotation=annotation.slice,
                 class_name=class_name,
                 allow_string_parse=allow_string_parse,
             )
         if wrapper_name == "Annotated":
             if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts:
-                return _annotation_references_class_or_self(
+                return _classify_receiver_annotation(
                     annotation=annotation.slice.elts[0],
                     class_name=class_name,
                     allow_string_parse=allow_string_parse,
                 )
-            return _annotation_references_class_or_self(
+            return _classify_receiver_annotation(
                 annotation=annotation.slice,
                 class_name=class_name,
                 allow_string_parse=allow_string_parse,
             )
-    return False
+    return False, False
 
 
 def _is_known_receiver_expr(expr: ast.expr, current_receivers: set[str]) -> bool:
@@ -20880,6 +21321,27 @@ def _resolve_super_target_mro(
     return suffix_after_class(target_class=current_class)
 
 
+@dataclass
+class _BaseMemberResolutionMemo:
+    """Per-call-graph memoization state for inherited base-member resolution.
+
+    Attributes:
+        cache: Mapping from the 8-tuple key
+            ``(id(owner_base), id(base_method), mode_visit_key,
+            bound_receivers, base_class_receivers, base_instance_receivers,
+            receiver_has_unresolved_base, receiver_search_base_ids)`` to the
+            resolved ``frozenset`` of accessed receiver member names (or
+            ``None`` for fail-closed subtrees).
+        cycle_hits: Monotonic counter incremented whenever a recursive visit
+            hits ``visited_base_methods``; results are stored in ``cache`` only
+            when ``cycle_hits`` is unchanged across the subtree so cycle-
+            truncated visits cannot poison later lookups.
+    """
+
+    cache: dict[tuple[Any, ...], frozenset[str] | None] = field(default_factory=dict)
+    cycle_hits: int = 0
+
+
 def _resolve_super_attr_read_members(
     class_node: ast.ClassDef,
     attr_node: ast.Attribute,
@@ -20893,6 +21355,7 @@ def _resolve_super_attr_read_members(
     class_visible_bindings: dict[int, dict[str, ast.ClassDef]] | None = None,
     final_module_classes: dict[str, ast.ClassDef] | None = None,
     visited_base_methods: frozenset[tuple[int, str]] = frozenset(),
+    resolution_memo: _BaseMemberResolutionMemo | None = None,
 ) -> set[str] | None:
     """Resolve receiver member accesses triggered by a ``super().<attr>`` read.
 
@@ -20904,7 +21367,9 @@ def _resolve_super_attr_read_members(
       helpers/attributes read inside them are added to callees.
     - Keeps plain non-descriptor static attributes narrow.
     - Fails closed on ``@staticmethod`` references, unknown decorators, custom
-      descriptors, or dynamic/non-literal class assignments.
+      descriptors, dynamic/non-literal class assignments, or unresolved-target
+      lookups when any same-module base in ``search_bases`` defines
+      ``__getattr__`` or ``__getattribute__``.
 
     Args:
         class_node: Concrete subclass AST node being analyzed.
@@ -20920,6 +21385,7 @@ def _resolve_super_attr_read_members(
         class_visible_bindings: Optional per-class definition-time bindings.
         final_module_classes: Optional final module-level class bindings.
         visited_base_methods: Cycle guard of ``(id(base_class), attr_name)``.
+        resolution_memo: Optional shared per-call-graph memoization state.
 
     Returns:
         Set of accessed receiver member names when statically resolved, or
@@ -21043,6 +21509,7 @@ def _resolve_super_attr_read_members(
             class_visible_bindings=class_visible_bindings,
             final_module_classes=final_module_classes,
             property_getter_only=True,
+            resolution_memo=resolution_memo,
         )
         if getter_members is None:
             return None
@@ -21075,6 +21542,7 @@ def _resolve_super_attr_read_members(
         class_visible_bindings=class_visible_bindings,
         final_module_classes=final_module_classes,
         property_getter_only=False,
+        resolution_memo=resolution_memo,
     )
     if bound_method_members is None:
         return None
@@ -21128,6 +21596,9 @@ def _resolve_inherited_attr_write_members(
     class_visible_bindings: dict[int, dict[str, ast.ClassDef]] | None = None,
     final_module_classes: dict[str, ast.ClassDef] | None = None,
     visited_base_methods: frozenset[tuple[int, str]] = frozenset(),
+    caller_class_receivers: set[str] | None = None,
+    caller_instance_receivers: set[str] | None = None,
+    resolution_memo: _BaseMemberResolutionMemo | None = None,
 ) -> set[str] | None:
     """Resolve receiver member accesses triggered by inherited ``self.<attr>`` Store/Del.
 
@@ -21138,8 +21609,10 @@ def _resolve_inherited_attr_write_members(
     - Inherited ``@property`` / ``@cached_property`` / ``@<attr>.setter`` /
       ``@<attr>.deleter`` accessors are walked (including both getter and setter
       for augmented assignments such as ``self.val += 1``).
-    - Non-plain descriptor assignments, unknown decorators, or custom
-      ``__setattr__``/``__delattr__`` hooks fail closed (return ``None``).
+    - Non-plain descriptor assignments, unknown decorators, custom
+      ``__setattr__``/``__delattr__`` hooks, or augmented-assignment writes
+      when any same-module base in ``search_bases`` defines ``__getattr__`` or
+      ``__getattribute__`` fail closed (return ``None``).
 
     Args:
         class_node: Concrete subclass AST node being analyzed.
@@ -21161,6 +21634,11 @@ def _resolve_inherited_attr_write_members(
         class_visible_bindings: Optional per-class definition-time bindings.
         final_module_classes: Optional final module-level class bindings.
         visited_base_methods: Cycle guard of ``(id(base_class), accessor_key)``.
+        caller_class_receivers: Optional set of caller receiver names known to
+            hold class objects, forwarded to inherited property accessors.
+        caller_instance_receivers: Optional set of caller receiver names known
+            to hold instances, forwarded to inherited property accessors.
+        resolution_memo: Optional shared per-call-graph memoization state.
 
     Returns:
         Set of accessed receiver member names when statically resolved, or
@@ -21285,6 +21763,9 @@ def _resolve_inherited_attr_write_members(
             class_visible_bindings=class_visible_bindings,
             final_module_classes=final_module_classes,
             property_accessor="getter",
+            caller_class_receivers=caller_class_receivers,
+            caller_instance_receivers=caller_instance_receivers,
+            resolution_memo=resolution_memo,
         )
         if getter_members is None:
             return None
@@ -21308,6 +21789,9 @@ def _resolve_inherited_attr_write_members(
                 class_visible_bindings=class_visible_bindings,
                 final_module_classes=final_module_classes,
                 property_accessor="setter",
+                caller_class_receivers=caller_class_receivers,
+                caller_instance_receivers=caller_instance_receivers,
+                resolution_memo=resolution_memo,
             )
             if setter_members is None:
                 return None
@@ -21330,6 +21814,9 @@ def _resolve_inherited_attr_write_members(
                 class_visible_bindings=class_visible_bindings,
                 final_module_classes=final_module_classes,
                 property_accessor="deleter",
+                caller_class_receivers=caller_class_receivers,
+                caller_instance_receivers=caller_instance_receivers,
+                resolution_memo=resolution_memo,
             )
             if deleter_members is None:
                 return None
@@ -21358,6 +21845,10 @@ def _resolve_base_super_call_members(
     property_getter_only: bool = False,
     property_accessor: str | None = None,
     is_unbound_class_call: bool = False,
+    allow_both_dispatch_modes: bool = False,
+    caller_class_receivers: set[str] | None = None,
+    caller_instance_receivers: set[str] | None = None,
+    resolution_memo: _BaseMemberResolutionMemo | None = None,
 ) -> set[str] | None:
     """Resolve receiver member accesses triggered by a ``super().<method>(...)`` or inherited call.
 
@@ -21367,7 +21858,9 @@ def _resolve_base_super_call_members(
     ``@classmethod``, ``@property`` getters/setters/deleters, instance methods,
     cooperative ``super()`` along ``class_node``'s remaining C3 MRO suffix, and
     inherited Template Method calls).  Returns ``None`` to signal fail-closed
-    behavior when an unresolved base could precede or follow the target or when
+    behavior when an unresolved base could precede or follow the target, when
+    an unresolved-target lookup encounters any same-module base in
+    ``search_bases`` defining ``__getattr__`` or ``__getattribute__``, or when
     receiver forwarding cannot be statically resolved.
 
     Args:
@@ -21381,7 +21874,7 @@ def _resolve_base_super_call_members(
             lookup.
         module_classes: Mapping of top-level class names visible at
             ``class_node``'s definition point.
-        visited_base_methods: Cycle guard of ``(id(base_class), method_name)``
+        visited_base_methods: Cycle guard of ``(id(base_class), method_key)``
             pairs.
         full_mro: Full C3 MRO of ``class_node`` starting with ``class_node``;
             computed automatically when ``None``.
@@ -21397,6 +21890,18 @@ def _resolve_base_super_call_members(
         is_unbound_class_call: When ``True``, treat non-``@staticmethod``,
             non-``@classmethod`` targets as unbound class calls (``pos_offset=0``)
             and bind receivers strictly from explicit call arguments.
+        allow_both_dispatch_modes: When ``True``, evaluate both bound and
+            unbound dispatch modes for ordinary methods while evaluating
+            ``@staticmethod``, ``@classmethod``, and property-accessor targets once.
+        caller_class_receivers: Optional set of caller receiver names known to
+            hold class objects, used to preserve receiver kind when forwarding
+            arguments to inherited methods.
+        caller_instance_receivers: Optional set of caller receiver names known
+            to hold instances, used to preserve receiver kind when forwarding
+            arguments to inherited methods.
+        resolution_memo: Optional shared per-call-graph memoization state used
+            to avoid exponential re-evaluation across mixed-receiver method
+            chains while skipping caching for cycle-truncated subtrees.
 
     Returns:
         Set of accessed receiver member names when statically resolved, or
@@ -21492,13 +21997,9 @@ def _resolve_base_super_call_members(
     ):
         return None
 
-    visit_key = (
-        id(owner_base),
-        f"{target_attr}#{effective_property_accessor}" if effective_property_accessor is not None else target_attr,
+    base_visit_name = (
+        f"{target_attr}#{effective_property_accessor}" if effective_property_accessor is not None else target_attr
     )
-    if visit_key in visited_base_methods:
-        return set()
-    next_visited = visited_base_methods | {visit_key}
 
     if full_mro is None:
         computed_bases, computed_unresolved = _resolve_same_module_base_classes(
@@ -21533,214 +22034,301 @@ def _resolve_base_super_call_members(
             explicit_ancestor_bases.append(candidate_base)
             seen_ancestor_ids.add(id(candidate_base))
 
+    effective_caller_class = caller_class_receivers if caller_class_receivers is not None else set()
+    effective_caller_instance = (
+        caller_instance_receivers
+        if caller_instance_receivers is not None
+        else (caller_receivers - effective_caller_class)
+    )
+    effective_memo = resolution_memo if resolution_memo is not None else _BaseMemberResolutionMemo()
+    receiver_search_base_ids = tuple(id(base) for base in receiver_search_bases)
+
     accessed_members: set[str] = set()
     for base_method in base_method_nodes:
         is_static = any(_is_staticmethod_decorator(decorator=decorator) for decorator in base_method.decorator_list)
         is_classmethod = any(_is_classmethod_decorator(decorator=decorator) for decorator in base_method.decorator_list)
         pos_params = [*base_method.args.posonlyargs, *base_method.args.args]
         kw_params = {param.arg for param in [*base_method.args.args, *base_method.args.kwonlyargs]}
-        bound_receivers: set[str] = set()
+        is_mode_invariant = is_static or is_classmethod or effective_property_accessor is not None
+        dispatch_modes: tuple[bool, ...] = (
+            (False,) if is_mode_invariant else (False, True) if allow_both_dispatch_modes else (is_unbound_class_call,)
+        )
 
-        if is_static:
-            if has_unpacking:
-                return None
-            for param in [*pos_params, *base_method.args.kwonlyargs]:
+        for unbound_mode in dispatch_modes:
+            mode_visit_key = (
+                (id(owner_base), base_visit_name)
+                if is_mode_invariant
+                else (id(owner_base), f"{base_visit_name}#{'unbound' if unbound_mode else 'bound'}")
+            )
+            if mode_visit_key in visited_base_methods:
+                effective_memo.cycle_hits += 1
+                continue
+            method_next_visited = visited_base_methods | {mode_visit_key}
+
+            bound_receivers: set[str] = set()
+            base_class_receivers: set[str] = set()
+            base_instance_receivers: set[str] = set()
+
+            if is_static:
+                if has_unpacking:
+                    return None
+                for param in [*pos_params, *base_method.args.kwonlyargs]:
+                    cls_for_child, inst_for_child = _classify_receiver_annotation(
+                        annotation=param.annotation,
+                        class_name=class_node.name,
+                    )
+                    cls_for_owner, inst_for_owner = _classify_receiver_annotation(
+                        annotation=param.annotation,
+                        class_name=owner_base.name,
+                    )
+                    ann_is_class = cls_for_child or cls_for_owner
+                    ann_is_instance = inst_for_child or inst_for_owner
+                    if ann_is_class or ann_is_instance or param.arg == "self":
+                        bound_receivers.add(param.arg)
+                        if ann_is_class:
+                            base_class_receivers.add(param.arg)
+                        if ann_is_instance or (param.arg == "self" and not ann_is_class):
+                            base_instance_receivers.add(param.arg)
+                for var_param in (base_method.args.vararg, base_method.args.kwarg):
+                    if var_param is not None and (
+                        _annotation_references_class_or_self(
+                            annotation=var_param.annotation,
+                            class_name=class_node.name,
+                        )
+                        or _annotation_references_class_or_self(
+                            annotation=var_param.annotation,
+                            class_name=owner_base.name,
+                        )
+                    ):
+                        return None
+                pos_offset = 0
+            elif unbound_mode and not is_classmethod:
+                if has_unpacking:
+                    return None
+                pos_offset = 0
+            else:
+                if pos_params:
+                    first_param = pos_params[0].arg
+                    bound_receivers.add(first_param)
+                    if is_classmethod:
+                        base_class_receivers.add(first_param)
+                    else:
+                        base_instance_receivers.add(first_param)
+                elif base_method.args.vararg is not None:
+                    return None
+                if has_unpacking and forwards_receiver_arg:
+                    return None
+                pos_offset = 1
+
+            def record_forwarded_arg_kind(param_name: str, arg_expr: ast.expr) -> None:
+                bound_receivers.add(param_name)
+                arg_may_be_class = _is_class_object_receiver_expr(
+                    expr=arg_expr,
+                    class_receivers=effective_caller_class,
+                    current_receivers=caller_receivers,
+                )
+                arg_may_be_instance = _is_instance_receiver_expr(
+                    expr=arg_expr,
+                    instance_receivers=effective_caller_instance,
+                    class_receivers=effective_caller_class,
+                    current_receivers=caller_receivers,
+                )
+                if not arg_may_be_class and not arg_may_be_instance:
+                    arg_may_be_class = True
+                    arg_may_be_instance = True
+                if arg_may_be_class:
+                    base_class_receivers.add(param_name)
+                if arg_may_be_instance:
+                    base_instance_receivers.add(param_name)
+
+            if not has_unpacking:
+                for arg_index, arg_expr in enumerate(super_call.args):
+                    if _is_simple_receiver_arg_expr(expr=arg_expr, current_receivers=caller_receivers):
+                        param_index = arg_index + pos_offset
+                        if param_index < len(pos_params):
+                            record_forwarded_arg_kind(
+                                param_name=pos_params[param_index].arg,
+                                arg_expr=arg_expr,
+                            )
+                        elif base_method.args.vararg is not None:
+                            return None
+                    elif _expr_contains_receiver_name(expr=arg_expr, receiver_names=caller_receivers):
+                        return None
+                for keyword in super_call.keywords:
+                    if keyword.arg is None:
+                        continue
+                    if _is_simple_receiver_arg_expr(expr=keyword.value, current_receivers=caller_receivers):
+                        if keyword.arg in kw_params:
+                            record_forwarded_arg_kind(
+                                param_name=keyword.arg,
+                                arg_expr=keyword.value,
+                            )
+                        elif base_method.args.kwarg is not None:
+                            return None
+                    elif _expr_contains_receiver_name(expr=keyword.value, receiver_names=caller_receivers):
+                        return None
+
+            memo_key: tuple[Any, ...] = (
+                id(owner_base),
+                id(base_method),
+                mode_visit_key,
+                frozenset(bound_receivers),
+                frozenset(base_class_receivers),
+                frozenset(base_instance_receivers),
+                receiver_has_unresolved_base,
+                receiver_search_base_ids,
+            )
+            if memo_key in effective_memo.cache:
+                cached_members = effective_memo.cache[memo_key]
+                if cached_members is None:
+                    return None
+                accessed_members.update(cached_members)
+                continue
+
+            cycle_hits_before = effective_memo.cycle_hits
+            mode_accessed_members: set[str] = set()
+            mode_failed = False
+
+            base_local_receivers = _collect_local_receiver_aliases(
+                method_node=base_method,
+                base_receivers=bound_receivers,
+            )
+            base_local_bound_names = _collect_method_local_bound_names(method_node=base_method)
+            base_local_class_receivers = _collect_local_class_object_aliases(
+                method_node=base_method,
+                base_class_receivers=base_class_receivers,
+                current_receivers=base_local_receivers,
+            )
+            base_local_instance_receivers = _collect_local_instance_receiver_aliases(
+                method_node=base_method,
+                base_instance_receivers=base_instance_receivers,
+                class_receivers=base_local_class_receivers,
+                current_receivers=base_local_receivers,
+            )
+            base_super_aliases = _collect_local_super_aliases(method_node=base_method)
+            (
+                base_assigned_value_by_target_id,
+                base_aug_assign_target_ids,
+                base_bare_ann_assign_target_ids,
+            ) = _collect_attr_write_metadata(method_node=base_method)
+            base_has_explicit_super = any(
+                isinstance(inner_node, ast.Call)
+                and isinstance(inner_node.func, ast.Name)
+                and inner_node.func.id == "super"
+                and (bool(inner_node.args) or bool(inner_node.keywords))
+                for inner_node in ast.walk(base_method)
+            )
+            base_super_call_func_ids: set[int] = set()
+            base_receiver_call_func_ids: set[int] = set()
+            for walked_node in ast.walk(base_method):
                 if (
-                    param.arg == "self"
-                    or _annotation_references_class_or_self(
-                        annotation=param.annotation,
-                        class_name=class_node.name,
-                    )
-                    or _annotation_references_class_or_self(
-                        annotation=param.annotation,
-                        class_name=owner_base.name,
-                    )
+                    isinstance(walked_node, ast.Call)
+                    and isinstance(walked_node.func, ast.Attribute)
+                    and _is_super_target_expr(expr=walked_node.func.value, super_aliases=base_super_aliases)
                 ):
-                    bound_receivers.add(param.arg)
-            for var_param in (base_method.args.vararg, base_method.args.kwarg):
-                if var_param is not None and (
-                    _annotation_references_class_or_self(
-                        annotation=var_param.annotation,
-                        class_name=class_node.name,
+                    base_super_call_func_ids.add(id(walked_node.func))
+                    nested_search_bases, nested_has_unresolved = _resolve_super_target_mro(
+                        super_expr=walked_node.func.value,
+                        current_class=owner_base,
+                        full_mro=effective_full_mro,
+                        full_mro_has_unresolved_base=effective_full_unresolved,
+                        visible_classes=owner_visible_classes,
+                        final_module_classes=final_module_classes,
+                        has_explicit_super_call_in_method=base_has_explicit_super,
+                        current_receivers=base_local_receivers,
+                        method_local_bound_names=base_local_bound_names,
                     )
-                    or _annotation_references_class_or_self(
-                        annotation=var_param.annotation,
-                        class_name=owner_base.name,
+                    nested_members = _resolve_base_super_call_members(
+                        class_node=class_node,
+                        super_call=walked_node,
+                        caller_receivers=base_local_receivers,
+                        declared_members=declared_members,
+                        search_bases=nested_search_bases,
+                        has_unresolved_base=nested_has_unresolved,
+                        module_classes=module_classes,
+                        visited_base_methods=method_next_visited,
+                        full_mro=effective_full_mro,
+                        full_mro_has_unresolved_base=effective_full_unresolved,
+                        class_visible_bindings=class_visible_bindings,
+                        final_module_classes=final_module_classes,
+                        caller_class_receivers=base_local_class_receivers,
+                        caller_instance_receivers=base_local_instance_receivers,
+                        resolution_memo=effective_memo,
                     )
+                    if nested_members is None:
+                        mode_failed = True
+                        break
+                    mode_accessed_members.update(nested_members)
+                elif (
+                    isinstance(walked_node, ast.Call)
+                    and isinstance(walked_node.func, ast.Attribute)
+                    and isinstance(walked_node.func.value, ast.Name)
+                    and any(base.name == walked_node.func.value.id for base in explicit_ancestor_bases)
                 ):
-                    return None
-            pos_offset = 0
-        elif is_unbound_class_call and not is_classmethod:
-            if has_unpacking:
-                return None
-            pos_offset = 0
-        else:
-            if pos_params:
-                bound_receivers.add(pos_params[0].arg)
-            elif base_method.args.vararg is not None:
-                return None
-            if has_unpacking and forwards_receiver_arg:
-                return None
-            pos_offset = 1
-
-        if not has_unpacking:
-            for arg_index, arg_expr in enumerate(super_call.args):
-                if _is_simple_receiver_arg_expr(expr=arg_expr, current_receivers=caller_receivers):
-                    param_index = arg_index + pos_offset
-                    if param_index < len(pos_params):
-                        bound_receivers.add(pos_params[param_index].arg)
-                    elif base_method.args.vararg is not None:
-                        return None
-                elif _expr_contains_receiver_name(expr=arg_expr, receiver_names=caller_receivers):
-                    return None
-            for keyword in super_call.keywords:
-                if keyword.arg is None:
-                    continue
-                if _is_simple_receiver_arg_expr(expr=keyword.value, current_receivers=caller_receivers):
-                    if keyword.arg in kw_params:
-                        bound_receivers.add(keyword.arg)
-                    elif base_method.args.kwarg is not None:
-                        return None
-                elif _expr_contains_receiver_name(expr=keyword.value, receiver_names=caller_receivers):
-                    return None
-
-        base_local_receivers = _collect_local_receiver_aliases(
-            method_node=base_method,
-            base_receivers=bound_receivers,
-        )
-        base_local_bound_names = _collect_method_local_bound_names(method_node=base_method)
-        base_class_receivers: set[str] = set()
-        if is_classmethod and pos_params and pos_params[0].arg in bound_receivers:
-            base_class_receivers.add(pos_params[0].arg)
-        base_local_class_receivers = _collect_local_class_object_aliases(
-            method_node=base_method,
-            base_class_receivers=base_class_receivers,
-            current_receivers=base_local_receivers,
-        )
-        base_local_instance_receivers = _collect_local_instance_receiver_aliases(
-            method_node=base_method,
-            base_instance_receivers=bound_receivers - base_class_receivers,
-            class_receivers=base_local_class_receivers,
-            current_receivers=base_local_receivers,
-        )
-        base_super_aliases = _collect_local_super_aliases(method_node=base_method)
-        (
-            base_assigned_value_by_target_id,
-            base_aug_assign_target_ids,
-            base_bare_ann_assign_target_ids,
-        ) = _collect_attr_write_metadata(method_node=base_method)
-        base_has_explicit_super = any(
-            isinstance(inner_node, ast.Call)
-            and isinstance(inner_node.func, ast.Name)
-            and inner_node.func.id == "super"
-            and (bool(inner_node.args) or bool(inner_node.keywords))
-            for inner_node in ast.walk(base_method)
-        )
-        base_super_call_func_ids: set[int] = set()
-        base_receiver_call_func_ids: set[int] = set()
-        for walked_node in ast.walk(base_method):
-            if (
-                isinstance(walked_node, ast.Call)
-                and isinstance(walked_node.func, ast.Attribute)
-                and _is_super_target_expr(expr=walked_node.func.value, super_aliases=base_super_aliases)
-            ):
-                base_super_call_func_ids.add(id(walked_node.func))
-                nested_search_bases, nested_has_unresolved = _resolve_super_target_mro(
-                    super_expr=walked_node.func.value,
-                    current_class=owner_base,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    visible_classes=owner_visible_classes,
-                    final_module_classes=final_module_classes,
-                    has_explicit_super_call_in_method=base_has_explicit_super,
-                    current_receivers=base_local_receivers,
-                    method_local_bound_names=base_local_bound_names,
-                )
-                nested_members = _resolve_base_super_call_members(
-                    class_node=class_node,
-                    super_call=walked_node,
-                    caller_receivers=base_local_receivers,
-                    declared_members=declared_members,
-                    search_bases=nested_search_bases,
-                    has_unresolved_base=nested_has_unresolved,
-                    module_classes=module_classes,
-                    visited_base_methods=next_visited,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    class_visible_bindings=class_visible_bindings,
-                    final_module_classes=final_module_classes,
-                )
-                if nested_members is None:
-                    return None
-                accessed_members.update(nested_members)
-            elif (
-                isinstance(walked_node, ast.Call)
-                and isinstance(walked_node.func, ast.Attribute)
-                and isinstance(walked_node.func.value, ast.Name)
-                and any(base.name == walked_node.func.value.id for base in explicit_ancestor_bases)
-            ):
-                target_name = walked_node.func.value.id
-                matching_bases = [base for base in explicit_ancestor_bases if base.name == target_name]
-                if "*" in base_local_bound_names or target_name in base_local_bound_names or len(matching_bases) != 1:
-                    return None
-                target_base = matching_bases[0]
-                if final_module_classes is not None and final_module_classes.get(target_name) is not target_base:
-                    return None
-                target_visible_classes = (
-                    class_visible_bindings.get(id(target_base), module_classes)
-                    if class_visible_bindings is not None
-                    else module_classes
-                )
-                target_mro, target_unresolved = _resolve_same_module_base_classes(
-                    class_node=target_base,
-                    module_classes=target_visible_classes,
-                    class_visible_bindings=class_visible_bindings,
-                )
-                nested_members = _resolve_base_super_call_members(
-                    class_node=class_node,
-                    super_call=walked_node,
-                    caller_receivers=base_local_receivers,
-                    declared_members=declared_members,
-                    search_bases=[target_base, *target_mro],
-                    has_unresolved_base=target_unresolved,
-                    module_classes=module_classes,
-                    visited_base_methods=next_visited,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    class_visible_bindings=class_visible_bindings,
-                    final_module_classes=final_module_classes,
-                    is_unbound_class_call=True,
-                )
-                if nested_members is None:
-                    return None
-                accessed_members.update(nested_members)
-            elif (
-                isinstance(walked_node, ast.Call)
-                and isinstance(walked_node.func, ast.Attribute)
-                and _is_receiver_target_expr(expr=walked_node.func.value, current_receivers=base_local_receivers)
-            ):
-                base_receiver_call_func_ids.add(id(walked_node.func))
-                accessed_members.add(walked_node.func.attr)
-                if walked_node.func.attr not in declared_members:
-                    base_may_be_class = _is_class_object_receiver_expr(
-                        expr=walked_node.func.value,
-                        class_receivers=base_local_class_receivers,
-                        current_receivers=base_local_receivers,
+                    target_name = walked_node.func.value.id
+                    matching_bases = [base for base in explicit_ancestor_bases if base.name == target_name]
+                    if (
+                        "*" in base_local_bound_names
+                        or target_name in base_local_bound_names
+                        or len(matching_bases) != 1
+                    ):
+                        mode_failed = True
+                        break
+                    target_base = matching_bases[0]
+                    if final_module_classes is not None and final_module_classes.get(target_name) is not target_base:
+                        mode_failed = True
+                        break
+                    target_visible_classes = (
+                        class_visible_bindings.get(id(target_base), module_classes)
+                        if class_visible_bindings is not None
+                        else module_classes
                     )
-                    base_may_be_instance = _is_instance_receiver_expr(
-                        expr=walked_node.func.value,
-                        instance_receivers=base_local_instance_receivers,
-                        class_receivers=base_local_class_receivers,
-                        current_receivers=base_local_receivers,
+                    target_mro, target_unresolved = _resolve_same_module_base_classes(
+                        class_node=target_base,
+                        module_classes=target_visible_classes,
+                        class_visible_bindings=class_visible_bindings,
                     )
-                    base_dispatch_modes: tuple[bool, ...] = (
-                        (False, True)
-                        if base_may_be_instance and base_may_be_class
-                        else (True,)
-                        if base_may_be_class
-                        else (False,)
+                    nested_members = _resolve_base_super_call_members(
+                        class_node=class_node,
+                        super_call=walked_node,
+                        caller_receivers=base_local_receivers,
+                        declared_members=declared_members,
+                        search_bases=[target_base, *target_mro],
+                        has_unresolved_base=target_unresolved,
+                        module_classes=module_classes,
+                        visited_base_methods=method_next_visited,
+                        full_mro=effective_full_mro,
+                        full_mro_has_unresolved_base=effective_full_unresolved,
+                        class_visible_bindings=class_visible_bindings,
+                        final_module_classes=final_module_classes,
+                        is_unbound_class_call=True,
+                        caller_class_receivers=base_local_class_receivers,
+                        caller_instance_receivers=base_local_instance_receivers,
+                        resolution_memo=effective_memo,
                     )
-                    for unbound_mode in base_dispatch_modes:
+                    if nested_members is None:
+                        mode_failed = True
+                        break
+                    mode_accessed_members.update(nested_members)
+                elif (
+                    isinstance(walked_node, ast.Call)
+                    and isinstance(walked_node.func, ast.Attribute)
+                    and _is_receiver_target_expr(expr=walked_node.func.value, current_receivers=base_local_receivers)
+                ):
+                    base_receiver_call_func_ids.add(id(walked_node.func))
+                    mode_accessed_members.add(walked_node.func.attr)
+                    if walked_node.func.attr not in declared_members:
+                        base_may_be_class = _is_class_object_receiver_expr(
+                            expr=walked_node.func.value,
+                            class_receivers=base_local_class_receivers,
+                            current_receivers=base_local_receivers,
+                        )
+                        base_may_be_instance = _is_instance_receiver_expr(
+                            expr=walked_node.func.value,
+                            instance_receivers=base_local_instance_receivers,
+                            class_receivers=base_local_class_receivers,
+                            current_receivers=base_local_receivers,
+                        )
                         nested_members = _resolve_base_super_call_members(
                             class_node=class_node,
                             super_call=walked_node,
@@ -21749,110 +22337,132 @@ def _resolve_base_super_call_members(
                             search_bases=receiver_search_bases,
                             has_unresolved_base=receiver_has_unresolved_base,
                             module_classes=module_classes,
-                            visited_base_methods=next_visited,
+                            visited_base_methods=method_next_visited,
                             full_mro=effective_full_mro,
                             full_mro_has_unresolved_base=effective_full_unresolved,
                             class_visible_bindings=class_visible_bindings,
                             final_module_classes=final_module_classes,
-                            is_unbound_class_call=unbound_mode,
+                            is_unbound_class_call=base_may_be_class and not base_may_be_instance,
+                            allow_both_dispatch_modes=base_may_be_instance and base_may_be_class,
+                            caller_class_receivers=base_local_class_receivers,
+                            caller_instance_receivers=base_local_instance_receivers,
+                            resolution_memo=effective_memo,
                         )
                         if nested_members is None:
-                            return None
-                        accessed_members.update(nested_members)
-            elif (
-                isinstance(walked_node, ast.Attribute)
-                and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
-                and (isinstance(walked_node.ctx, ast.Load) or walked_node.attr in declared_members)
-            ):
-                accessed_members.add(walked_node.attr)
+                            mode_failed = True
+                            break
+                        mode_accessed_members.update(nested_members)
+                elif (
+                    isinstance(walked_node, ast.Attribute)
+                    and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
+                    and (isinstance(walked_node.ctx, ast.Load) or walked_node.attr in declared_members)
+                ):
+                    mode_accessed_members.add(walked_node.attr)
 
-        for walked_node in ast.walk(base_method):
-            if (
-                isinstance(walked_node, ast.Attribute)
-                and id(walked_node) not in base_super_call_func_ids
-                and _is_super_target_expr(expr=walked_node.value, super_aliases=base_super_aliases)
-            ):
-                nested_attr_bases, nested_attr_unresolved = _resolve_super_target_mro(
-                    super_expr=walked_node.value,
-                    current_class=owner_base,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    visible_classes=owner_visible_classes,
-                    final_module_classes=final_module_classes,
-                    has_explicit_super_call_in_method=base_has_explicit_super,
-                    current_receivers=base_local_receivers,
-                    method_local_bound_names=base_local_bound_names,
-                )
-                nested_attr_members = _resolve_super_attr_read_members(
-                    class_node=class_node,
-                    attr_node=walked_node,
-                    caller_receivers=base_local_receivers,
-                    declared_members=declared_members,
-                    search_bases=nested_attr_bases,
-                    has_unresolved_base=nested_attr_unresolved,
-                    module_classes=module_classes,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    class_visible_bindings=class_visible_bindings,
-                    final_module_classes=final_module_classes,
-                    visited_base_methods=next_visited,
-                )
-                if nested_attr_members is None:
-                    return None
-                accessed_members.update(nested_attr_members)
-            elif (
-                isinstance(walked_node, ast.Attribute)
-                and isinstance(walked_node.ctx, ast.Load)
-                and id(walked_node) not in base_receiver_call_func_ids
-                and walked_node.attr not in declared_members
-                and (receiver_search_bases or receiver_has_unresolved_base)
-                and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
-            ):
-                inherited_attr_members = _resolve_super_attr_read_members(
-                    class_node=class_node,
-                    attr_node=walked_node,
-                    caller_receivers=base_local_receivers,
-                    declared_members=declared_members,
-                    search_bases=receiver_search_bases,
-                    has_unresolved_base=receiver_has_unresolved_base,
-                    module_classes=module_classes,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    class_visible_bindings=class_visible_bindings,
-                    final_module_classes=final_module_classes,
-                    visited_base_methods=next_visited,
-                )
-                if inherited_attr_members is None:
-                    return None
-                accessed_members.update(inherited_attr_members)
-            elif (
-                isinstance(walked_node, ast.Attribute)
-                and isinstance(walked_node.ctx, (ast.Store, ast.Del))
-                and id(walked_node) not in base_bare_ann_assign_target_ids
-                and walked_node.attr not in declared_members
-                and (receiver_search_bases or receiver_has_unresolved_base)
-                and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
-            ):
-                inherited_write_members = _resolve_inherited_attr_write_members(
-                    class_node=class_node,
-                    attr_node=walked_node,
-                    caller_receivers=base_local_receivers,
-                    declared_members=declared_members,
-                    search_bases=receiver_search_bases,
-                    module_classes=module_classes,
-                    full_mro=effective_full_mro,
-                    full_mro_has_unresolved_base=effective_full_unresolved,
-                    has_unresolved_base=receiver_has_unresolved_base,
-                    is_aug_assign=id(walked_node) in base_aug_assign_target_ids,
-                    assigned_value_expr=base_assigned_value_by_target_id.get(id(walked_node)),
-                    has_exact_assigned_value=id(walked_node) in base_assigned_value_by_target_id,
-                    class_visible_bindings=class_visible_bindings,
-                    final_module_classes=final_module_classes,
-                    visited_base_methods=next_visited,
-                )
-                if inherited_write_members is None:
-                    return None
-                accessed_members.update(inherited_write_members)
+            if not mode_failed:
+                for walked_node in ast.walk(base_method):
+                    if (
+                        isinstance(walked_node, ast.Attribute)
+                        and id(walked_node) not in base_super_call_func_ids
+                        and _is_super_target_expr(expr=walked_node.value, super_aliases=base_super_aliases)
+                    ):
+                        nested_attr_bases, nested_attr_unresolved = _resolve_super_target_mro(
+                            super_expr=walked_node.value,
+                            current_class=owner_base,
+                            full_mro=effective_full_mro,
+                            full_mro_has_unresolved_base=effective_full_unresolved,
+                            visible_classes=owner_visible_classes,
+                            final_module_classes=final_module_classes,
+                            has_explicit_super_call_in_method=base_has_explicit_super,
+                            current_receivers=base_local_receivers,
+                            method_local_bound_names=base_local_bound_names,
+                        )
+                        nested_attr_members = _resolve_super_attr_read_members(
+                            class_node=class_node,
+                            attr_node=walked_node,
+                            caller_receivers=base_local_receivers,
+                            declared_members=declared_members,
+                            search_bases=nested_attr_bases,
+                            has_unresolved_base=nested_attr_unresolved,
+                            module_classes=module_classes,
+                            full_mro=effective_full_mro,
+                            full_mro_has_unresolved_base=effective_full_unresolved,
+                            class_visible_bindings=class_visible_bindings,
+                            final_module_classes=final_module_classes,
+                            visited_base_methods=method_next_visited,
+                            resolution_memo=effective_memo,
+                        )
+                        if nested_attr_members is None:
+                            mode_failed = True
+                            break
+                        mode_accessed_members.update(nested_attr_members)
+                    elif (
+                        isinstance(walked_node, ast.Attribute)
+                        and isinstance(walked_node.ctx, ast.Load)
+                        and id(walked_node) not in base_receiver_call_func_ids
+                        and walked_node.attr not in declared_members
+                        and (receiver_search_bases or receiver_has_unresolved_base)
+                        and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
+                    ):
+                        inherited_attr_members = _resolve_super_attr_read_members(
+                            class_node=class_node,
+                            attr_node=walked_node,
+                            caller_receivers=base_local_receivers,
+                            declared_members=declared_members,
+                            search_bases=receiver_search_bases,
+                            has_unresolved_base=receiver_has_unresolved_base,
+                            module_classes=module_classes,
+                            full_mro=effective_full_mro,
+                            full_mro_has_unresolved_base=effective_full_unresolved,
+                            class_visible_bindings=class_visible_bindings,
+                            final_module_classes=final_module_classes,
+                            visited_base_methods=method_next_visited,
+                            resolution_memo=effective_memo,
+                        )
+                        if inherited_attr_members is None:
+                            mode_failed = True
+                            break
+                        mode_accessed_members.update(inherited_attr_members)
+                    elif (
+                        isinstance(walked_node, ast.Attribute)
+                        and isinstance(walked_node.ctx, (ast.Store, ast.Del))
+                        and id(walked_node) not in base_bare_ann_assign_target_ids
+                        and walked_node.attr not in declared_members
+                        and (receiver_search_bases or receiver_has_unresolved_base)
+                        and _is_receiver_target_expr(expr=walked_node.value, current_receivers=base_local_receivers)
+                    ):
+                        inherited_write_members = _resolve_inherited_attr_write_members(
+                            class_node=class_node,
+                            attr_node=walked_node,
+                            caller_receivers=base_local_receivers,
+                            declared_members=declared_members,
+                            search_bases=receiver_search_bases,
+                            module_classes=module_classes,
+                            full_mro=effective_full_mro,
+                            full_mro_has_unresolved_base=effective_full_unresolved,
+                            has_unresolved_base=receiver_has_unresolved_base,
+                            is_aug_assign=id(walked_node) in base_aug_assign_target_ids,
+                            assigned_value_expr=base_assigned_value_by_target_id.get(id(walked_node)),
+                            has_exact_assigned_value=id(walked_node) in base_assigned_value_by_target_id,
+                            class_visible_bindings=class_visible_bindings,
+                            final_module_classes=final_module_classes,
+                            visited_base_methods=method_next_visited,
+                            caller_class_receivers=base_local_class_receivers,
+                            caller_instance_receivers=base_local_instance_receivers,
+                            resolution_memo=effective_memo,
+                        )
+                        if inherited_write_members is None:
+                            mode_failed = True
+                            break
+                        mode_accessed_members.update(inherited_write_members)
+
+            if mode_failed:
+                if effective_memo.cycle_hits == cycle_hits_before:
+                    effective_memo.cache[memo_key] = None
+                return None
+            if effective_memo.cycle_hits == cycle_hits_before:
+                effective_memo.cache[memo_key] = frozenset(mode_accessed_members)
+            accessed_members.update(mode_accessed_members)
 
     return accessed_members
 
@@ -21876,17 +22486,21 @@ def _analyze_intra_class_call_graph(
       ``self.<property>`` / bound-method reads, and inherited ``self.<attr>``
       Store/Del/augmented-assignment writes (through ``@property`` setter and
       deleter accessors, staying narrow for plain attribute writes and failing
-      closed on non-plain descriptors or ``__setattr__``/``__delattr__`` hooks),
-      resolved in Python C3 MRO order against same-module base classes using
-      definition-time ``module_classes`` / ``class_visible_bindings`` (checking
-      post-definition rebinding against ``final_module_classes`` and failing
-      closed for the calling method if the base class, ``@property`` accessor,
-      or forwarding cannot be statically resolved).
+      closed on non-plain descriptors, ``__setattr__``/``__delattr__`` hooks,
+      or ``__getattr__``/``__getattribute__`` hooks on same-module bases for
+      augmented-assignment or unresolved-target lookups), resolved in Python C3
+      MRO order against same-module base classes using definition-time
+      ``module_classes`` / ``class_visible_bindings`` (checking post-definition
+      rebinding against ``final_module_classes`` and failing closed for the
+      calling method if the base class, ``@property`` accessor, or forwarding
+      cannot be statically resolved).
     - ``@staticmethod`` parameters explicitly named ``"self"``, annotated as
       ``class_node.name`` / ``Self`` / ``typing.Self`` (including generic
-      subscripts and module-qualified names), or bound to a known receiver
-      argument at an intra-class call site (iterated to fixed point when
-      staticmethods forward receivers to other staticmethods).
+      subscripts and module-qualified names) or explicit class-object
+      annotations (``type[Cls]`` / ``Type[Cls]`` / ``typing.Type[Self]``,
+      seeded into ``class_receiver_params_by_method_id``), or bound to a known
+      receiver argument at an intra-class call site (iterated to fixed point
+      when staticmethods forward receivers to other staticmethods).
 
     When an intra-class call to a ``@staticmethod`` uses ``*args``/``**kwargs``
     unpacking, forwards a receiver into a staticmethod's ``*args``/``**kwargs``
@@ -21919,6 +22533,8 @@ def _analyze_intra_class_call_graph(
     method_nodes: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     static_methods: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
     receiver_params_by_method_id: dict[int, set[str]] = {}
+    class_receiver_params_by_method_id: dict[int, set[str]] = {}
+    instance_receiver_params_by_method_id: dict[int, set[str]] = {}
     non_method_statements: list[ast.stmt] = []
     has_unresolved_staticmethod_forwarding = False
 
@@ -21927,16 +22543,24 @@ def _analyze_intra_class_call_graph(
             declared_members.add(child.name)
             method_nodes.append(child)
             is_staticmethod = any(_is_staticmethod_decorator(decorator=decorator) for decorator in child.decorator_list)
+            is_classmethod = any(_is_classmethod_decorator(decorator=decorator) for decorator in child.decorator_list)
             initial_receivers: set[str] = set()
+            initial_class_receivers: set[str] = set()
+            initial_instance_receivers: set[str] = set()
             if is_staticmethod:
                 static_methods.setdefault(child.name, []).append(child)
                 all_static_params = [*child.args.posonlyargs, *child.args.args, *child.args.kwonlyargs]
                 for param in all_static_params:
-                    if param.arg == "self" or _annotation_references_class_or_self(
+                    ann_is_class, ann_is_instance = _classify_receiver_annotation(
                         annotation=param.annotation,
                         class_name=class_node.name,
-                    ):
+                    )
+                    if ann_is_class or ann_is_instance or param.arg == "self":
                         initial_receivers.add(param.arg)
+                        if ann_is_class:
+                            initial_class_receivers.add(param.arg)
+                        if ann_is_instance or (param.arg == "self" and not ann_is_class):
+                            initial_instance_receivers.add(param.arg)
                 for var_param in (child.args.vararg, child.args.kwarg):
                     if var_param is not None and _annotation_references_class_or_self(
                         annotation=var_param.annotation,
@@ -21946,8 +22570,15 @@ def _analyze_intra_class_call_graph(
             else:
                 positional_args = [*child.args.posonlyargs, *child.args.args]
                 if positional_args:
-                    initial_receivers.add(positional_args[0].arg)
+                    first_param_name = positional_args[0].arg
+                    initial_receivers.add(first_param_name)
+                    if is_classmethod:
+                        initial_class_receivers.add(first_param_name)
+                    else:
+                        initial_instance_receivers.add(first_param_name)
             receiver_params_by_method_id[id(child)] = initial_receivers
+            class_receiver_params_by_method_id[id(child)] = initial_class_receivers
+            instance_receiver_params_by_method_id[id(child)] = initial_instance_receivers
         elif isinstance(child, ast.Assign):
             non_method_statements.append(child)
             for target in child.targets:
@@ -21997,6 +22628,21 @@ def _analyze_intra_class_call_graph(
                     method_node=method_node,
                     base_receivers={class_node.name} | receiver_params_by_method_id[id(method_node)],
                 )
+                loop_local_bound_names = _collect_method_local_bound_names(method_node=method_node)
+                loop_base_class_receivers = set(class_receiver_params_by_method_id[id(method_node)])
+                if class_node.name not in loop_local_bound_names:
+                    loop_base_class_receivers.add(class_node.name)
+                current_class_receivers = _collect_local_class_object_aliases(
+                    method_node=method_node,
+                    base_class_receivers=loop_base_class_receivers,
+                    current_receivers=current_receivers,
+                )
+                current_instance_receivers = _collect_local_instance_receiver_aliases(
+                    method_node=method_node,
+                    base_instance_receivers=set(instance_receiver_params_by_method_id[id(method_node)]),
+                    class_receivers=current_class_receivers,
+                    current_receivers=current_receivers,
+                )
                 call_func_ids: set[int] = set()
                 for child in ast.walk(method_node):
                     if isinstance(child, ast.Call):
@@ -22014,20 +22660,49 @@ def _analyze_intra_class_call_graph(
                                     continue
                                 for static_node in static_methods[child.func.attr]:
                                     static_receivers = receiver_params_by_method_id[id(static_node)]
+                                    static_class_receivers = class_receiver_params_by_method_id[id(static_node)]
+                                    static_instance_receivers = instance_receiver_params_by_method_id[id(static_node)]
                                     pos_params = [*static_node.args.posonlyargs, *static_node.args.args]
                                     kw_params = {
                                         param.arg for param in [*static_node.args.args, *static_node.args.kwonlyargs]
                                     }
+
+                                    def propagate_forwarded_receiver(param_name: str, forwarded_expr: ast.expr) -> None:
+                                        nonlocal changed
+                                        arg_may_be_class = _is_class_object_receiver_expr(
+                                            expr=forwarded_expr,
+                                            class_receivers=current_class_receivers,
+                                            current_receivers=current_receivers,
+                                        )
+                                        arg_may_be_instance = _is_instance_receiver_expr(
+                                            expr=forwarded_expr,
+                                            instance_receivers=current_instance_receivers,
+                                            class_receivers=current_class_receivers,
+                                            current_receivers=current_receivers,
+                                        )
+                                        if not arg_may_be_class and not arg_may_be_instance:
+                                            arg_may_be_class = True
+                                            arg_may_be_instance = True
+                                        if param_name not in static_receivers:
+                                            static_receivers.add(param_name)
+                                            changed = True
+                                        if arg_may_be_class and param_name not in static_class_receivers:
+                                            static_class_receivers.add(param_name)
+                                            changed = True
+                                        if arg_may_be_instance and param_name not in static_instance_receivers:
+                                            static_instance_receivers.add(param_name)
+                                            changed = True
+
                                     for arg_index, arg_expr in enumerate(child.args):
                                         if _is_simple_receiver_arg_expr(
                                             expr=arg_expr,
                                             current_receivers=current_receivers,
                                         ):
                                             if arg_index < len(pos_params):
-                                                param_name = pos_params[arg_index].arg
-                                                if param_name not in static_receivers:
-                                                    static_receivers.add(param_name)
-                                                    changed = True
+                                                propagate_forwarded_receiver(
+                                                    param_name=pos_params[arg_index].arg,
+                                                    forwarded_expr=arg_expr,
+                                                )
                                             elif static_node.args.vararg is not None:
                                                 has_unresolved_staticmethod_forwarding = True
                                         elif _expr_contains_receiver_name(
@@ -22043,9 +22718,10 @@ def _analyze_intra_class_call_graph(
                                             current_receivers=current_receivers,
                                         ):
                                             if keyword.arg in kw_params:
-                                                if keyword.arg not in static_receivers:
-                                                    static_receivers.add(keyword.arg)
-                                                    changed = True
+                                                propagate_forwarded_receiver(
+                                                    param_name=keyword.arg,
+                                                    forwarded_expr=keyword.value,
+                                                )
                                             elif static_node.args.kwarg is not None:
                                                 has_unresolved_staticmethod_forwarding = True
                                         elif _expr_contains_receiver_name(
@@ -22076,6 +22752,7 @@ def _analyze_intra_class_call_graph(
         class_visible_bindings=class_visible_bindings,
     )
     full_mro = [class_node, *resolved_bases]
+    base_resolution_memo = _BaseMemberResolutionMemo()
     call_graph: dict[str, set[str]] = {}
     for method_node in method_nodes:
         receiver_names = _collect_local_receiver_aliases(
@@ -22083,15 +22760,9 @@ def _analyze_intra_class_call_graph(
             base_receivers={class_node.name} | receiver_params_by_method_id[id(method_node)],
         )
         method_local_bound_names = _collect_method_local_bound_names(method_node=method_node)
-        is_classmethod_node = any(
-            _is_classmethod_decorator(decorator=decorator) for decorator in method_node.decorator_list
-        )
-        method_pos_params = [*method_node.args.posonlyargs, *method_node.args.args]
-        base_class_receivers: set[str] = set()
+        base_class_receivers: set[str] = set(class_receiver_params_by_method_id[id(method_node)])
         if class_node.name not in method_local_bound_names:
             base_class_receivers.add(class_node.name)
-        if is_classmethod_node and method_pos_params:
-            base_class_receivers.add(method_pos_params[0].arg)
         class_receiver_names = _collect_local_class_object_aliases(
             method_node=method_node,
             base_class_receivers=base_class_receivers,
@@ -22099,7 +22770,7 @@ def _analyze_intra_class_call_graph(
         )
         instance_receiver_names = _collect_local_instance_receiver_aliases(
             method_node=method_node,
-            base_instance_receivers=receiver_params_by_method_id[id(method_node)] - base_class_receivers,
+            base_instance_receivers=set(instance_receiver_params_by_method_id[id(method_node)]),
             class_receivers=class_receiver_names,
             current_receivers=receiver_names,
         )
@@ -22161,6 +22832,9 @@ def _analyze_intra_class_call_graph(
                     full_mro_has_unresolved_base=has_unresolved_base,
                     class_visible_bindings=class_visible_bindings,
                     final_module_classes=final_module_classes,
+                    caller_class_receivers=class_receiver_names,
+                    caller_instance_receivers=instance_receiver_names,
+                    resolution_memo=base_resolution_memo,
                 )
                 if resolved_base_members is None:
                     callees.update(declared_members)
@@ -22191,27 +22865,27 @@ def _analyze_intra_class_call_graph(
                         class_receivers=class_receiver_names,
                         current_receivers=receiver_names,
                     )
-                    dispatch_modes: tuple[bool, ...] = (
-                        (False, True) if may_be_instance and may_be_class else (True,) if may_be_class else (False,)
+                    inherited_members = _resolve_base_super_call_members(
+                        class_node=class_node,
+                        super_call=child,
+                        caller_receivers=receiver_names,
+                        declared_members=declared_members,
+                        search_bases=resolved_bases,
+                        has_unresolved_base=has_unresolved_base,
+                        module_classes=module_classes,
+                        full_mro=full_mro,
+                        full_mro_has_unresolved_base=has_unresolved_base,
+                        class_visible_bindings=class_visible_bindings,
+                        final_module_classes=final_module_classes,
+                        is_unbound_class_call=may_be_class and not may_be_instance,
+                        allow_both_dispatch_modes=may_be_instance and may_be_class,
+                        caller_class_receivers=class_receiver_names,
+                        caller_instance_receivers=instance_receiver_names,
+                        resolution_memo=base_resolution_memo,
                     )
-                    for unbound_mode in dispatch_modes:
-                        inherited_members = _resolve_base_super_call_members(
-                            class_node=class_node,
-                            super_call=child,
-                            caller_receivers=receiver_names,
-                            declared_members=declared_members,
-                            search_bases=resolved_bases,
-                            has_unresolved_base=has_unresolved_base,
-                            module_classes=module_classes,
-                            full_mro=full_mro,
-                            full_mro_has_unresolved_base=has_unresolved_base,
-                            class_visible_bindings=class_visible_bindings,
-                            final_module_classes=final_module_classes,
-                            is_unbound_class_call=unbound_mode,
-                        )
-                        if inherited_members is None:
-                            callees.update(declared_members)
-                            break
+                    if inherited_members is None:
+                        callees.update(declared_members)
+                    else:
                         callees.update(inherited_members)
             elif (
                 isinstance(child, ast.Call)
@@ -22258,6 +22932,9 @@ def _analyze_intra_class_call_graph(
                             class_visible_bindings=class_visible_bindings,
                             final_module_classes=final_module_classes,
                             is_unbound_class_call=True,
+                            caller_class_receivers=class_receiver_names,
+                            caller_instance_receivers=instance_receiver_names,
+                            resolution_memo=base_resolution_memo,
                         )
                         if explicit_base_members is None:
                             callees.update(declared_members)
@@ -22298,6 +22975,7 @@ def _analyze_intra_class_call_graph(
                     full_mro_has_unresolved_base=has_unresolved_base,
                     class_visible_bindings=class_visible_bindings,
                     final_module_classes=final_module_classes,
+                    resolution_memo=base_resolution_memo,
                 )
                 if resolved_attr_members is None:
                     callees.update(declared_members)
@@ -22323,6 +23001,7 @@ def _analyze_intra_class_call_graph(
                     full_mro_has_unresolved_base=has_unresolved_base,
                     class_visible_bindings=class_visible_bindings,
                     final_module_classes=final_module_classes,
+                    resolution_memo=base_resolution_memo,
                 )
                 if resolved_inherited_attr_members is None:
                     callees.update(declared_members)
@@ -22351,6 +23030,9 @@ def _analyze_intra_class_call_graph(
                     has_exact_assigned_value=id(child) in assigned_value_by_target_id,
                     class_visible_bindings=class_visible_bindings,
                     final_module_classes=final_module_classes,
+                    caller_class_receivers=class_receiver_names,
+                    caller_instance_receivers=instance_receiver_names,
+                    resolution_memo=base_resolution_memo,
                 )
                 if resolved_inherited_write_members is None:
                     callees.update(declared_members)
@@ -22571,10 +23253,12 @@ class MarkerTestAnalyzer:
         self.marked_tests: dict[str, MarkedTest] = {}
         self.conftest_files: list[Path] = []
         self.conftest_plugin_map: dict[Path, set[Path]] = {}
+        self.conftest_plugin_order: dict[Path, list[Path]] = {}  # conftest -> ordered plugin paths
         self.conftest_unresolved_plugins: dict[Path, set[str]] = {}
         self.plugin_files: set[Path] = set()
         self.fixtures: dict[str, Fixture] = {}  # name -> Fixture
         self.fixtures_by_path: dict[Path, dict[str, Fixture]] = {}  # provider path -> (name -> Fixture)
+        self.class_fixtures_by_path: dict[Path, dict[str, dict[str, Fixture]]] = {}  # file -> {class: {name: Fixture}}
         self.autouse_fixtures_by_file: dict[Path, set[str]] = {}
         self.conftest_symbol_imports: dict[Path, dict[Path, set[str]]] = {}
         # conftest_path -> {imported_file_path -> {symbol_names}}
@@ -23149,9 +23833,15 @@ class MarkerTestAnalyzer:
         # (keeping self.fixtures focused on conftest/plugin fixtures for compatibility).
         for unique_test_file in {mt.file_path for mt in self.marked_tests.values()}:
             if unique_test_file not in self.fixtures_by_path and unique_test_file.is_file():
-                test_file_fixtures = _extract_file_fixtures(file_path=unique_test_file)
+                test_class_fixtures: dict[str, dict[str, Fixture]] = {}
+                test_file_fixtures = _extract_file_fixtures(
+                    file_path=unique_test_file,
+                    class_fixtures_out=test_class_fixtures,
+                )
                 if test_file_fixtures:
                     self.fixtures_by_path[unique_test_file] = test_file_fixtures
+                if test_class_fixtures:
+                    self.class_fixtures_by_path[unique_test_file] = test_class_fixtures
 
         logger.info(msg="Dependency analysis complete")
 
@@ -23181,17 +23871,21 @@ class MarkerTestAnalyzer:
                 self.conftest_files.append(resolved_conftest)
 
         self.conftest_plugin_map = {}
+        self.conftest_plugin_order = {}
         self.conftest_unresolved_plugins = {}
         self.plugin_files = set()
         for resolved_conftest in self.conftest_files:
             unresolved_modules: set[str] = set()
+            ordered_plugins: list[Path] = []
             plugin_paths = _discover_static_pytest_plugin_paths(
                 conftest_path=resolved_conftest,
                 repo_root=resolved_root,
                 unresolved_modules_out=unresolved_modules,
+                ordered_paths_out=ordered_plugins,
             )
             if plugin_paths:
                 self.conftest_plugin_map[resolved_conftest] = plugin_paths
+                self.conftest_plugin_order[resolved_conftest] = ordered_plugins
                 self.plugin_files.update(plugin_paths)
             if unresolved_modules:
                 self.conftest_unresolved_plugins[resolved_conftest] = unresolved_modules
@@ -23728,6 +24422,8 @@ class MarkerTestAnalyzer:
                         depth3_path_cache=depth3_path_cache,
                         depth3_path_lock=depth3_path_lock,
                         fixtures_by_path=self.fixtures_by_path,
+                        conftest_plugin_order=self.conftest_plugin_order,
+                        class_fixtures_by_path=self.class_fixtures_by_path,
                     ): node_id
                     for node_id, marked_test in self.marked_tests.items()
                 }
