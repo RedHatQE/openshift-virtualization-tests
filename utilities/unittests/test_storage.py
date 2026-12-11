@@ -175,13 +175,15 @@ class TestConstructDatavolumeSourceDictUnsupported:
 class TestDownloadImageToFile:
     @patch("utilities.storage.requests.get")
     def test_successful_download_returns_true(self, mock_get: MagicMock, tmp_path: Path) -> None:
+        dest = str(tmp_path / "image.qcow2")
         mock_resp = MagicMock()
-        mock_resp.iter_content.return_value = []
+        mock_resp.iter_content.return_value = [b"chunk1", b"chunk2"]
         mock_get.return_value.__enter__.return_value = mock_resp
 
-        assert (
-            download_image_to_file(url="http://example.com/image.qcow2", dest=str(tmp_path / "image.qcow2")) is True
-        ), "download_image_to_file should return True on success"
+        assert download_image_to_file(url="http://example.com/image.qcow2", dest=dest) is True, (
+            "download_image_to_file should return True on success"
+        )
+        assert open(dest, "rb").read() == b"chunk1chunk2", "file should contain concatenated response chunks"
 
     @patch("utilities.storage.requests.get")
     def test_http_error_propagates(self, mock_get: MagicMock) -> None:
