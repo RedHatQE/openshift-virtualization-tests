@@ -173,7 +173,9 @@ class TestDownloadImageToFile:
         mock_resp.iter_content.return_value = []
         mock_get.return_value.__enter__.return_value = mock_resp
 
-        assert download_image_to_file(url="http://example.com/image.qcow2", dest=str(tmp_path / "image.qcow2")) is True
+        assert (
+            download_image_to_file(url="http://example.com/image.qcow2", dest=str(tmp_path / "image.qcow2")) is True
+        ), "download_image_to_file should return True on success"
 
     @patch("utilities.storage.requests.get")
     def test_http_error_propagates(self, mock_get):
