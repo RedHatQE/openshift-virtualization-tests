@@ -452,7 +452,7 @@ def download_image_to_file(url: str, dest: str) -> bool:
     Returns:
         True on success.
     """
-    with requests.get(url=url, stream=True) as resp:
+    with requests.get(url=url, stream=True, timeout=(10, 30)) as resp:
         resp.raise_for_status()
         with open(file=dest, mode="wb") as downloaded_image:
             downloaded_image.writelines(resp.iter_content(chunk_size=8192))

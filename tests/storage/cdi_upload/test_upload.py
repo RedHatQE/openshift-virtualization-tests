@@ -170,6 +170,7 @@ def test_successful_concurrent_uploads(
 )
 @pytest.mark.s390x
 def test_print_response_body_on_error_upload(
+    admin_client,
     unprivileged_client,
     namespace,
     download_specified_image,
@@ -194,5 +195,6 @@ def test_print_response_body_on_error_upload(
             token=token,
             data=download_specified_image,
             response_code=400,
+            client=admin_client,
             asynchronous=True,
         )
