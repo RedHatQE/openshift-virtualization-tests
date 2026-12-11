@@ -19,6 +19,7 @@ from tests.storage.hpp.utils import (
     is_hpp_cr_with_pvc_template,
     verify_hpp_cr_deleted_successfully,
     verify_hpp_cr_installed_successfully,
+    wait_for_terminating_hpp_pool_pvcs_deleted,
 )
 from utilities.storage import HppCsiStorageClass, create_vm_from_dv
 
@@ -79,6 +80,7 @@ def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nod
             # so the root cause is not masked.
             LOGGER.error(restore_error)
         else:
+            wait_for_terminating_hpp_pool_pvcs_deleted(hco_namespace=hco_namespace)
             LOGGER.info(f"Recreating the original {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} Custom Resource")
             recreated_hpp_cr.yaml_file = yaml_object
             recreated_hpp_cr.deploy()
