@@ -182,6 +182,30 @@ def delete_hpp_pool_pvcs(hco_namespace):
             )
 
 
+def wait_for_terminating_hpp_pool_pvcs_deleted(hco_namespace: Namespace) -> None:
+    """
+    Wait for HPP pool PVCs that are being deleted to be gone, so an HPP CR is not deployed over them.
+
+    Args:
+        hco_namespace (Namespace): Namespace holding the HPP pool PVCs.
+
+    Raises:
+        TimeoutExpiredError: If a terminating pool PVC is not deleted in time.
+    """
+    for pvc in get_resources_by_name_prefix(
+        prefix=HPP_POOL,
+        namespace=hco_namespace.name,
+        api_resource_name=PersistentVolumeClaim,
+        client=hco_namespace.client,
+    ):
+        pvc_instance = pvc.exists
+        if pvc_instance and pvc_instance.metadata.get("deletionTimestamp") and not pvc.wait_deleted():
+            raise TimeoutExpiredError(
+                f"{HPP_POOL} PVC {pvc.name} in namespace {hco_namespace.name} is still terminating; "
+                "cannot deploy the HPP CR over it"
+            )
+
+
 def delete_hpp_pool_pvs(admin_client: DynamicClient):
     LOGGER.info(f"Delete {HPP_POOL} PVs")
     for pv in PersistentVolume.get(client=admin_client):
