@@ -197,7 +197,16 @@ def internal_http_service(cnv_tests_utilities_namespace, internal_http_deploymen
 @pytest.fixture(scope="session")
 def internal_http_route(cnv_tests_utilities_namespace, internal_http_service, admin_client):
     """Expose the internal HTTP server via an OpenShift Route so the test runner
-    (which runs outside the cluster) can download images from it for upload tests."""
+    (which runs outside the cluster) can download images from it for upload tests.
+
+    Args:
+        cnv_tests_utilities_namespace: Namespace where the internal HTTP server is deployed.
+        internal_http_service: Service exposing the internal HTTP server.
+        admin_client: Kubernetes dynamic client with cluster-admin privileges.
+
+    Yields:
+        Route: The created OpenShift Route. Deleted during teardown.
+    """
     with Route(
         name="internal-http",
         namespace=cnv_tests_utilities_namespace.name,

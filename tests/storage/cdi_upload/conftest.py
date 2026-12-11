@@ -6,7 +6,6 @@ import logging
 import uuid
 
 import pytest
-import requests
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.user_defined_network import Layer2UserDefinedNetwork
 from timeout_sampler import TimeoutSampler
@@ -15,7 +14,13 @@ from libs.net.ip import random_ipv4_address
 from libs.net.udn import create_udn_namespace
 from utilities.constants import Images
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_2MIN
-from utilities.storage import check_upload_virtctl_result, create_dv, get_downloaded_artifact, virtctl_upload_dv
+from utilities.storage import (
+    check_upload_virtctl_result,
+    create_dv,
+    download_image_to_file,
+    get_downloaded_artifact,
+    virtctl_upload_dv,
+)
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_DV_SIZE = Images.Cdi.DEFAULT_DV_SIZE
@@ -24,15 +29,30 @@ LOCAL_PATH = f"/tmp/{Images.Cdi.QCOW2_IMG}"
 
 @pytest.fixture(scope="function")
 def upload_file_path(tmpdir, internal_http_route):
+    """Download the Alpine QCOW2 image from the internal HTTP server to a local temp file.
+
+    Retries the full HTTP GET and file write as one unit until it succeeds or the
+    timeout expires, so transient 503s while the Route backend registers are handled
+    automatically.
+
+    Args:
+        tmpdir: Pytest-managed temporary directory, removed after the test.
+        internal_http_route: OpenShift Route exposing the in-cluster HTTP image server.
+
+    Yields:
+        str: Absolute path to the downloaded QCOW2 file on the execution server.
+    """
     local_name = f"{tmpdir}/{Images.Alpine.QCOW2_IMG_VERSIONED}"
     url = f"http://{internal_http_route.host}/{Images.Alpine.QCOW2_IMG_VERSIONED}"
-    for sample in TimeoutSampler(wait_timeout=TIMEOUT_2MIN, sleep=5, func=requests.head, url=url):
-        if sample.ok:
+    for sample in TimeoutSampler(
+        wait_timeout=TIMEOUT_1MIN,
+        sleep=1,
+        func=download_image_to_file,
+        url=url,
+        dest=local_name,
+    ):
+        if sample:
             break
-    with requests.get(url, stream=True) as resp:
-        resp.raise_for_status()
-        with open(local_name, "wb") as f:
-            f.writelines(resp.iter_content(chunk_size=8192))
     yield local_name
 
 
