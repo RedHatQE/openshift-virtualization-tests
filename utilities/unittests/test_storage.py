@@ -1,11 +1,17 @@
 """Unit tests for utilities/storage.py"""
 
+from __future__ import annotations
+
 import importlib
 import sys
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
+from requests import HTTPError
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Other test modules (test_hco, test_ssp) mock utilities.storage in sys.modules.
 # Clear the mock and reimport the real module to test actual behavior.
@@ -168,7 +174,7 @@ class TestConstructDatavolumeSourceDictUnsupported:
 
 class TestDownloadImageToFile:
     @patch("utilities.storage.requests.get")
-    def test_successful_download_returns_true(self, mock_get, tmp_path):
+    def test_successful_download_returns_true(self, mock_get: MagicMock, tmp_path: Path) -> None:
         mock_resp = MagicMock()
         mock_resp.iter_content.return_value = []
         mock_get.return_value.__enter__.return_value = mock_resp
@@ -178,10 +184,10 @@ class TestDownloadImageToFile:
         ), "download_image_to_file should return True on success"
 
     @patch("utilities.storage.requests.get")
-    def test_http_error_propagates(self, mock_get):
+    def test_http_error_propagates(self, mock_get: MagicMock) -> None:
         mock_resp = MagicMock()
-        mock_resp.raise_for_status.side_effect = requests.HTTPError("503")
+        mock_resp.raise_for_status.side_effect = HTTPError("503")
         mock_get.return_value.__enter__.return_value = mock_resp
 
-        with pytest.raises(requests.HTTPError):
+        with pytest.raises(HTTPError):
             download_image_to_file(url="http://example.com/image.qcow2", dest="/dev/null")
