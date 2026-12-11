@@ -439,6 +439,26 @@ def get_downloaded_artifact(remote_name, local_name):
         raise
 
 
+def download_image_to_file(url: str, dest: str) -> bool:
+    """Download an image from an HTTP URL to a local file.
+
+    Streams the response body and writes it to dest in write-binary mode,
+    replacing any partially downloaded file on each attempt.
+
+    Args:
+        url: HTTP URL of the image to download.
+        dest: Local filesystem path to write the image to.
+
+    Returns:
+        True on success.
+    """
+    with requests.get(url=url, stream=True, timeout=(10, 30)) as resp:
+        resp.raise_for_status()
+        with open(file=dest, mode="wb") as downloaded_image:
+            downloaded_image.writelines(resp.iter_content(chunk_size=8192))
+    return True
+
+
 def get_storage_class_dict_from_matrix(storage_class: str) -> dict:
     storages = py_config["system_storage_class_matrix"]
     matching_storage_classes = [sc for sc in storages if [*sc][0] == storage_class]
