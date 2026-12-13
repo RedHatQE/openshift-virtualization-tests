@@ -518,18 +518,32 @@ EXCLUDED_JUNIT_MARKERS: frozenset[str] = frozenset({
 
 
 def _get_project_markers(pytest_ini_path: pathlib.Path = REPO_PYTEST_INI_PATH) -> frozenset[str]:
-    """Parse project marker names from a pytest INI/cfg or TOML config, excluding EXCLUDED_JUNIT_MARKERS."""
+    """Parse project marker names from a pytest config, excluding EXCLUDED_JUNIT_MARKERS.
+
+    Follows pytest's config-format dispatch: `[tool:pytest]` for `.cfg`, `[pytest]` for other INI files,
+    `[pytest]` for `pytest.toml`/`.pytest.toml`, `[tool.pytest]`/`[tool.pytest.ini_options]` for `pyproject.toml`,
+    and `[tool.pytest]`/`[tool.pytest.ini_options]` falling back to `[pytest]` for other `.toml` files.
+    """
     if pytest_ini_path.suffix == ".toml":
         data = loads(pytest_ini_path.read_text(encoding="utf-8"))
-        pytest_section = data.get("pytest") or data.get("tool", {}).get("pytest", {})
-        ini_options = pytest_section.get("ini_options", {})
-        raw_markers = pytest_section.get("markers") or ini_options.get("markers", [])
+        if pytest_ini_path.name in {"pytest.toml", ".pytest.toml"}:
+            raw_markers = data.get("pytest", {}).get("markers", [])
+        else:
+            tool_pytest = data.get("tool", {}).get("pytest", {})
+            if tool_pytest or pytest_ini_path.name == "pyproject.toml":
+                raw_markers = (
+                    tool_pytest["markers"]
+                    if "markers" in tool_pytest
+                    else tool_pytest.get("ini_options", {}).get("markers", [])
+                )
+            else:
+                raw_markers = data.get("pytest", {}).get("markers", [])
         marker_lines = raw_markers.splitlines() if isinstance(raw_markers, str) else raw_markers
     else:
         parser = ConfigParser(interpolation=None)
         with pytest_ini_path.open(encoding="utf-8") as ini_file:
             parser.read_file(f=ini_file)
-        section = "pytest" if parser.has_section(section="pytest") else "tool:pytest"
+        section = "tool:pytest" if pytest_ini_path.suffix == ".cfg" else "pytest"
         marker_lines = parser.get(section=section, option="markers", fallback="").splitlines()
 
     marker_names: set[str] = set()
