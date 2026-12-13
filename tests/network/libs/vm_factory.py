@@ -5,7 +5,7 @@ from kubernetes.dynamic import DynamicClient
 from libs.net.udn import udn_primary_network
 from libs.vm.affinity import new_pod_anti_affinity
 from libs.vm.factory import base_vmspec, fedora_vm
-from libs.vm.spec import Affinity
+from libs.vm.spec import CPU, Affinity
 from libs.vm.vm import BaseVirtualMachine
 
 
@@ -18,6 +18,7 @@ def udn_vm(
     anti_affinity_namespaces: list[str] | None = None,
     affinity: Affinity | None = None,
     architecture: str | None = None,
+    cpu_model: str | None = None,
 ) -> BaseVirtualMachine:
     """Create a Fedora VM connected to a primary UDN using the specified binding.
 
@@ -30,6 +31,7 @@ def udn_vm(
         anti_affinity_namespaces: Optional namespaces to scope the pod anti-affinity rule.
         affinity: Optional explicit affinity rules. When set, takes precedence over auto-generated anti-affinity from template_labels.
         architecture: Optional specific desired architecture of the target VM image.
+        cpu_model: Optional CPU model common to all nodes; set for VMs destined for live migration.
 
     Returns:
         Configured BaseVirtualMachine object (not yet started).
@@ -49,5 +51,8 @@ def udn_vm(
             # Use the first label key and first value as the anti-affinity label to use:
             label, *_ = template_labels.items()
             spec.template.spec.affinity = new_pod_anti_affinity(label=label, namespaces=anti_affinity_namespaces)
+
+    if cpu_model is not None:
+        spec.template.spec.domain.cpu = CPU(cores=1, model=cpu_model)
 
     return fedora_vm(namespace=namespace_name, name=name, client=client, spec=spec)

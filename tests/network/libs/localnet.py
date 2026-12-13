@@ -12,7 +12,7 @@ from libs.net import nodenetworkconfigurationpolicy as libnncp
 from libs.net.cluster import ipv4_supported_cluster, ipv6_supported_cluster
 from libs.vm.affinity import new_pod_anti_affinity
 from libs.vm.factory import base_vmspec, fedora_vm
-from libs.vm.spec import Affinity, CloudInitNoCloud, Devices, Interface, Metadata, Multus, Network
+from libs.vm.spec import CPU, Affinity, CloudInitNoCloud, Devices, Interface, Metadata, Multus, Network
 from libs.vm.vm import BaseVirtualMachine, add_volume_disk, cloudinitdisk_storage
 from tests.network.libs import cloudinit
 from tests.network.libs import cluster_user_defined_network as libcudn
@@ -97,6 +97,7 @@ def localnet_vm(
     affinity: Affinity | None = None,
     vm_labels: dict[str, str] | None = None,
     hostname: str | None = None,
+    cpu_model: str | None = None,
 ) -> BaseVirtualMachine:
     """
     Create a Fedora-based Virtual Machine connected to localnet network(s).
@@ -120,6 +121,7 @@ def localnet_vm(
             These labels are set on the VMI pod and can be used for affinity/anti-affinity matching.
             If None, no additional labels are applied beyond LOCALNET_TEST_LABEL.
         hostname: Optional hostname to set on the VMI spec (spec.template.spec.hostname).
+        cpu_model: Optional CPU model common to all nodes; set for VMs destined for live migration.
 
     Returns:
         BaseVirtualMachine: The configured VM object ready for creation.
@@ -145,6 +147,9 @@ def localnet_vm(
 
     if hostname is not None:
         vmi_spec.hostname = hostname
+
+    if cpu_model is not None:
+        vmi_spec.domain.cpu = CPU(cores=1, model=cpu_model)
 
     return fedora_vm(namespace=namespace, name=name, client=client, spec=spec)
 

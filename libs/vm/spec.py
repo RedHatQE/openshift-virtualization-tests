@@ -53,6 +53,7 @@ class Domain:
 @dataclass
 class CPU:
     cores: int
+    model: str | None = None
 
 
 @dataclass

@@ -35,6 +35,7 @@ def localnet_server_vm(
     namespace_localnet_1: Namespace,
     cudn_localnet: libcudn.ClusterUserDefinedNetwork,
     nncp_localnet: libnncp.NodeNetworkConfigurationPolicy,
+    cpu_for_migration: str | None,
 ) -> Generator[BaseVirtualMachine]:
     addresses = random_cidr_addresses_by_family(net_seed=0, host_address=_SERVER_HOST_ADDRESS)
     with localnet_vm(
@@ -55,6 +56,7 @@ def localnet_server_vm(
             )
         ),
         affinity=new_node_affinity(key=RHCOS9_WORKER_LABEL, exists=True),
+        cpu_model=cpu_for_migration,
     ) as vm:
         yield vm
 
@@ -65,6 +67,7 @@ def localnet_client_vm(
     namespace_localnet_1: Namespace,
     cudn_localnet: libcudn.ClusterUserDefinedNetwork,
     nncp_localnet: libnncp.NodeNetworkConfigurationPolicy,
+    cpu_for_migration: str | None,
 ) -> Generator[BaseVirtualMachine]:
     addresses = random_cidr_addresses_by_family(net_seed=0, host_address=_CLIENT_HOST_ADDRESS)
     with localnet_vm(
@@ -85,6 +88,7 @@ def localnet_client_vm(
             )
         ),
         affinity=new_node_affinity(key=RHCOS9_WORKER_LABEL, exists=True),
+        cpu_model=cpu_for_migration,
     ) as vm:
         yield vm
 
