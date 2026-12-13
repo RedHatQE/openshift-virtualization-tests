@@ -20,7 +20,6 @@ def test_tcp_connectivity_via_cluster_ip_service(
 ):
     """
     Jira: https://redhat.atlassian.net/browse/CNV-89418 # <skip-jira-utils-check>
-    Jira: https://redhat.atlassian.net/browse/CNV-8432 # <skip-jira-utils-check>
     Polarion: CNV-16277
 
     Preconditions:
