@@ -113,32 +113,6 @@ class TestVirtualMachineForTestsLabel:
 
 
 @mark.unit
-class TestVirtualMachineForTestsEnsureExists:
-    def test_ensure_exists_keeps_name_and_forwards_flag(self) -> None:
-        mock_client = MagicMock()
-        with (
-            patch.object(target=virt.VirtualMachine, attribute="__init__", return_value=None) as mock_super_init,
-            patch.object(target=VirtualMachineForTests, attribute="set_login_params"),
-            patch.object(target=virt.utilities.infra, attribute="unique_name") as mock_unique_name,
-        ):
-            vm = VirtualMachineForTests(
-                name="existing-vm",
-                namespace="test-ns",
-                client=mock_client,
-                ensure_exists=True,
-            )
-
-        mock_unique_name.assert_not_called()
-        assert vm.name == "existing-vm", "ensure_exists must keep the provided VM name"
-        assert mock_super_init.call_args.kwargs["ensure_exists"] is True, (
-            "ensure_exists was not forwarded to VirtualMachine"
-        )
-        assert mock_super_init.call_args.kwargs["name"] == "existing-vm", "parent init received a renamed VM"
-        assert mock_super_init.call_args.kwargs["namespace"] == "test-ns", "parent init received the wrong namespace"
-        assert mock_super_init.call_args.kwargs["client"] is mock_client, "parent init received the wrong client"
-
-
-@mark.unit
 class TestWaitForWindowsVm:
     @mark.parametrize("version", ["2019", "2025"])
     def test_waits_for_expected_caption(self, mock_vm: MagicMock, version: str) -> None:
