@@ -15,7 +15,7 @@ def invalid_network_names():
 @pytest.mark.s390x
 def test_vm_with_illegal_network_name(namespace, unprivileged_client, invalid_network_names):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-8618 # <skip-jira-utils-check>
     Polarion: CNV-8304
     """
     vm_name = "unsupported-network-name-vm"
