@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ast
+from ast import parse
 from collections.abc import Mapping
 from json import dumps
 from typing import TYPE_CHECKING
@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 from pyhelper_utils.shell import run_command
 
 if TYPE_CHECKING:
+    from ast import ClassDef
     from collections.abc import Callable, Iterator
     from pathlib import Path
     from typing import Any
@@ -318,7 +319,7 @@ def measure_alias_propagation_reads(
         Tuple of ``(static_names, adjacency_reads)`` returned by ``static_names_fn``
         and recorded by ``CountingEdgeMap``.
     """
-    tree = ast.parse(source=source)
+    tree = parse(source=source)
     adjacency_reads_counter = [0]
 
     def instrumented_propagate(
@@ -346,7 +347,7 @@ def capture_class_visible_bindings(
     source: str,
     build_symbol_map_fn: Callable[..., Any],
     analyze_call_graph_fn: Callable[..., tuple[dict[str, set[str]], bool]],
-) -> tuple[Any, dict[int, dict[str, ast.ClassDef]] | None]:
+) -> tuple[Any, dict[int, dict[str, ClassDef]] | None]:
     """Build a symbol map while capturing ``class_visible_bindings`` snapshots.
 
     Args:
@@ -358,13 +359,13 @@ def capture_class_visible_bindings(
         Tuple of ``(symbol_map, captured_bindings)`` where ``captured_bindings`` is the
         last ``class_visible_bindings`` mapping passed to ``analyze_call_graph_fn``.
     """
-    captured_bindings: dict[int, dict[str, ast.ClassDef]] | None = None
+    captured_bindings: dict[int, dict[str, ClassDef]] | None = None
 
     def capture_wrapper(
-        class_node: ast.ClassDef,
-        module_classes: dict[str, ast.ClassDef] | None = None,
-        class_visible_bindings: dict[int, dict[str, ast.ClassDef]] | None = None,
-        final_module_classes: dict[str, ast.ClassDef] | None = None,
+        class_node: ClassDef,
+        module_classes: dict[str, ClassDef] | None = None,
+        class_visible_bindings: dict[int, dict[str, ClassDef]] | None = None,
+        final_module_classes: dict[str, ClassDef] | None = None,
     ) -> tuple[dict[str, set[str]], bool]:
         nonlocal captured_bindings
         captured_bindings = class_visible_bindings
