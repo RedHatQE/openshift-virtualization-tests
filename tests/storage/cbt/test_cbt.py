@@ -2,7 +2,8 @@
 CBT (Changed Block Tracking) backup validation.
 
 The push-mode full backup test checks the boot volume and restored guest data.
-The other tests check backup success only.
+Pull-mode integrity is deferred. The other tests check that the backup completes
+or the export becomes ready.
 
 STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -100,6 +101,9 @@ class TestFullBackup:
         Polarion: CNV-15996
 
         Test that a full backup in pull mode becomes ready for export.
+
+        Pulling the export and validating backup integrity is deferred:
+        https://redhat.atlassian.net/browse/CNV-61552 # <skip-jira-utils-check>
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
