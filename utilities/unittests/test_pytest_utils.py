@@ -898,30 +898,15 @@ class TestMarkMultiNicTests:
     """Test cases for mark_multi_nic_tests function."""
 
     def test_adds_multi_nic_marker_when_fixture_present(self):
-        """Unmarked items requesting nodes_available_nics receive the multi_nic marker."""
+        """Items requesting nodes_available_nics receive the multi_nic marker."""
         item = MagicMock()
         item.fixturenames = ["some_fixture", "nodes_available_nics"]
-        item.get_closest_marker.return_value = None
         items = [item]
 
         result = mark_multi_nic_tests(items=items)
 
         assert result is items, "Expected mark_multi_nic_tests to return the original items list"
-        item.get_closest_marker.assert_called_once_with(name="multi_nic")
         item.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
-
-    def test_skips_duplicate_marker_when_already_marked(self):
-        """Items already marked with multi_nic do not receive a duplicate marker."""
-        item = MagicMock()
-        item.fixturenames = ["nodes_available_nics"]
-        item.get_closest_marker.return_value = pytest.mark.multi_nic.mark
-        items = [item]
-
-        result = mark_multi_nic_tests(items=items)
-
-        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
-        item.get_closest_marker.assert_called_once_with(name="multi_nic")
-        item.add_marker.assert_not_called()
 
     def test_no_marker_when_fixture_absent(self):
         """Items without nodes_available_nics in fixturenames are not marked."""
@@ -932,40 +917,32 @@ class TestMarkMultiNicTests:
         result = mark_multi_nic_tests(items=items)
 
         assert result is items, "Expected mark_multi_nic_tests to return the original items list"
-        item.get_closest_marker.assert_not_called()
         item.add_marker.assert_not_called()
 
     def test_item_missing_fixturenames_unchanged(self):
         """Items without a fixturenames attribute are handled cleanly and not marked."""
-        item = MagicMock(spec=["add_marker", "get_closest_marker"])
+        item = MagicMock(spec=["add_marker"])
         items = [item]
 
         result = mark_multi_nic_tests(items=items)
 
         assert result is items, "Expected mark_multi_nic_tests to return the original items list"
-        item.get_closest_marker.assert_not_called()
         item.add_marker.assert_not_called()
 
-    def test_marks_only_unmarked_multi_nic_items_in_mixed_list(self):
-        """Only unmarked items depending on nodes_available_nics receive the multi_nic marker."""
-        item_unmarked_multi_nic = MagicMock()
-        item_unmarked_multi_nic.fixturenames = ["some_fixture", "nodes_available_nics"]
-        item_unmarked_multi_nic.get_closest_marker.return_value = None
-
-        item_already_marked = MagicMock()
-        item_already_marked.fixturenames = ["nodes_available_nics"]
-        item_already_marked.get_closest_marker.return_value = pytest.mark.multi_nic.mark
+    def test_marks_only_multi_nic_items_in_mixed_list(self):
+        """Only items depending on nodes_available_nics receive the multi_nic marker."""
+        item_multi_nic = MagicMock()
+        item_multi_nic.fixturenames = ["some_fixture", "nodes_available_nics"]
 
         item_single_nic = MagicMock()
         item_single_nic.fixturenames = ["other_fixture"]
 
-        items = [item_unmarked_multi_nic, item_already_marked, item_single_nic]
+        items = [item_multi_nic, item_single_nic]
 
         result = mark_multi_nic_tests(items=items)
 
         assert result is items, "Expected mark_multi_nic_tests to return the original items list"
-        item_unmarked_multi_nic.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
-        item_already_marked.add_marker.assert_not_called()
+        item_multi_nic.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
         item_single_nic.add_marker.assert_not_called()
 
     def test_empty_items_list_returns_empty_list(self):
@@ -978,7 +955,7 @@ class TestMarkMultiNicTests:
         assert result is items, "Expected mark_multi_nic_tests to return the original items list"
 
     def test_secondary_nic_fixtures_depend_on_nodes_available_nics(self):
-        """Secondary-NIC fixtures must depend on nodes_available_nics so mark_multi_nic_tests stays wired."""
+        """Secondary-NIC fixtures must chain through nodes_available_nics to nmstate_dependent_placeholder."""
         node_nics_path = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "network" / "node_nics.py"
         module_tree = parse(source=node_nics_path.read_text(encoding="utf-8"), filename=str(node_nics_path))
 
@@ -1006,6 +983,16 @@ class TestMarkMultiNicTests:
         assert "nodes_available_nics" in fixture_params, (
             f"Expected 'nodes_available_nics' fixture in {node_nics_path}; "
             "mark_multi_nic_tests relies on this fixture name"
+        )
+        assert "nodes_active_nics" in fixture_params["nodes_available_nics"], (
+            f"Expected 'nodes_available_nics' in {node_nics_path} to depend on 'nodes_active_nics'"
+        )
+        assert "nodes_active_nics" in fixture_params, (
+            f"Expected 'nodes_active_nics' fixture to be defined in {node_nics_path}"
+        )
+        assert "nmstate_dependent_placeholder" in fixture_params["nodes_active_nics"], (
+            f"Expected 'nodes_active_nics' in {node_nics_path} to depend on 'nmstate_dependent_placeholder' "
+            "so every multi_nic test also receives the nmstate marker"
         )
         for dependent_fixture in ("hosts_common_available_ports", "worker_nodes_ipv4_false_secondary_nics"):
             assert dependent_fixture in fixture_params, (

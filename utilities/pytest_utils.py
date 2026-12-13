@@ -698,9 +698,7 @@ def mark_multi_nic_tests(items: list[pytest.Item]) -> list[pytest.Item]:
         List of collected test items.
     """
     for item in items:
-        if "nodes_available_nics" in getattr(item, "fixturenames", []) and not item.get_closest_marker(
-            name="multi_nic"
-        ):
+        if "nodes_available_nics" in getattr(item, "fixturenames", []):
             item.add_marker(marker=pytest.mark.multi_nic)
 
     return items

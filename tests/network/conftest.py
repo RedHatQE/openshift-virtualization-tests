@@ -264,7 +264,7 @@ def network_sanity(
                 LOGGER.info(f"Validated network lane is running against an {family} supported cluster")
 
     def _verify_nmstate_running_pods(_admin_client, namespace) -> bool:
-        if any(test.get_closest_marker("nmstate") or test.get_closest_marker("multi_nic") for test in collected_tests):
+        if any(test.get_closest_marker("nmstate") for test in collected_tests):
             LOGGER.info("Verifying if the cluster supports running K-NMState dependent tests")
             if not namespace:
                 failure_msgs.append(f"Knmstate namespace '{NamespacesNames.OPENSHIFT_NMSTATE}' does not exist.")
