@@ -47,9 +47,8 @@ def test_windows_vms_see_shared_iscsi_luns(
         3. Check the host multipath maps and the Windows disk inventory for both LUNs on each VM.
 
     Expected:
-        - Each LUN has the same WWID on all workers and at least two healthy iSCSI paths per worker.
-        - All three guests report matching disk identities and the expected capacities.
-        - The VMs are deleted before the shared PVCs.
+        - All three Windows VMs see both shared LUNs with matching disk identities and the expected capacities.
+          Each LUN has the same WWID across workers and at least two healthy iSCSI paths on each worker.
 
     Markers:
         - tier3: Requires three workers with access to a Trident iSCSI multipath backend.
