@@ -400,11 +400,10 @@ class VirtualMachineForTests(VirtualMachine):
             exclude_from_descheduler (bool, optional): if True, exclude the VM from the descheduler.
                 Non-migratable VMs (eviction_strategy "None" or "LiveMigrateIfPossible") are always
                 excluded. Defaults to False.
-            ensure_exists (bool, optional): If True, bind to an existing VM (raises if missing). Skips unique-name
-                generation so `name` is used as-is. Create-oriented params are unused in this mode.
+            ensure_exists (bool, optional): If True, use an existing VM by name and raise if it is missing.
+                Unique-name generation is disabled.
         """
         # Sets VM unique name - replaces "." with "-" in the name to handle valid values.
-        # Existing VMs must keep their cluster name; unique-name generation would miss them.
         if ensure_exists:
             generate_unique_name = False
 
