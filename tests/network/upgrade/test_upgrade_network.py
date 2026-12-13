@@ -41,7 +41,7 @@ class TestUpgradeNetwork:
     )
     def test_vm_have_2_interfaces_before_upgrade(self, running_vm_with_bridge):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-264 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-2988
         """
         assert len(running_vm_with_bridge.vmi.interfaces) == 2
@@ -57,7 +57,7 @@ class TestUpgradeNetwork:
         bridge_on_one_node,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-738 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-2750
         """
         iface = lookup_iface_status(vm=running_vm_upgrade_b, iface_name=upgrade_bridge_marker_nad.name)
@@ -73,7 +73,7 @@ class TestUpgradeNetwork:
         namespace_with_disabled_kmp,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-738 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-5944
         """
         assert_label_in_namespace(
@@ -92,7 +92,7 @@ class TestUpgradeNetwork:
         upgrade_bridge_marker_nad,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-738 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-2745
         """
         for vm in (running_vm_upgrade_a, running_vm_upgrade_b):
@@ -139,7 +139,7 @@ class TestUpgradeNetwork:
     )
     def test_vm_have_2_interfaces_after_upgrade(self, running_vm_with_bridge):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-264 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-2989
         """
         assert len(running_vm_with_bridge.vmi.interfaces) == 2
@@ -161,7 +161,7 @@ class TestUpgradeNetwork:
         bridge_on_one_node,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-738 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-2748
         """
         iface = lookup_iface_status(vm=running_vm_upgrade_b, iface_name=upgrade_bridge_marker_nad.name)
@@ -185,7 +185,7 @@ class TestUpgradeNetwork:
         upgrade_bridge_marker_nad,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-738 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-2746
         """
         for vm in (running_vm_upgrade_a, running_vm_upgrade_b):
@@ -207,7 +207,7 @@ class TestUpgradeNetwork:
         namespace_with_disabled_kmp,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/KNIP-738 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-1082 # <skip-jira-utils-check>
         Polarion: CNV-5945
         """
         assert_label_in_namespace(
