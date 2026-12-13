@@ -1206,26 +1206,24 @@ class VirtualMachineForTests(VirtualMachine):
         _login_params = self.login_params
 
         if not (self.username and self.password):
-            # Prefer cloud-init credentials on existing VMs so ensure_exists handles can omit
-            # username/password (and still work when os_flavor is the class default).
-            # Do not modify defaults for OS like Windows where the password is already in the image.
-            if self.exists and not any(flavor in self.os_flavor for flavor in FLAVORS_EXCLUDED_FROM_CLOUD_INIT):
-                self.username, self.password = username_password_from_cloud_init(
-                    vm_volumes=self.instance.spec.template.spec.volumes
-                )
-                if self.username and self.password:
-                    return
-                LOGGER.warning("Could not find credentials in cloud-init")
-
             if _login_params:
                 self.username = _login_params.get("username")
                 self.password = _login_params.get("password")
                 return
 
-            if not self.exists and not any(flavor in self.os_flavor for flavor in FLAVORS_EXCLUDED_FROM_CLOUD_INIT):
-                LOGGER.info("Setting random username and password")
-                self.username = secrets.token_urlsafe(nbytes=12)
-                self.password = secrets.token_urlsafe(nbytes=12)
+            # Do not modify the defaults to OS like Windows where the password is already defined in the image
+            if not any(flavor in self.os_flavor for flavor in FLAVORS_EXCLUDED_FROM_CLOUD_INIT):
+                if self.exists:
+                    self.username, self.password = username_password_from_cloud_init(
+                        vm_volumes=self.instance.spec.template.spec.volumes
+                    )
+                    if not self.username or not self.password:
+                        LOGGER.warning("Could not find credentials in cloud-init")
+
+                else:
+                    LOGGER.info("Setting random username and password")
+                    self.username = secrets.token_urlsafe(nbytes=12)
+                    self.password = secrets.token_urlsafe(nbytes=12)
 
     @property
     def ssh_exec(self):
