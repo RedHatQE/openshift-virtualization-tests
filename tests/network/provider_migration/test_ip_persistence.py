@@ -65,7 +65,7 @@ def test_connectivity_over_inner_migration_between_imported_and_local_vms(
     admin_client, imported_cudn_vm, local_cudn_vm
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-59392 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
     Polarion: CNV-12579
     """
     with client_server_active_connection(
