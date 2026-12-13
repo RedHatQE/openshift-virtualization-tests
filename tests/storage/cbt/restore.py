@@ -10,12 +10,12 @@ The caller deletes the source VM before restore so that name can be reused.
 
 from __future__ import annotations
 
-import json
-import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
+from json import JSONDecodeError, loads
+from logging import getLogger
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from kubernetes.dynamic.exceptions import NotFoundError
 from ocp_resources.datavolume import DataVolume
@@ -50,11 +50,12 @@ from utilities.virt import VirtualMachineForTests, running_vm
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from typing import Any
 
     from kubernetes.dynamic import DynamicClient
     from ocp_resources.virtual_machine_backup import VirtualMachineBackup
 
-LOGGER = logging.getLogger(__name__)
+LOGGER = getLogger(name=__name__)
 
 
 class CbtRestoreError(Exception):
@@ -601,8 +602,8 @@ def _qcow2_virtual_size_bytes(pod: Pod, qcow2_file: str, backup_pvc_name: str) -
         failure=f"qemu-img info failed for {qcow2_file} on backup PVC {pod.namespace}/{backup_pvc_name}",
     )
     try:
-        return int(json.loads(output)["virtual-size"])
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as parse_error:
+        return int(loads(output)["virtual-size"])
+    except (JSONDecodeError, KeyError, TypeError, ValueError) as parse_error:
         raise CbtRestoreError(
             f"Could not read virtual-size from qemu-img info for {qcow2_file}: {output}"
         ) from parse_error
