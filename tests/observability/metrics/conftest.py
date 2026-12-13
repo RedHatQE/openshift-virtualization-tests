@@ -93,7 +93,7 @@ from utilities.virt import (
     get_data_volume_template_dict_with_default_storage_class,
     get_or_create_golden_image_data_source,
     running_vm,
-    vm_instance_from_template,
+    windows_vm_from_golden_image,
 )
 from utilities.vnc_utils import VNCConnection
 
@@ -317,20 +317,16 @@ def windows_vm_without_panic_device(
     Yields:
         VirtualMachineForTests: the running virtual machine.
     """
-    data_volume_template = get_data_volume_template_dict_with_default_storage_class(
-        data_source=windows_golden_image_data_source
-    )
-    with vm_instance_from_template(
-        request={
-            "vm_name": "vm-without-panic-device-windows",
-            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
-            "ssh": False,
-        },
+    yield from windows_vm_from_golden_image(
         unprivileged_client=unprivileged_client,
         namespace=namespace,
-        data_volume_template=data_volume_template,
-    ) as vm:
-        yield vm
+        data_volume_template=get_data_volume_template_dict_with_default_storage_class(
+            data_source=windows_golden_image_data_source
+        ),
+        vm_name="vm-without-panic-device-windows",
+        template_labels=py_config["latest_windows_os_dict"]["template_labels"],
+        ssh=False,
+    )
 
 
 @pytest.fixture(scope="class")
@@ -342,23 +338,17 @@ def windows_vm_with_panic_device_metrics_test(
     Yields:
         VirtualMachineForTests: the running virtual machine.
     """
-    data_volume_template = get_data_volume_template_dict_with_default_storage_class(
-        data_source=windows_golden_image_data_source
-    )
-    with vm_instance_from_template(
-        request={
-            "vm_name": "vm-with-panic-device-windows",
-            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
-            "ssh": False,
-            "vm_dict": {
-                "spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}
-            },
-        },
+    yield from windows_vm_from_golden_image(
         unprivileged_client=unprivileged_client,
         namespace=namespace,
-        data_volume_template=data_volume_template,
-    ) as vm:
-        yield vm
+        data_volume_template=get_data_volume_template_dict_with_default_storage_class(
+            data_source=windows_golden_image_data_source
+        ),
+        vm_name="vm-with-panic-device-windows",
+        template_labels=py_config["latest_windows_os_dict"]["template_labels"],
+        vm_dict={"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}},
+        ssh=False,
+    )
 
 
 @pytest.fixture(scope="class")
