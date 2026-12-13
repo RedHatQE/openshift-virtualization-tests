@@ -605,16 +605,17 @@ def local_vms_after_cclm_migration(admin_client, namespace, vms_for_cclm):
     """
     local_vms = []
     for vm in vms_for_cclm:
-        local_vm = VirtualMachineForTests(
-            name=vm.name,
-            namespace=namespace.name,
-            os_flavor=vm.os_flavor,
-            client=admin_client,
-            generate_unique_name=False,
+        local_vms.append(
+            VirtualMachineForTests(
+                name=vm.name,
+                namespace=namespace.name,
+                client=admin_client,
+                ensure_exists=True,
+                os_flavor=vm.os_flavor,
+                username=vm.username,
+                password=vm.password,
+            )
         )
-        local_vm.username = vm.username
-        local_vm.password = vm.password
-        local_vms.append(local_vm)
     return local_vms
 
 

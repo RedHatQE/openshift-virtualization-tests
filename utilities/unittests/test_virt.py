@@ -113,6 +113,90 @@ class TestVirtualMachineForTestsLabel:
 
 
 @mark.unit
+class TestVirtualMachineForTestsEnsureExists:
+    def test_ensure_exists_keeps_name_and_forwards_flag(self) -> None:
+        mock_client = MagicMock()
+        with (
+            patch.object(target=virt.VirtualMachine, attribute="__init__", return_value=None) as mock_super_init,
+            patch.object(target=VirtualMachineForTests, attribute="set_login_params"),
+            patch.object(target=virt.utilities.infra, attribute="unique_name") as mock_unique_name,
+        ):
+            vm = VirtualMachineForTests(
+                name="existing-vm",
+                namespace="test-ns",
+                client=mock_client,
+                ensure_exists=True,
+            )
+
+        mock_unique_name.assert_not_called()
+        assert vm.name == "existing-vm", "ensure_exists must keep the provided VM name"
+        assert mock_super_init.call_args.kwargs["ensure_exists"] is True, (
+            "ensure_exists was not forwarded to VirtualMachine"
+        )
+        assert mock_super_init.call_args.kwargs["name"] == "existing-vm", "parent init received a renamed VM"
+        assert mock_super_init.call_args.kwargs["namespace"] == "test-ns", "parent init received the wrong namespace"
+        assert mock_super_init.call_args.kwargs["client"] is mock_client, "parent init received the wrong client"
+
+
+@mark.unit
+class TestSetLoginParamsExistingVm:
+    def test_prefers_cloud_init_credentials_over_os_login_param(self) -> None:
+        vm = VirtualMachineForTests.__new__(VirtualMachineForTests)
+        vm.username = None
+        vm.password = None
+        vm.os_flavor = "fedora"
+        mock_instance = MagicMock()
+        mock_instance.spec.template.spec.volumes = [{"cloudInitNoCloud": {"userData": "unused"}}]
+
+        with (
+            patch.object(target=VirtualMachineForTests, attribute="exists", new=True),
+            patch.object(target=VirtualMachineForTests, attribute="instance", new=mock_instance),
+            patch.object(
+                target=VirtualMachineForTests,
+                attribute="login_params",
+                new={"username": "from-os-login", "password": "from-os-login"},
+            ),
+            patch.object(
+                target=virt,
+                attribute="username_password_from_cloud_init",
+                return_value=("cloud-user", "cloud-pass"),
+            ) as mock_cloud_init,
+        ):
+            vm.set_login_params()
+
+        mock_cloud_init.assert_called_once()
+        assert vm.username == "cloud-user", "Existing VM should prefer cloud-init username"
+        assert vm.password == "cloud-pass", "Existing VM should prefer cloud-init password"
+
+    def test_falls_back_to_os_login_param_when_cloud_init_missing(self) -> None:
+        vm = VirtualMachineForTests.__new__(VirtualMachineForTests)
+        vm.username = None
+        vm.password = None
+        vm.os_flavor = "fedora"
+        mock_instance = MagicMock()
+        mock_instance.spec.template.spec.volumes = []
+
+        with (
+            patch.object(target=VirtualMachineForTests, attribute="exists", new=True),
+            patch.object(target=VirtualMachineForTests, attribute="instance", new=mock_instance),
+            patch.object(
+                target=VirtualMachineForTests,
+                attribute="login_params",
+                new={"username": "from-os-login", "password": "from-os-login"},
+            ),
+            patch.object(
+                target=virt,
+                attribute="username_password_from_cloud_init",
+                return_value=("", ""),
+            ),
+        ):
+            vm.set_login_params()
+
+        assert vm.username == "from-os-login", "Missing cloud-init should fall back to os_login_param username"
+        assert vm.password == "from-os-login", "Missing cloud-init should fall back to os_login_param password"
+
+
+@mark.unit
 class TestWaitForWindowsVm:
     @mark.parametrize("version", ["2019", "2025"])
     def test_waits_for_expected_caption(self, mock_vm: MagicMock, version: str) -> None:
