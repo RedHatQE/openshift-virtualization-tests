@@ -7,6 +7,7 @@ from tests.observability.metrics.constants import (
 from tests.observability.metrics.utils import (
     assert_vm_metric_labels,
     compare_kubevirt_vmi_info_metric_with_vm_info,
+    validate_vmi_info_has_panic_device,
 )
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
 from utilities.monitoring import validate_metrics_value
@@ -156,11 +157,8 @@ class TestVMIMetricsLinuxVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
-        compare_kubevirt_vmi_info_metric_with_vm_info(
-            prometheus=prometheus,
-            query=KUBEVIRT_VMI_INFO.format(vm_name=vm_with_panic_device.name),
-            expected_value="1",
-            values_to_compare={"has_panic_device": "true"},
+        validate_vmi_info_has_panic_device(
+            prometheus=prometheus, vm_name=vm_with_panic_device.name, has_panic_device=True
         )
 
 
@@ -208,11 +206,8 @@ class TestVMIMetricsWindowsVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "false"
         """
-        compare_kubevirt_vmi_info_metric_with_vm_info(
-            prometheus=prometheus,
-            query=KUBEVIRT_VMI_INFO.format(vm_name=windows_vm_without_panic_device.name),
-            expected_value="1",
-            values_to_compare={"has_panic_device": "false"},
+        validate_vmi_info_has_panic_device(
+            prometheus=prometheus, vm_name=windows_vm_without_panic_device.name, has_panic_device=False
         )
 
     def test_kubevirt_vmi_info_has_panic_device_true_windows(
@@ -233,11 +228,8 @@ class TestVMIMetricsWindowsVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
-        compare_kubevirt_vmi_info_metric_with_vm_info(
-            prometheus=prometheus,
-            query=KUBEVIRT_VMI_INFO.format(vm_name=windows_vm_with_panic_device_metrics_test.name),
-            expected_value="1",
-            values_to_compare={"has_panic_device": "true"},
+        validate_vmi_info_has_panic_device(
+            prometheus=prometheus, vm_name=windows_vm_with_panic_device_metrics_test.name, has_panic_device=True
         )
 
 

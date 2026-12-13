@@ -28,6 +28,7 @@ from tests.observability.metrics.constants import (
     KUBE_VERSION_STR,
     KUBEVIRT_VMI_FILESYSTEM_BYTES,
     KUBEVIRT_VMI_FILESYSTEM_BYTES_WITH_MOUNT_POINT,
+    KUBEVIRT_VMI_INFO,
     KUBEVIRT_VMI_MIGRATION_END_TIME_SECONDS,
     KUBEVIRT_VMI_MIGRATION_START_TIME_SECONDS,
     METRICS_WITH_CNV_97013_BUG,
@@ -401,6 +402,23 @@ def compare_kubevirt_vmi_info_metric_with_vm_info(
             f"The following values has a mismatch between metric and vm values: {values_mismatch}\n"
         )
         raise
+
+
+def validate_vmi_info_has_panic_device(prometheus: Prometheus, vm_name: str, has_panic_device: bool) -> None:
+    """
+    Validates the has_panic_device label on kubevirt_vmi_info for a virtual machine.
+
+    Args:
+        prometheus (Prometheus): Prometheus object.
+        vm_name (str): The name of the virtual machine.
+        has_panic_device (bool): Expected presence of a panic device.
+    """
+    compare_kubevirt_vmi_info_metric_with_vm_info(
+        prometheus=prometheus,
+        query=KUBEVIRT_VMI_INFO.format(vm_name=vm_name),
+        expected_value="1",
+        values_to_compare={"has_panic_device": str(has_panic_device).lower()},
+    )
 
 
 def timestamp_to_seconds(timestamp: str) -> int:
