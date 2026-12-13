@@ -326,7 +326,7 @@ class TestConnectivityAfterNmstateChanged:
         modified_nncp,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-8721 # <skip-jira-utils-check>
         Polarion: CNV-5839
 
         This test verifies that connectivity wasn't broken due to change of node network configuration.
