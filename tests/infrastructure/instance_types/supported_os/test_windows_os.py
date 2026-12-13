@@ -11,6 +11,7 @@ LOGGER = logging.getLogger(__name__)
 TESTS_CLASS_NAME = "TestCommonPreferenceWindows"
 
 
+@pytest.mark.windows
 class TestCommonPreferenceWindows:
     @pytest.mark.dependency(name=f"{TESTS_CLASS_NAME}::create_vm")
     @pytest.mark.polarion("CNV-12269")

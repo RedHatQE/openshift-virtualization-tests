@@ -158,6 +158,7 @@ class TestNodeMaintenanceRHEL:
 @pytest.mark.ibm_bare_metal
 @pytest.mark.usefixtures("no_migration_job")
 class TestNodeCordonAndDrain:
+    @pytest.mark.windows
     @pytest.mark.polarion("CNV-2048")
     def test_node_drain_template_windows(
         self,
@@ -169,6 +170,7 @@ class TestNodeCordonAndDrain:
             admin_client=admin_client, source_node=vm.vmi.get_node(privileged_client=admin_client), vm=vm
         )
 
+    @pytest.mark.windows
     @pytest.mark.polarion("CNV-4906")
     def test_node_cordon_template_windows(
         self,

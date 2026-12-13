@@ -47,6 +47,7 @@ def test_migration_storm_linux_vms(linux_vms_with_pids):
     ],
     indirect=True,
 )
+@pytest.mark.windows
 def test_migration_storm_windows_vms(windows_vms_with_pids):
     run_migration_loop(
         iterations=int(py_config["windows_iterations"]),
