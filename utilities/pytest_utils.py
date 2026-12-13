@@ -12,6 +12,8 @@ import sys
 import tempfile
 from collections import defaultdict
 from configparser import ConfigParser
+from configparser import Error as ConfigParserError
+from tomllib import TOMLDecodeError, loads
 from typing import TYPE_CHECKING, Any, cast
 
 import paramiko.pkey
@@ -515,16 +517,25 @@ EXCLUDED_JUNIT_MARKERS: frozenset[str] = frozenset({
 })
 
 
-def _get_project_markers(pytest_ini_path: pathlib.Path | None = None) -> frozenset[str]:
-    ini_path = pytest_ini_path or REPO_PYTEST_INI_PATH
-    parser = ConfigParser(interpolation=None)
-    with ini_path.open(encoding="utf-8") as ini_file:
-        parser.read_file(f=ini_file)
-    raw_markers = parser.get(section="pytest", option="markers", fallback="")
+def _get_project_markers(pytest_ini_path: pathlib.Path = REPO_PYTEST_INI_PATH) -> frozenset[str]:
+    """Parse project marker names from a pytest INI/cfg or TOML config, excluding EXCLUDED_JUNIT_MARKERS."""
+    if pytest_ini_path.suffix == ".toml":
+        data = loads(pytest_ini_path.read_text(encoding="utf-8"))
+        pytest_section = data.get("pytest") or data.get("tool", {}).get("pytest", {})
+        ini_options = pytest_section.get("ini_options", {})
+        raw_markers = pytest_section.get("markers") or ini_options.get("markers", [])
+        marker_lines = raw_markers.splitlines() if isinstance(raw_markers, str) else raw_markers
+    else:
+        parser = ConfigParser(interpolation=None)
+        with pytest_ini_path.open(encoding="utf-8") as ini_file:
+            parser.read_file(f=ini_file)
+        section = "pytest" if parser.has_section(section="pytest") else "tool:pytest"
+        marker_lines = parser.get(section=section, option="markers", fallback="").splitlines()
+
     marker_names: set[str] = set()
-    for line in raw_markers.splitlines():
+    for line in marker_lines:
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped:
             continue
         if marker_name := stripped.partition(":")[0].partition("(")[0].strip():
             marker_names.add(marker_name)
@@ -534,23 +545,30 @@ def _get_project_markers(pytest_ini_path: pathlib.Path | None = None) -> frozens
 def attach_datadog_junit_markers(
     config: pytest.Config,
     items: list[pytest.Item],
-    pytest_ini_path: pathlib.Path | None = None,
 ) -> None:
     """Attach project markers as Datadog JUnit XML properties when --junitxml is enabled.
 
-    Excludes EXCLUDED_JUNIT_MARKERS and emits sorted, deduplicated, idempotent dd_tags[test.marker.<name>]="true"
-    entries on item.user_properties; logs a warning and returns early when no allowed markers remain.
+    Reads project markers from config.inipath (falling back to REPO_PYTEST_INI_PATH when config.inipath is None),
+    excludes EXCLUDED_JUNIT_MARKERS, and emits sorted, deduplicated, idempotent dd_tags[test.marker.<name>]="true"
+    entries on item.user_properties; logs a warning and returns early if the config fails to parse or no allowed
+    markers remain.
 
     Args:
         config: Pytest configuration object.
         items: Collected pytest items to annotate.
-        pytest_ini_path: Optional path to pytest.ini; defaults to the repository root pytest.ini.
     """
     if not getattr(config.option, "xmlpath", None):
         return
 
-    ini_path = pytest_ini_path or REPO_PYTEST_INI_PATH
-    allowed_markers = _get_project_markers(pytest_ini_path=ini_path)
+    ini_path = config.inipath or REPO_PYTEST_INI_PATH
+    try:
+        allowed_markers = _get_project_markers(pytest_ini_path=ini_path)
+    except (ConfigParserError, TOMLDecodeError) as parse_err:
+        LOGGER.warning(
+            f"Failed to parse pytest config {ini_path}: {parse_err}; skipping Datadog JUnit XML marker properties"
+        )
+        return
+
     if not allowed_markers:
         LOGGER.warning(f"No allowed project markers found in {ini_path}; skipping Datadog JUnit XML marker properties")
         return

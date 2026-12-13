@@ -3702,7 +3702,7 @@ class TestPatchParamikoForFips:
 class TestAttachDatadogJunitMarkers:
     """Tests for _get_project_markers and attach_datadog_junit_markers."""
 
-    def test_get_project_markers_parses_ini_and_excludes_blocked_markers(self, tmp_path):
+    def test_get_project_markers_parses_ini_and_excludes_blocked_markers(self, tmp_path: Path):
         ini_file = tmp_path / "pytest.ini"
         ini_file.write_text(
             "[pytest]\n"
@@ -3724,6 +3724,45 @@ class TestAttachDatadogJunitMarkers:
             f"Unexpected parsed markers: {parsed_markers}"
         )
 
+    @pytest.mark.parametrize(
+        argnames="filename,config_content,expected_markers",
+        argvalues=[
+            (
+                "setup.cfg",
+                "[tool:pytest]\nmarkers =\n    cfg_marker: from cfg\n    jira: excluded\n",
+                frozenset({"cfg_marker"}),
+            ),
+            (
+                "pyproject.toml",
+                "[tool.pytest.ini_options]\n"
+                "markers = [\n"
+                '    "toml_marker: from pyproject",\n'
+                '    "jira: excluded",\n'
+                "]\n",
+                frozenset({"toml_marker"}),
+            ),
+            (
+                "pytest.toml",
+                '[pytest]\nmarkers = "native_marker: from pytest toml\\njira: excluded\\n"\n',
+                frozenset({"native_marker"}),
+            ),
+        ],
+        ids=["setup_cfg", "pyproject_toml", "pytest_toml"],
+    )
+    def test_get_project_markers_parses_non_ini_configs(
+        self,
+        filename: str,
+        config_content: str,
+        expected_markers: frozenset[str],
+        tmp_path: Path,
+    ):
+        config_file = tmp_path / filename
+        config_file.write_text(config_content)
+
+        parsed_markers = _get_project_markers(pytest_ini_path=config_file)
+
+        assert parsed_markers == expected_markers, f"Expected {expected_markers} from {filename}, got {parsed_markers}"
+
     def test_get_project_markers_default_repo_ini(self):
         repo_markers = _get_project_markers()
 
@@ -3743,13 +3782,13 @@ class TestAttachDatadogJunitMarkers:
         argvalues=[SimpleNamespace(xmlpath=None), SimpleNamespace()],
         ids=["xmlpath_none", "xmlpath_missing"],
     )
-    def test_attach_noop_when_xmlpath_absent(self, config_option, tmp_path):
+    def test_attach_noop_when_xmlpath_absent(self, config_option, tmp_path: Path):
         ini_file = tmp_path / "pytest.ini"
         ini_file.write_text("[pytest]\nmarkers =\n    network: network tests\n")
-        config = SimpleNamespace(option=config_option)
+        config = SimpleNamespace(option=config_option, inipath=ini_file)
         item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="network")])
 
-        attach_datadog_junit_markers(config=config, items=[item], pytest_ini_path=ini_file)
+        attach_datadog_junit_markers(config=config, items=[item])
 
         assert item.user_properties == [], f"Expected no properties without xmlpath, got {item.user_properties}"
 
@@ -3759,13 +3798,13 @@ class TestAttachDatadogJunitMarkers:
         ids=["empty_markers", "excluded_only"],
     )
     @patch("utilities.pytest_utils.LOGGER")
-    def test_attach_warns_and_returns_when_no_allowed_markers(self, mock_logger, ini_content, tmp_path):
+    def test_attach_warns_and_returns_when_no_allowed_markers(self, mock_logger, ini_content, tmp_path: Path):
         ini_file = tmp_path / "pytest.ini"
         ini_file.write_text(ini_content)
-        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"))
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"), inipath=ini_file)
         item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="jira")])
 
-        attach_datadog_junit_markers(config=config, items=[item], pytest_ini_path=ini_file)
+        attach_datadog_junit_markers(config=config, items=[item])
 
         assert item.user_properties == [], f"Expected no properties when allowed set is empty: {item.user_properties}"
         mock_logger.warning.assert_called_once()
@@ -3773,11 +3812,43 @@ class TestAttachDatadogJunitMarkers:
         assert "No allowed project markers found" in warning_message, f"Unexpected warning message: {warning_message}"
         assert str(ini_file) in warning_message, f"Expected {ini_file} in warning message: {warning_message}"
 
+    @pytest.mark.parametrize(
+        argnames="filename,invalid_content",
+        argvalues=[
+            ("custom.ini", "not a valid ini header"),
+            ("custom.toml", "[pytest\ninvalid"),
+        ],
+        ids=["malformed_ini", "malformed_toml"],
+    )
     @patch("utilities.pytest_utils.LOGGER")
-    def test_attach_annotates_sorted_deduplicated_preserves_existing_and_is_idempotent(self, mock_logger, tmp_path):
+    def test_attach_warns_and_skips_on_malformed_config(
+        self,
+        mock_logger,
+        filename: str,
+        invalid_content: str,
+        tmp_path: Path,
+    ):
+        config_file = tmp_path / filename
+        config_file.write_text(invalid_content)
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"), inipath=config_file)
+        item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="network")])
+
+        attach_datadog_junit_markers(config=config, items=[item])
+
+        assert item.user_properties == [], f"Expected no properties on malformed config, got {item.user_properties}"
+        mock_logger.warning.assert_called_once()
+        warning_message = mock_logger.warning.call_args.args[0]
+        assert "Failed to parse pytest config" in warning_message, f"Unexpected warning message: {warning_message}"
+
+    @patch("utilities.pytest_utils.LOGGER")
+    def test_attach_annotates_sorted_deduplicated_preserves_existing_and_is_idempotent(
+        self,
+        mock_logger,
+        tmp_path: Path,
+    ):
         ini_file = tmp_path / "pytest.ini"
         ini_file.write_text("[pytest]\nmarkers =\n    virt: virt\n    gating: gating\n    jira: excluded\n")
-        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"))
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"), inipath=ini_file)
         unhashable_prop = ("metadata", {"nested": ["value"]})
         annotated_item = SimpleNamespace(
             user_properties=[unhashable_prop],
@@ -3788,8 +3859,8 @@ class TestAttachDatadogJunitMarkers:
         unmatched_item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="skip")])
         collected_items = [annotated_item, unmatched_item]
 
-        attach_datadog_junit_markers(config=config, items=collected_items, pytest_ini_path=ini_file)
-        attach_datadog_junit_markers(config=config, items=collected_items, pytest_ini_path=ini_file)
+        attach_datadog_junit_markers(config=config, items=collected_items)
+        attach_datadog_junit_markers(config=config, items=collected_items)
 
         assert annotated_item.user_properties == [
             unhashable_prop,
@@ -3802,4 +3873,34 @@ class TestAttachDatadogJunitMarkers:
         expected_summary = "Recorded Datadog JUnit XML marker properties for 2 collected tests using 2 allowed markers"
         assert mock_logger.info.call_args.args[0] == expected_summary, (
             f"Unexpected summary info log: {mock_logger.info.call_args.args[0]}"
+        )
+
+    def test_attach_uses_config_inipath_for_custom_ini(self, tmp_path: Path):
+        custom_ini = tmp_path / "custom-pytest.ini"
+        custom_ini.write_text("[pytest]\nmarkers =\n    custom_project: custom marker\n    jira: excluded\n")
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"), inipath=custom_ini)
+        item = SimpleNamespace(
+            user_properties=[],
+            iter_markers=lambda: [
+                SimpleNamespace(name=marker_name) for marker_name in ("custom_project", "network", "timeout", "jira")
+            ],
+        )
+
+        attach_datadog_junit_markers(config=config, items=[item])
+
+        assert item.user_properties == [("dd_tags[test.marker.custom_project]", "true")], (
+            f"Expected only custom_project marker from custom ini, got {item.user_properties}"
+        )
+
+    def test_attach_falls_back_to_repo_ini_when_inipath_is_none(self):
+        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"), inipath=None)
+        item = SimpleNamespace(
+            user_properties=[],
+            iter_markers=lambda: [SimpleNamespace(name=marker_name) for marker_name in ("network", "jira")],
+        )
+
+        attach_datadog_junit_markers(config=config, items=[item])
+
+        assert item.user_properties == [("dd_tags[test.marker.network]", "true")], (
+            f"Expected repo pytest.ini fallback to attach network marker only, got {item.user_properties}"
         )

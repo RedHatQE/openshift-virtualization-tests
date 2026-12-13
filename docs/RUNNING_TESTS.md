@@ -204,7 +204,7 @@ There are other parameters that can be passed to the test suite if needed.
 --jira
 ```
 
-When `--junitxml` is passed, root [`conftest.py`](../conftest.py) invokes `attach_datadog_junit_markers` in [`utilities/pytest_utils.py`](../utilities/pytest_utils.py) to annotate each `<testcase>` in the JUnit XML report with Datadog marker properties (`dd_tags[test.marker.<name>]="true"`), but only for the project markers actually applied to that test — whether declared statically or attached dynamically at collection time — from [`pytest.ini`](../pytest.ini), excluding those listed in `EXCLUDED_JUNIT_MARKERS`; no marker properties are recorded when `--junitxml` is omitted.
+At collection finish, root [`conftest.py`](../conftest.py) invokes `attach_datadog_junit_markers` in [`utilities/pytest_utils.py`](../utilities/pytest_utils.py), which records Datadog marker properties (`dd_tags[test.marker.<name>]="true"`) on each JUnit XML `<testcase>` only when `--junitxml` is passed. Only markers applied to the test (statically or dynamically) and declared in the active pytest configuration ([`pytest.ini`](../pytest.ini) by default, or the file passed via `-c`) are emitted, excluding those listed in `EXCLUDED_JUNIT_MARKERS`.
 
 ### Logging
 
