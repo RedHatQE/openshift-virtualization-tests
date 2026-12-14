@@ -6,6 +6,7 @@ import logging
 
 import pytest
 from kubernetes.client.rest import ApiException
+from utilities.constants.images import OS_FLAVOR_FEDORA
 
 from tests.storage.constants import ADMIN_NAMESPACE_PARAM
 from tests.storage.restricted_namespace_cloning.constants import (
@@ -26,7 +27,6 @@ from tests.storage.restricted_namespace_cloning.constants import (
 )
 from tests.storage.restricted_namespace_cloning.utils import verify_snapshot_used_namespace_transfer
 from utilities.constants import Images
-from utilities.constants.images import OS_FLAVOR_FEDORA
 from utilities.storage import ErrorMsg
 from utilities.virt import VirtualMachineForTests
 
