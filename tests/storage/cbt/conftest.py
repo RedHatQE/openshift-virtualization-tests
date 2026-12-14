@@ -10,6 +10,7 @@ from kubernetes.client.exceptions import ApiException
 from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.secret import Secret
 from pytest_testconfig import config as py_config
+from timeout_sampler import TimeoutExpiredError
 
 from tests.storage.cbt.constants import (
     CBT_BACKUP_TYPE_FULL,
@@ -473,7 +474,7 @@ def restored_vm_from_push_chain(
     finally:
         try:
             delete_restored_vm(vm=restored_vm)
-        except (CbtRestoreError, ApiException) as cleanup_error:
+        except (CbtRestoreError, ApiException, TimeoutExpiredError) as cleanup_error:
             # Keep a deploy or startup failure when VM deletion also fails.
             if not setup_failed:
                 raise
