@@ -44,9 +44,9 @@ class TestFlatOverlayConnectivity:
         Jira: https://redhat.atlassian.net/browse/CNV-17002 # <skip-jira-utils-check>
         Polarion: CNV-10159
 
-        This ping is needed even though it was tested in test_flat_overlay_basic_ping because an additional network
-        (flat_overlay_vmc_vmd_nad) is now created. We want to make sure that the connectivity wasn't harmed by this
-        addition.
+        This ping is needed even though it was tested in the basic connectivity scenario, because an additional
+        flat overlay network is now created. We want to make sure that the existing connectivity is not harmed
+        by this addition.
         """
         assert_ping_successful(
             src_vm=vma_flat_overlay,
