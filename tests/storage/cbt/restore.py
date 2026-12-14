@@ -292,6 +292,12 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
 
     The values come from that disk's PVC. The PVC must name its storage class, volume mode, and access mode.
 
+    Args:
+        vm: Source VM whose boot disk claim is still present.
+
+    Returns:
+        RestoredDiskStorageClassProperties: Storage class, volume mode, and access mode of the boot disk.
+
     Raises:
         CbtRestoreError: When the boot disk PVC is missing or has no storage class, volume mode,
             or access mode. A lookup error is chained when one was raised.
@@ -346,8 +352,18 @@ def _inspect_backup_qcow2(
     namespace: str,
     client: DynamicClient,
 ) -> tuple[str, int]:
-    """Return the full-backup qcow2 path and its virtual size in bytes."""
-    checkpoint_name = str(backup.instance.to_dict()["status"]["checkpointName"])
+    """Return the full-backup qcow2 path and its virtual size in bytes.
+
+    Raises:
+        CbtRestoreError: When the backup is missing or has no checkpoint name.
+            The original lookup error is chained.
+    """
+    try:
+        checkpoint_name = str(backup.instance.to_dict()["status"]["checkpointName"])
+    except NotFoundError as missing_backup:
+        raise CbtRestoreError(f"Backup {backup.name} not found") from missing_backup
+    except KeyError as missing_field:
+        raise CbtRestoreError(f"Backup {backup.name} is missing {missing_field}") from missing_field
     backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
     LOGGER.info(f"Reading backup qcow2 for volume {volume_name} of VM {vm_name}")
     with _push_restore_pod(
@@ -658,18 +674,23 @@ def _list_qcow2_files(pod: Pod) -> list[str]:
     """Return every qcow2 file under the backup mount.
 
     Raises:
-        CbtRestoreError: When the backup mount contains no qcow2 files.
+        CbtRestoreError: When listing the backup mount fails, or it contains no qcow2 files.
+            A command error is chained.
     """
-    output = pod.execute(
+    output = _execute_on_restore_pod(
+        pod=pod,
         command=_find_backup_files_command(name="*.qcow2"),
         timeout=TIMEOUT_2MIN,
+        failure=f"Could not list qcow2 files under {CBT_BACKUP_DIR}",
     )
     qcow2_files = [line.strip() for line in output.splitlines() if line.strip()]
     if qcow2_files:
         return qcow2_files
-    listing = pod.execute(
+    listing = _execute_on_restore_pod(
+        pod=pod,
         command=_find_backup_files_command(),
         timeout=TIMEOUT_2MIN,
+        failure=f"Could not list files under {CBT_BACKUP_DIR}",
     )
     raise CbtRestoreError(f"No qcow2 files under {CBT_BACKUP_DIR}. Files:\n{listing}")
 

@@ -789,8 +789,6 @@ class TestWindowsVMFullBackup:
         """
         Polarion: CNV-16013
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
-
         Test that a Windows VM full backup in push mode completes successfully.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
@@ -827,8 +825,6 @@ class TestWindowsVMFullBackup:
     ):
         """
         Polarion: CNV-16014
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Test that a Windows VM full backup in pull mode becomes ready for export.
 
@@ -889,8 +885,6 @@ class TestWindowsVMIncrementalBackup:
         """
         Polarion: CNV-16015
 
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
-
         Test that a Windows VM incremental backup in push mode completes successfully.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
@@ -928,8 +922,6 @@ class TestWindowsVMIncrementalBackup:
     ):
         """
         Polarion: CNV-16016
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
         Test that a Windows VM incremental backup in pull mode becomes ready for export.
 
