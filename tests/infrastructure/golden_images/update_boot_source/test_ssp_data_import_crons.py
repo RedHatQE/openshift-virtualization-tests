@@ -49,7 +49,7 @@ def test_rhel_image_imported_digest(golden_images_data_import_crons_scope_class,
        reference to record a sha256 digest.
 
     Expected:
-    Each RHEL DataImportCron completes an import and its
+    Each RHEL DataImportCron completes an import: its UpToDate condition becomes True and its
     cdi.kubevirt.io/storage.import.imageStreamDockerRef annotation records the imported digest.
 
     Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
@@ -63,6 +63,7 @@ def test_rhel_image_imported_digest(golden_images_data_import_crons_scope_class,
         if OS_FLAVOR_RHEL in dic.name.lower()
         and (py_config.get("cluster_type") != MULTIARCH or dic.instance.spec.managedDataSource.endswith(arch_suffix))
     ]
+    assert rhel_dics, "No RHEL DataImportCrons found in the golden images namespace"
     for rhel_dic in rhel_dics:
         with subtests.test(rhel_dic_name=rhel_dic.name, managed_data_source=rhel_dic.instance.spec.managedDataSource):
             wait_for_data_import_cron_imported_digest(data_import_cron=rhel_dic)

@@ -135,13 +135,22 @@ def wait_for_data_import_cron_imported_digest(data_import_cron: DataImportCron) 
         cron_instance = data_import_cron.instance
         if cron_instance.status is None:
             return False
+        conditions = cron_instance.status.conditions
+        if conditions is None:
+            return False
         if not any(
-            condition["type"] == DataImportCron.Condition.UP_TO_DATE and condition["status"] == "True"
-            for condition in cron_instance.status.conditions
+            condition["type"] == DataImportCron.Condition.UP_TO_DATE
+            and condition["status"] == DataImportCron.Condition.Status.TRUE
+            for condition in conditions
         ):
             return False
-        image_ref = cron_instance.metadata.annotations[DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION]
-        return bool(re.search(r"@sha256:[0-9a-f]{64}$", image_ref))
+        annotations = cron_instance.metadata.annotations
+        if annotations is None:
+            return False
+        image_ref = annotations.get(DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION)
+        if image_ref is None:
+            return False
+        return bool(re.search(pattern=r"@sha256:[0-9a-f]{64}$", string=image_ref))
 
     for sample in TimeoutSampler(
         wait_timeout=TIMEOUT_5MIN,
