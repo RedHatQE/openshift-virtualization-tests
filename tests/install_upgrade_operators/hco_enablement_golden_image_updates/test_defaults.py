@@ -35,7 +35,6 @@ def test_fedora_data_import_cron_source_url(admin_client, golden_images_namespac
     Jira: https://redhat.atlassian.net/browse/CNV-19532 # <skip-jira-utils-check>
 
     Preconditions:
-        - HCO is installed and common boot image import is enabled.
         - At least one Fedora golden image DataImportCron exists in the golden images namespace.
 
     Steps:
