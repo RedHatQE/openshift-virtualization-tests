@@ -1,8 +1,10 @@
 import json
 
 import pytest
-from ocp_resources.data_import_cron import DataImportCron
 
+from tests.install_upgrade_operators.hco_enablement_golden_image_updates.utils import (
+    get_data_import_crons_by_prefix,
+)
 from utilities.constants.hco import SSP_CR_COMMON_TEMPLATES_LIST_KEY_NAME
 from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
 
@@ -23,32 +25,37 @@ def test_data_import_schedule_default_in_hco_cr(
     assert data_import_schedule, "No crontab value found"
 
 
-def test_fedora_data_import_cron_source_url(admin_client, golden_images_namespace):
+def test_fedora_data_import_cron_source_url(admin_client, golden_images_namespace, subtests):
     """
-    Verify the default Fedora DataImportCron uses the expected registry source URL.
+    Verify deployed Fedora image update resources use the expected registry source URL.
+
+    This guards the HCO default fixed in https://redhat.atlassian.net/browse/CNV-19532.
 
     Jira: https://redhat.atlassian.net/browse/CNV-102154 # <skip-jira-utils-check>
 
     Preconditions:
         - HCO is installed and common boot image import is enabled.
-        - The Fedora golden image DataImportCron exists in the golden images namespace.
+        - At least one Fedora golden image DataImportCron exists in the golden images namespace.
 
     Steps:
-        1. Read the deployed fedora-image-cron configuration.
-        2. Compare its registry source URL with the expected default URL.
+        1. List all deployed Fedora golden image DataImportCrons, including architecture-specific instances.
+        2. Read the registry source URL from each Fedora DataImportCron.
 
     Expected:
-        - The fedora-image-cron source URL equals DEFAULT_FEDORA_REGISTRY_URL.
+        - Each Fedora DataImportCron source URL equals docker://quay.io/containerdisks/fedora:latest.
     """
-    fedora_data_import_cron = DataImportCron(
-        client=admin_client,
-        name="fedora-image-cron",
+    fedora_data_import_crons = get_data_import_crons_by_prefix(
         namespace=golden_images_namespace.name,
-        ensure_exists=True,
+        cron_prefix="fedora-image-cron",
+        admin_client=admin_client,
     )
-    assert fedora_data_import_cron.instance.spec.template.spec.source.registry.url == DEFAULT_FEDORA_REGISTRY_URL, (
-        "default Fedora DataImportCron source URL does not match the expected registry URL"
-    )
+
+    for fedora_data_import_cron in fedora_data_import_crons:
+        with subtests.test(data_import_cron=fedora_data_import_cron.name):
+            source_url = fedora_data_import_cron.instance.spec.template.spec.source.registry.url
+            assert source_url == DEFAULT_FEDORA_REGISTRY_URL, (
+                f"{fedora_data_import_cron.name} source URL is {source_url}, expected {DEFAULT_FEDORA_REGISTRY_URL}"
+            )
 
 
 def test_default_hco_cr_image_streams(

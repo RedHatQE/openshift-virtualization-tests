@@ -14,7 +14,6 @@ LOGGER = logging.getLogger(__name__)
 
 @pytest.fixture()
 def boot_source_preference_from_data_source_dict(
-    data_source_from_data_import_cron,
     data_import_cron_matrix__function__,
 ):
     return data_import_cron_matrix__function__[[*data_import_cron_matrix__function__][0]]["preference"]
