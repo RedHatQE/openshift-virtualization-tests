@@ -35,7 +35,10 @@ OVS_DPDK_PORT_CONFIG_API_VERSION: Final[str] = "ovsdpdk.k8snetworkplumbingwg.io/
 OVS_DPDK_PORT_CONFIG_KIND: Final[str] = "OvsPortConfig"
 OVS_DPDK_DEVICE_REQUEST_NAME: Final[str] = "vhost1"
 OVS_DPDK_NETWORK_BINDING_NAME: Final[str] = "vhostuser"
-OVS_DPDK_VHOSTUSER_SIDECAR_IMAGE: Final[str] = "quay.io/kubevirt/vhostuser-network-binding-plugin:v0.1.0"
+OVS_DPDK_VHOSTUSER_SIDECAR_IMAGE: Final[str] = (
+    "registry.redhat.io/container-native-virtualization/"
+    "ovs-dpdk-nbp-hook-rhel9@sha256:0df7da9f1f31e9b7da8bd9f26e749bb5c91b50f4874d0db1fe1c7b6385f613c3"
+)
 OVS_DPDK_INTERFACE_NAME: Final[str] = "ovs-dpdk-iface"
 OVS_DPDK_SECOND_INTERFACE_NAME: Final[str] = "ovs-dpdk-iface-2"
 _OVS_DPDK_HCO_FEATURE_GATE_NETWORK_DEVICES_WITH_DRA: Final[str] = "NetworkDevicesWithDRA"

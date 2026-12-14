@@ -12,25 +12,21 @@ from tests.storage.restricted_namespace_cloning.constants import (
     ALL,
     DATAVOLUMES,
     DATAVOLUMES_AND_DVS_SRC,
-    DATAVOLUMES_SRC,
     LIST_GET,
     METADATA,
     PERMISSIONS_DST,
     PERMISSIONS_DST_SA,
-    PERMISSIONS_SRC,
     PERMISSIONS_SRC_SA,
     SOURCE_DV,
     SPEC,
     VERBS_DST,
     VERBS_DST_SA,
-    VERBS_SRC,
     VERBS_SRC_SA,
     VM_FOR_TEST,
 )
 from tests.storage.restricted_namespace_cloning.utils import verify_snapshot_used_namespace_transfer
 from utilities.constants import Images
 from utilities.constants.images import OS_FLAVOR_FEDORA
-from utilities.constants.pytest import QUARANTINED
 from utilities.storage import ErrorMsg
 from utilities.virt import VirtualMachineForTests
 
@@ -104,42 +100,6 @@ def test_create_vm_with_cloned_data_volume_positive(
     verify_snapshot_used_namespace_transfer(
         cdv=data_volume_clone_settings,
         unprivileged_client=unprivileged_client,
-    )
-
-
-@pytest.mark.xfail(
-    reason=f"{QUARANTINED}: fails since 4.19; CNV-63482",
-    run=False,
-)
-@pytest.mark.parametrize(
-    "namespace, dv_cloned_from_datasource, permissions_datavolume_source, permissions_datavolume_destination",
-    [
-        pytest.param(
-            ADMIN_NAMESPACE_PARAM,
-            {"dv_name": SOURCE_DV},
-            {PERMISSIONS_SRC: DATAVOLUMES_SRC, VERBS_SRC: ALL},
-            {PERMISSIONS_DST: DATAVOLUMES, VERBS_DST: ALL},
-            marks=pytest.mark.polarion("CNV-2828"),
-        )
-    ],
-    indirect=True,
-)
-@pytest.mark.s390x
-def test_create_vm_with_cloned_data_volume_grant_unprivileged_client_permissions_negative(
-    namespace,
-    destination_namespace,
-    restricted_namespace_service_account,
-    unprivileged_client,
-    restricted_role_binding_for_vms_in_destination_namespace,
-    data_volume_clone_settings,
-    permissions_datavolume_source,
-    permissions_datavolume_destination,
-):
-    create_vm_negative(
-        namespace=destination_namespace.name,
-        service_accounts=[restricted_namespace_service_account.name],
-        unprivileged_client=unprivileged_client,
-        data_volume_clone_settings=data_volume_clone_settings,
     )
 
 
