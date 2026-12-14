@@ -29,9 +29,10 @@ def test_fedora_data_import_cron_source_url(admin_client, golden_images_namespac
     """
     Verify deployed Fedora image update resources use the expected registry source URL.
 
-    This is a regression check for CNV-19532, where HCO defaulted the Fedora cron to fedora:35 instead of fedora:latest.
+    This is a regression check for the HCO default fixed in CNV-19532, where the
+    Fedora cron pointed to a pinned release instead of fedora:latest.
 
-    Jira: https://redhat.atlassian.net/browse/CNV-102154 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-19532 # <skip-jira-utils-check>
 
     Preconditions:
         - HCO is installed and common boot image import is enabled.
