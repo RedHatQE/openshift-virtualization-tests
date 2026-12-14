@@ -1,7 +1,7 @@
 import logging
-import tarfile
-import zipfile
+from tarfile import ReadError
 from typing import Any
+from zipfile import BadZipFile
 
 from kubernetes.dynamic import DynamicClient
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
@@ -115,8 +115,8 @@ def validate_custom_cli_downloads_urls_downloadable(
             sleep=TIMEOUT_10SEC,
             func=download_and_extract_file_from_cluster,
             exceptions_dict={
-                tarfile.ReadError: [],
-                zipfile.BadZipFile: [],
+                ReadError: [],
+                BadZipFile: [],
                 EOFError: [],
             },
             tmpdir=tmpdir,
