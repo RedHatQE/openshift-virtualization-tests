@@ -37,7 +37,6 @@ class TestConnectivity:
         - Active TCP connection established from the client VM to the server VM
     """
 
-    @pytest.mark.polarion("CNV-15949")
     def test_linux_bridge_connectivity_preserved_during_server_migration_to_rhcos10(
         self,
         admin_client: DynamicClient,
@@ -46,6 +45,9 @@ class TestConnectivity:
         bridge_active_tcp_connections: list[tuple[VMTcpClient, TcpServer]],
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-77027 # <skip-jira-utils-check>
+        Polarion: CNV-15949
+
         Test that an active TCP connection over a secondary Linux bridge network
         is preserved when the server VM migrates from an RHCOS 9 node to an RHCOS 10 node.
 
@@ -71,7 +73,6 @@ class TestConnectivity:
                     f"TCP connection lost after migrating {server_vm.name} to RHCOS 10 node"
                 )
 
-    @pytest.mark.polarion("CNV-15964")
     def test_linux_bridge_connectivity_preserved_during_server_migration_to_rhcos9(
         self,
         admin_client: DynamicClient,
@@ -80,6 +81,9 @@ class TestConnectivity:
         bridge_active_tcp_connections: list[tuple[VMTcpClient, TcpServer]],
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-77027 # <skip-jira-utils-check>
+        Polarion: CNV-15964
+
         Test that an active TCP connection over a secondary Linux bridge network
         is preserved when the server VM migrates from an RHCOS 10 node to an RHCOS 9 node.
 
