@@ -1,5 +1,5 @@
 """
-Offline CBT backup and restore tests.
+Offline CBT backup tests.
 
 STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 Jira: https://redhat.atlassian.net/browse/CNV-96511
@@ -15,20 +15,24 @@ Preconditions:
 import pytest
 
 
-class TestOfflineBackupRecovery:
+class TestOfflineBackupIntegrity:
     """
-    Restore and checkpoint continuity for Linux and Windows VMs.
+    Offline backup integrity and checkpoint continuity for Linux and Windows VMs.
 
     Parametrize:
         - backup_mode: [Push, Pull]
+
+    Preconditions:
+        - Each point's backup output is saved: Push from the target PVC, or Pull retrieved before the request is deleted
+        - The source VM is kept for subsequent incremental backups
     """
 
     __test__ = False
 
     @pytest.mark.manual
-    def test_bootable_linux_recovery_with_changed_data_between_checkpoints(self):
+    def test_linux_offline_backup_point_integrity(self):
         """
-        Test that each offline backup point restores a Linux VM with matching data. [TS-CNV-96511-003]
+        Test the integrity of each Linux offline backup point. [TS-CNV-96511-003]
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 
@@ -42,45 +46,26 @@ class TestOfflineBackupRecovery:
             3. Start the source VM, write new test data, and record its checksum
             4. Stop the source VM and take an incremental backup
             5. Repeat steps 3 and 4 for a second increment
-            6. Read the saved backup type for the disk with test data at each point
-            7. Restore the disks for each point from the full backup and all increments up to that point
-            8. Start each restored VM and read its test data checksum
+            6. Verify the boot disk and any separate test-data disks report Full at baseline
+               and Incremental at later points
+            7. Verify each point has the full image and every increment its checkpoint lineage requires for each disk
+            8. Restore each point to new disks using only its backup data, then boot a validation VM
 
         Expected:
-            - The disk with test data reports Full for the baseline and Incremental for both later points.
-              Each restored VM boots with the checksum recorded for its backup point
+            - Each point's disks report the expected backup types with a complete chain, and each validation VM boots
+              with its recorded guest data checksum
         """
 
     @pytest.mark.manual
-    def test_linux_recovery_rejects_chain_with_missing_increment(self):
+    def test_windows_offline_backup_point_integrity(self):
         """
-        [NEGATIVE] Test that a Linux restore fails when an increment is missing. [TS-CNV-96511-003]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Preconditions:
-            - Full offline backup and two successive increments saved for a Linux VM
-
-        Steps:
-            1. Leave out the first increment
-            2. Try to restore the second incremental point
-
-        Expected:
-            - Restore validation rejects the chain with the missing increment
-        """
-
-    @pytest.mark.manual
-    def test_windows_offline_recovery_integrity(self):
-        """
-        Test that an offline Windows restore preserves guest data and vTPM/EFI settings. [TS-CNV-96511-004]
+        Test that Windows offline backups preserve guest data and persistent vTPM/EFI settings. [TS-CNV-96511-004]
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 
         Markers:
             - tier3
             - windows
-            - high_resource_vm
-            - special_infra
 
         Preconditions:
             - Running Windows Server 2022 source VM with CBT, persistent vTPM, and EFI
@@ -90,53 +75,24 @@ class TestOfflineBackupRecovery:
         Steps:
             1. Record the test data checksum and persistent vTPM and EFI settings
             2. Stop the source VM and take a full backup
-            3. Start the source VM and save an online backup
-            4. Write new test data and record its checksum
-            5. Stop the source VM and take an increment from the online checkpoint
-            6. Start the source VM, write new test data, and record its checksum
-            7. Stop the source VM and take an increment from the checkpoint in step 5
-            8. Read the saved backup type for the disk with test data at each offline point
-            9. Restore the disks for each offline point using its full backup and required increments
-            10. Start each restored VM and read its test data checksum and persistent vTPM and EFI settings
+            3. Start the source VM, take and save an online backup, write new test data, and record its checksum
+            4. Stop the source VM and take an incremental backup from the online checkpoint
+            5. Start the source VM, write new test data, and record its checksum
+            6. Stop the source VM and take an incremental backup from the checkpoint created by the backup in step 4
+            7. Verify the boot disk and any separate test-data disks report Full at baseline and Incremental at both
+               increments
+            8. Verify each offline point has the full image and every increment its checkpoint lineage requires,
+               including the online backup where its lineage requires it
+            9. Restore each offline point to new disks using only its backup data, then boot a validation VM and
+               compare its guest data checksum and persistent vTPM and EFI settings to those recorded for that point
 
         Expected:
-            - The disk with test data reports Full for the offline baseline and Incremental for both offline increments.
-              Each restored VM boots with the matching source checksum and the original persistent vTPM and EFI settings
+            - Each point's disks report the expected backup types and checkpoint lineage with a complete chain, and
+              each validation VM boots with its recorded guest data and original persistent vTPM/EFI settings
         """
 
     @pytest.mark.manual
-    def test_windows_recovery_rejects_incomplete_backups(self):
-        """
-        [NEGATIVE] Test that a Windows restore fails when backup data is missing. [TS-CNV-96511-004]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Markers:
-            - tier3
-            - windows
-            - high_resource_vm
-            - special_infra
-
-        Parametrize:
-            - missing_data: [required_increment, unavailable_disk]
-
-        Preconditions:
-            - Stopped Windows Server 2022 source VM with CBT enabled, persistent vTPM, and EFI
-            - Full offline backup and two increments saved for the missing-increment case
-            - One eligible disk unavailable for the missing-disk case
-
-        Steps:
-            1. Prepare the incomplete backup for the selected case:
-               - Missing increment: Leave out the first increment from the second backup point
-               - Unavailable disk: Take an offline backup with one eligible disk unavailable
-            2. Try to restore the incomplete point using the available data and disk status
-
-        Expected:
-            - Restore validation rejects the backup point when a required increment or disk is missing
-        """
-
-    @pytest.mark.manual
-    def test_online_checkpoints_support_offline_increments_across_backup_modes(self):
+    def test_offline_increment_uses_online_checkpoint(self):
         """
         Test that online checkpoints support offline increments across backup modes. [TS-CNV-96511-005]
 
@@ -159,9 +115,9 @@ class TestOfflineBackupRecovery:
         """
 
     @pytest.mark.manual
-    def test_offline_recovery_integrity_on_supported_non_default_storage(self):
+    def test_offline_backup_integrity_on_non_default_csi(self):
         """
-        Test that offline backups can be restored on a supported non-default CSI backend. [TS-CNV-96511-022]
+        Test offline backup integrity on a supported non-default CSI backend. [TS-CNV-96511-022]
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 
@@ -171,7 +127,7 @@ class TestOfflineBackupRecovery:
 
         Preconditions:
             - Running Linux source VM with CBT enabled
-            - Supported non-default CSI backend such as Trident for the source and restored disks
+            - Source and validation VM disks on the same supported non-default CSI backend, such as Trident
             - Test data on persistent guest storage
 
         Steps:
@@ -180,36 +136,15 @@ class TestOfflineBackupRecovery:
             3. Start the source VM, write new test data, and record its checksum
             4. Stop the source VM and take an incremental backup
             5. Repeat steps 3 and 4 for a second increment
-            6. Read the saved backup type for the disk with test data at each point
-            7. Restore the VM disks for each backup point onto the same CSI backend
-            8. Start each restored VM and read its test data checksum
+            6. Verify the boot disk and any separate test-data disks report Full at baseline
+               and Incremental at later points
+            7. Verify each point has the full image and every increment its checkpoint lineage requires for each disk
+            8. Restore each point to new disks on the same CSI backend using only its backup data
+            9. Boot a validation VM from each point's restored disks
 
         Expected:
-            - The disk with test data reports Full for the baseline and Incremental for both later points.
-              Each restored VM boots on the non-default backend with the checksum for its backup point
-        """
-
-    @pytest.mark.manual
-    def test_recovery_on_non_default_storage_rejects_chain_with_missing_increment(self):
-        """
-        [NEGATIVE] Test that a restore on non-default storage fails when an increment is missing. [TS-CNV-96511-022]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Markers:
-            - tier3
-            - special_infra
-
-        Preconditions:
-            - Linux source VM on a supported non-default CSI backend such as Trident
-            - Full offline backup and two successive increments saved
-
-        Steps:
-            1. Leave out the first increment
-            2. Try to restore the second incremental point onto the same CSI backend
-
-        Expected:
-            - Restore validation rejects the chain with the missing increment
+            - Each point's disks report the expected backup types with a complete chain, and each validation VM boots
+              with its recorded guest data checksum
         """
 
 
@@ -219,7 +154,7 @@ class TestOfflineBackupLifecycle:
     __test__ = False
 
     @pytest.mark.manual
-    def test_linux_startup_waits_for_offline_backup_completion(self):
+    def test_offline_backup_defers_linux_vm_start(self):
         """
         Test that Linux startup waits for offline backup completion. [TS-CNV-96511-006]
 
@@ -365,28 +300,32 @@ class TestOfflineBackupLifecycle:
     @pytest.mark.manual
     def test_offline_backups_identify_unavailable_eligible_disks(self):
         """
-        [NEGATIVE] Test that offline backup reports an eligible disk it cannot read. [TS-CNV-96511-014]
+        [NEGATIVE] Test that offline backup reports an unavailable disk and omits its data. [TS-CNV-96511-014]
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 
         Parametrize:
             - backup_mode: [Push, Pull]
+            - source_os:
+                - Linux
+                - Windows Server 2022 [Markers: tier3, windows]
 
         Preconditions:
-            - Stopped CBT-enabled source VM
-            - One eligible disk unavailable to the backup
+            - Stopped CBT-enabled source VM with the selected guest OS
+            - For the Windows variant, the source VM has persistent vTPM and EFI
+            - An eligible disk containing test data
 
         Steps:
-            1. Request an offline backup
-            2. Read the reported disk list and collect any available backup data
-            3. Try to restore the VM using that list and data
+            1. Make the eligible disk unavailable while it is still configured on the source VM
+            2. Request an offline backup
+            3. Check the reported disk list and any backup data written to the Push target PVC or retrieved via Pull
 
         Expected:
-            - The backup reports the unavailable disk and restore validation rejects the incomplete backup
+            - The backup reports the unavailable disk and omits its data
         """
 
     @pytest.mark.manual
-    def test_expired_offline_pulls_preserve_history_and_release_startup(self):
+    def test_pull_expiry_preserves_checkpoint_and_allows_start(self):
         """
         [NEGATIVE] Test that expired offline pulls preserve history and release startup. [TS-CNV-96511-019]
 
@@ -408,9 +347,9 @@ class TestOfflineBackupLifecycle:
         """
 
     @pytest.mark.manual
-    def test_offline_checkpoints_survive_restart_migration_and_shutdown(self):
+    def test_checkpoint_reused_after_live_migration(self):
         """
-        Test that offline checkpoints survive restart, migration and shutdown. [TS-CNV-96511-020]
+        Test that an offline checkpoint stays usable after VM start, live migration and shutdown. [TS-CNV-96511-020]
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
 
@@ -432,7 +371,7 @@ class TestOfflineBackupLifecycle:
         """
 
     @pytest.mark.manual
-    def test_offline_backup_fails_after_adding_writable_disk_to_stopped(self):
+    def test_offline_backup_fails_with_disk_added_to_stopped_vm(self):
         """
         [NEGATIVE] Test that a disk added while stopped needs CBT initialization. [TS-CNV-96511-027]
 
@@ -460,7 +399,7 @@ class TestOfflineBackupLifecycle:
         """
 
     @pytest.mark.manual
-    def test_offline_backup_fails_after_switching_untracked_disk_from_read(self):
+    def test_offline_backup_fails_with_disk_made_writable_on_stopped_vm(self):
         """
         [NEGATIVE] Test that a disk made writable while stopped needs CBT initialization. [TS-CNV-96511-028]
 
@@ -488,7 +427,7 @@ class TestOfflineBackupLifecycle:
         """
 
     @pytest.mark.manual
-    def test_windows_startup_waits_for_offline_backup_completion(self):
+    def test_offline_backup_defers_windows_vm_start(self):
         """
         Test that Windows startup waits for offline backup completion. [TS-CNV-96511-029]
 
@@ -497,8 +436,6 @@ class TestOfflineBackupLifecycle:
         Markers:
             - tier3
             - windows
-            - high_resource_vm
-            - special_infra
 
         Parametrize:
             - backup_mode: [Push, Pull]
@@ -520,7 +457,7 @@ class TestOfflineBackupLifecycle:
         """
 
 
-class TestOfflineBackupSecurityAndScale:
+class TestConcurrentOfflineBackups:
     """Concurrent backups of stopped and running VMs."""
 
     __test__ = False
