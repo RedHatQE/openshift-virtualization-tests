@@ -473,7 +473,7 @@ def restored_vm_from_push_chain(
     finally:
         try:
             delete_restored_vm(vm=restored_vm)
-        except Exception as cleanup_error:
+        except (CbtRestoreError, ApiException) as cleanup_error:
             # Keep a deploy or startup failure when VM deletion also fails.
             if not setup_failed:
                 raise

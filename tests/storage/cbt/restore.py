@@ -61,7 +61,7 @@ LOGGER = getLogger(name=__name__)
 class CbtRestoreError(Exception):
     """A CBT push restore failed.
 
-    Raised when a backup assumption is not met, a required backup resource is missing,
+    Raised when a backup assumption is not met, a required backup field is missing,
     the qcow2 cannot be selected, a qemu-img command fails or its virtual size cannot be read,
     or a restore PVC bind, restore pod start, or cleanup wait times out.
     """
@@ -145,8 +145,8 @@ def read_push_full_backup_image(
 
     Raises:
         CbtRestoreError: When the backup count, type, or volume list is not one full volume; the backup
-            or tracker is missing; the backup does not contain one matching qcow2; or qemu-img info fails
-            or does not return a virtual size. The original error is chained.
+            or tracker has no source VM; the backup does not contain one matching qcow2; or qemu-img info
+            fails or does not return a virtual size. The original error is chained.
     """
     backup = _single_full_backup(backups=backups)
     vm_name = _backed_up_vm_name(backup=backup, namespace=namespace, client=client)
@@ -242,8 +242,6 @@ def _backed_up_vm_name(backup: VirtualMachineBackup, namespace: str, client: Dyn
         source = backup.instance.to_dict()["spec"]["source"]
         source_name = str(source["name"])
         source_kind = source["kind"]
-    except NotFoundError as missing_backup:
-        raise CbtRestoreError(f"Backup {backup.name} not found") from missing_backup
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} has no source VM ({missing_field})") from missing_field
     if source_kind != VirtualMachineBackupTracker.kind:
@@ -251,8 +249,6 @@ def _backed_up_vm_name(backup: VirtualMachineBackup, namespace: str, client: Dyn
     tracker = VirtualMachineBackupTracker(name=source_name, namespace=namespace, client=client)
     try:
         return str(tracker.instance.to_dict()["spec"]["source"]["name"])
-    except NotFoundError as missing_tracker:
-        raise CbtRestoreError(f"Backup tracker {source_name} not found in namespace {namespace}") from missing_tracker
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup tracker {source_name} has no source VM ({missing_field})") from missing_field
 
@@ -263,13 +259,11 @@ def _full_backup_volume_name(backup: VirtualMachineBackup) -> str:
     The backup type is ``includedVolumes[].type``. A full restore requires that volume to be Full.
 
     Raises:
-        CbtRestoreError: When the backup is missing, is not full, or does not record exactly one volume.
-            The original lookup error is chained.
+        CbtRestoreError: When the backup is not full, does not record exactly one volume, or a volume
+            entry is missing a field. The original lookup error is chained.
     """
     try:
         included_volumes = backup.instance.to_dict()["status"]["includedVolumes"]
-    except NotFoundError as missing_backup:
-        raise CbtRestoreError(f"Backup {backup.name} not found") from missing_backup
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} is missing {missing_field}") from missing_field
     try:
@@ -299,8 +293,8 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
         RestoredDiskStorageClassProperties: Storage class, volume mode, and access mode of the boot disk.
 
     Raises:
-        CbtRestoreError: When the boot disk PVC is missing or has no storage class, volume mode,
-            or access mode. A lookup error is chained when one was raised.
+        CbtRestoreError: When the boot disk PVC has no storage class, volume mode, or access mode.
+            A lookup error is chained when one was raised.
     """
     pvc_name = vm.data_volume_template["metadata"]["name"]
     pvc = DataVolume(name=pvc_name, namespace=vm.namespace, client=vm.client).pvc
@@ -309,8 +303,6 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
         storage_class = spec["storageClassName"]
         volume_mode = spec["volumeMode"]
         access_modes = spec["accessModes"]
-    except NotFoundError as missing_pvc:
-        raise CbtRestoreError(f"Source VM boot disk PVC {vm.namespace}/{pvc_name} not found") from missing_pvc
     except KeyError as missing_field:
         raise CbtRestoreError(
             f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has no {missing_field}"
@@ -355,13 +347,10 @@ def _inspect_backup_qcow2(
     """Return the full-backup qcow2 path and its virtual size in bytes.
 
     Raises:
-        CbtRestoreError: When the backup is missing or has no checkpoint name.
-            The original lookup error is chained.
+        CbtRestoreError: When the backup has no checkpoint name. The original lookup error is chained.
     """
     try:
         checkpoint_name = str(backup.instance.to_dict()["status"]["checkpointName"])
-    except NotFoundError as missing_backup:
-        raise CbtRestoreError(f"Backup {backup.name} not found") from missing_backup
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} is missing {missing_field}") from missing_field
     backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
