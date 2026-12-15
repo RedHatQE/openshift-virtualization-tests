@@ -21,7 +21,7 @@ class TestConnectivityLinuxBridge:
         vm_linux_bridge_attached_vmb_destination,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-532 # <skip-jira-utils-check>
         Polarion: CNV-11122
 
         Verify the Linux bridge interface connectivity while the pod network connectivity is preserved
@@ -45,7 +45,7 @@ class TestConnectivityLinuxBridge:
         vm_linux_bridge_attached_vmb_destination,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-532 # <skip-jira-utils-check>
         Polarion: CNV-11123
         """
         assert_ping_successful(
@@ -66,7 +66,7 @@ class TestConnectivityLinuxBridge:
         vm_linux_bridge_attached_vmb_destination,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/KNIP-532 # <skip-jira-utils-check>
         Polarion: CNV-11131
         """
         assert_no_ping(

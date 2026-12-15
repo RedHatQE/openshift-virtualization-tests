@@ -161,7 +161,7 @@ class TestNegatives:
 @pytest.mark.s390x
 def test_kmp_down(unprivileged_client, namespace, kmp_down):
     """
-    Jira: https://redhat.atlassian.net/browse/KNIP-203 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-11499 # <skip-jira-utils-check>
     Polarion: CNV-4405
     """
     with pytest.raises(ApiException):
