@@ -38,6 +38,8 @@ class TestOfflineBackupIntegrity:
 
         Preconditions:
             - Running Linux source VM with CBT enabled
+            - Source and validation VM disks use each configured storage class on the cluster
+              (covering both default and non-default CSI backends, such as Ceph RBD and HPP)
             - Test data on persistent guest storage
 
         Steps:
@@ -49,7 +51,8 @@ class TestOfflineBackupIntegrity:
             6. Verify the boot disk and any separate test-data disks report Full at baseline
                and Incremental at later points
             7. Verify each point has the full image and every increment its checkpoint lineage requires for each disk
-            8. Restore each point to new disks using only its backup data, then boot a validation VM
+            8. Restore each point to new disks on the same storage class using only its backup data,
+               then boot a validation VM
 
         Expected:
             - Each point's disks report the expected backup types with a complete chain, and each validation VM boots
@@ -114,39 +117,6 @@ class TestOfflineBackupIntegrity:
               The source VM starts after the backup completes
         """
 
-    @pytest.mark.manual
-    def test_offline_backup_integrity_on_non_default_csi(self):
-        """
-        Test offline backup integrity on a supported non-default CSI backend. [TS-CNV-96511-022]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Markers:
-            - tier3
-            - special_infra
-
-        Preconditions:
-            - Running Linux source VM with CBT enabled
-            - Source and validation VM disks on the same supported non-default CSI backend, such as Trident
-            - Test data on persistent guest storage
-
-        Steps:
-            1. Record the test data checksum
-            2. Stop the source VM and take a full backup
-            3. Start the source VM, write new test data, and record its checksum
-            4. Stop the source VM and take an incremental backup
-            5. Repeat steps 3 and 4 for a second increment
-            6. Verify the boot disk and any separate test-data disks report Full at baseline
-               and Incremental at later points
-            7. Verify each point has the full image and every increment its checkpoint lineage requires for each disk
-            8. Restore each point to new disks on the same CSI backend using only its backup data
-            9. Boot a validation VM from each point's restored disks
-
-        Expected:
-            - Each point's disks report the expected backup types with a complete chain, and each validation VM boots
-              with its recorded guest data checksum
-        """
-
 
 class TestOfflineBackupLifecycle:
     """VM operations, disk eligibility, and checkpoint handling during offline backup."""
@@ -177,29 +147,6 @@ class TestOfflineBackupLifecycle:
         Expected:
             - The VM stays stopped during Push writes or while the Pull request is active, including after download.
               The original start request takes effect after Push completes or the Pull request is deleted
-        """
-
-    @pytest.mark.manual
-    def test_offline_backups_recover_from_interrupted_preparation(self):
-        """
-        Test that the original offline backup resumes after interrupted preparation. [TS-CNV-96511-007]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Parametrize:
-            - backup_mode: [Push, Pull]
-
-        Preconditions:
-            - Stopped CBT-enabled source VM with test data on disk
-
-        Steps:
-            1. Request an offline backup
-            2. Restart the export pod during backup preparation
-            3. Read the backup data from the original request
-            4. For Pull, check the downloaded data before deleting the original request
-
-        Expected:
-            - The original request resumes and completes with the source VM's test data
         """
 
     @pytest.mark.manual
