@@ -63,6 +63,7 @@ from utilities.constants.os_matrix import (
     IMAGE_NAME_STR,
     OS_VERSION_STR,
 )
+from utilities.constants.storage import StorageClassNames
 from utilities.constants.tekton import (
     TEKTON_AVAILABLE_PIPELINEREF,
     TEKTON_AVAILABLE_TASKS,
@@ -154,6 +155,9 @@ class TestConstants:
         assert HOSTPATH_PROVISIONER == "hostpath-provisioner"
         assert HOSTPATH_PROVISIONER_CSI == "hostpath-provisioner-csi"
         assert HOSTPATH_PROVISIONER_OPERATOR == "hostpath-provisioner-operator"
+        assert StorageClassNames.KUBEVIRT_CSI == "kubevirt-csi", (
+            "KUBEVIRT_CSI storage class name must be 'kubevirt-csi'"
+        )
 
     def test_operator_health_impact_values(self):
         """Test operator health impact values are defined."""
