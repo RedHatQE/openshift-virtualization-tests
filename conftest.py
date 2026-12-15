@@ -63,6 +63,7 @@ from utilities.pytest_utils import (
     get_matrix_params,
     get_tests_cluster_markers,
     mark_nmstate_dependent_tests,
+    patch_paramiko_for_fips,
     reorder_early_fixtures,
     run_in_progress_config_map,
     separator,
@@ -580,6 +581,8 @@ def remove_tests_from_list(items: list[Item], filter_str: str) -> tuple[list[Ite
 
 
 def pytest_configure(config):
+    patch_paramiko_for_fips()
+
     # test_deprecation_audit_logs should always run regardless the path that passed to pytest.
     deprecation_tests_dir_path = "tests/deprecated_api"
     file_or_dir = config.option.file_or_dir
