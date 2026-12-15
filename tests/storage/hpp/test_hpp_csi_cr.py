@@ -5,10 +5,14 @@ Test suite to verify the Hostpath Provisioner CSI Custom Resource permutations
 import io
 import logging
 import os
+from collections.abc import Generator
 
 import pytest
 import yaml
+from kubernetes.dynamic import DynamicClient
 from ocp_resources.hostpath_provisioner import HostPathProvisioner
+from ocp_resources.namespace import Namespace
+from ocp_resources.node import Node
 from ocp_resources.storage_class import StorageClass
 from timeout_sampler import TimeoutExpiredError
 
@@ -40,7 +44,12 @@ pytestmark = [
 
 
 @pytest.fixture(scope="module")
-def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nodes, hostpath_provisioner_scope_module):
+def deteled_hostpath_provisioner_cr(
+    admin_client: DynamicClient,
+    hco_namespace: Namespace,
+    schedulable_nodes: list[Node],
+    hostpath_provisioner_scope_module: HostPathProvisioner,
+) -> Generator[bool]:
     """
     Delete the pre-existing HPP CR before the module tests and restore it when they finish.
 
@@ -95,8 +104,11 @@ def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nod
 
 @pytest.fixture(scope="module")
 def verified_deleted_hostpath_provisioner_cr(
-    deteled_hostpath_provisioner_cr, admin_client, hco_namespace, schedulable_nodes
-):
+    deteled_hostpath_provisioner_cr: bool,
+    admin_client: DynamicClient,
+    hco_namespace: Namespace,
+    schedulable_nodes: list[Node],
+) -> Generator[None]:
     """Verify the deleted HPP CR's workloads are gone and its pool PVCs remain Bound."""
     verify_hpp_cr_deleted_successfully(
         hco_namespace=hco_namespace,
@@ -109,8 +121,11 @@ def verified_deleted_hostpath_provisioner_cr(
 
 @pytest.fixture(scope="module")
 def cleaned_up_original_hpp_cr(
-    verified_deleted_hostpath_provisioner_cr, deteled_hostpath_provisioner_cr, admin_client, hco_namespace
-):
+    verified_deleted_hostpath_provisioner_cr: None,
+    deteled_hostpath_provisioner_cr: bool,
+    admin_client: DynamicClient,
+    hco_namespace: Namespace,
+) -> Generator[None]:
     """Delete the HPP pool PVCs and PVs left behind by the original CR, if it used pvcTemplate storage pools."""
     if deteled_hostpath_provisioner_cr:
         clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
@@ -118,7 +133,9 @@ def cleaned_up_original_hpp_cr(
 
 
 @pytest.fixture()
-def hpp_csi_cr_pool_resources_cleanup(admin_client, hco_namespace):
+def hpp_csi_cr_pool_resources_cleanup(
+    admin_client: DynamicClient, hco_namespace: Namespace
+) -> Generator[dict[str, bool]]:
     """
     Delete the HPP pool PVCs and PVs left behind after the function-scoped HPP CR is deleted.
 
