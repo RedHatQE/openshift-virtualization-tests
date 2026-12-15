@@ -310,6 +310,7 @@ def pipelinerun_from_pipeline_template(
             prefix=WINDOWS_EFI_INSTALLER_STR,
             namespace=custom_pipeline_namespace.name,
             api_resource_name=VirtualMachine,
+            client=admin_client,
         )
         if vm.exists
     ]
@@ -319,6 +320,7 @@ def pipelinerun_from_pipeline_template(
             prefix=pipeline_dv_name,
             namespace=custom_pipeline_namespace.name,
             api_resource_name=DataVolume,
+            client=admin_client,
         )
     ]
 
