@@ -118,12 +118,31 @@ def cleaned_up_original_hpp_cr(
 
 
 @pytest.fixture()
+def hpp_csi_cr_pool_resources_cleanup(admin_client, hco_namespace):
+    """
+    Delete the HPP pool PVCs and PVs left behind after the function-scoped HPP CR is deleted.
+
+    hpp_csi_custom_resource requests this fixture, so this teardown runs after that fixture
+    deletes the CR and verifies the deletion, including when the verification fails.
+
+    Yields:
+        dict: shared state where hpp_csi_custom_resource records whether its CR uses pvcTemplate
+            storage pools; cleanup runs only in that case.
+    """
+    hpp_cr_state = {"is_cr_with_pvc_template": False}
+    yield hpp_cr_state
+    if hpp_cr_state["is_cr_with_pvc_template"]:
+        clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
+
+
+@pytest.fixture()
 def hpp_csi_custom_resource(
     request,
     admin_client,
     schedulable_nodes,
     hco_namespace,
     cleaned_up_original_hpp_cr,
+    hpp_csi_cr_pool_resources_cleanup,
 ):
     """
     Creates HPP CSI Custom resource from yaml
@@ -131,9 +150,9 @@ def hpp_csi_custom_resource(
     file_path = os.path.abspath(f"tests/storage/hpp/manifests/{request.param}")
     assert os.path.exists(file_path)
 
-    is_cr_with_pvc_template = False
     with HostPathProvisioner(yaml_file=file_path, client=admin_client) as hpp_csi_cr:
         is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hpp_csi_cr)
+        hpp_csi_cr_pool_resources_cleanup["is_cr_with_pvc_template"] = is_cr_with_pvc_template
         verify_hpp_cr_installed_successfully(
             hco_namespace=hco_namespace,
             schedulable_nodes=schedulable_nodes,
@@ -148,8 +167,6 @@ def hpp_csi_custom_resource(
         admin_client=admin_client,
         is_hpp_cr_with_pvc_template=is_cr_with_pvc_template,
     )
-    if is_cr_with_pvc_template:
-        clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
 
 
 @pytest.fixture(scope="module")
