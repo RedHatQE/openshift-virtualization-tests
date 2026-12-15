@@ -614,10 +614,21 @@ def get_ip_from_vm_or_virt_handler_pod(family, vm=None, virt_handler_pod=None):
         raise ValueError("must send VM or virt-handler pod")
 
     if vm:
-        addr_list = vm.vmi.interfaces[0]["ipAddresses"]
-    else:
-        addr_list = [ip_addr["ip"] for ip_addr in virt_handler_pod.instance.status.podIPs]
+        # Fedora 43 guest agent reports IPs later than the AgentConnected condition,
+        # so the address list must be polled instead of read once.
+        ip_family = 4 if family == IPV4_STR else 6
 
+        sampler = TimeoutSampler(wait_timeout=TIMEOUT_2MIN, sleep=1, func=lambda: vm.vmi.interfaces[0]["ipAddresses"])
+        try:
+            for ip_addresses in sampler:
+                for ip_address in ip_addresses or []:
+                    ip = ipaddress.ip_interface(address=ip_address)
+                    if ip.version == ip_family:
+                        return str(ip.ip)
+        except TimeoutExpiredError:
+            return None
+
+    addr_list = [ip_addr["ip"] for ip_addr in virt_handler_pod.instance.status.podIPs]
     ip_list = [ip for ip in addr_list if get_valid_ip_address(dst_ip=ip, family=family)]
     return ip_list[0] if ip_list else None
 
