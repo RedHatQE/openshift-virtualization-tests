@@ -96,6 +96,10 @@ class ResourceEditorValidateHCOReconcile(ResourceEditor):
         LOGGER.info(f"Patches: {self.patches}")
 
     def update(self, backup_resources: bool = False) -> None:
+        if self.wait_for_reconcile_post_update:
+            # restore-on-timeout below is a no-op without backups; direct update() callers
+            # default to backup_resources=False, so force a backup whenever the wait is on
+            backup_resources = True
         super().update(backup_resources=backup_resources)
         if self.wait_for_reconcile_post_update:
             try:
