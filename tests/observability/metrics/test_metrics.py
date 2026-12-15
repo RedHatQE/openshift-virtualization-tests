@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from tests.observability.metrics.constants import (
@@ -10,11 +12,12 @@ from tests.observability.metrics.utils import (
     assert_vm_metric_labels,
     compare_kubevirt_vmi_info_metric_with_vm_info,
     get_metric_uid,
-    wait_for_metric_absent,
-    wait_for_metric_label_value_change,
+    wait_for_fresh_metric_uid,
+    wait_for_metric_label_value,
 )
 from tests.utils import create_vms
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
+from utilities.infra import unique_name
 from utilities.monitoring import validate_metrics_value
 from utilities.virt import VirtualMachineForTests, fedora_vm_body, migrate_vm_and_verify, running_vm
 
@@ -156,7 +159,9 @@ class TestVMIMetricsLinuxVms:
         vm_uid = single_metric_vm.instance.metadata.uid
         joined_uid = get_metric_uid(
             prometheus=prometheus,
-            metric_name=KUBEVIRT_VMI_MEMORY_UNUSED_BYTES_JOIN_VM_INFO_BY_UID.format(vm_name=single_metric_vm.name),
+            metric_name=KUBEVIRT_VMI_MEMORY_UNUSED_BYTES_JOIN_VM_INFO_BY_UID.format(
+                vm_name=single_metric_vm.name, namespace=single_metric_vm.namespace
+            ),
         )
         assert joined_uid == vm_uid, f"Joined query uid {joined_uid} != VM uid {vm_uid}"
 
@@ -252,8 +257,11 @@ class TestVMIMetricsWindowsVms:
 
 @pytest.fixture()
 def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
+    # Unique name per invocation: single_metrics_namespace is module-scoped and shared across
+    # this module's tests, so a fixed name would let a prior test's not-yet-stale series
+    # satisfy this test's queries.
     vm = create_vms(
-        name_prefix="test-vm-info-uid-lifecycle",
+        name_prefix=unique_name(name="test-vm-info-uid-lifecycle"),
         namespace_name=single_metrics_namespace.name,
         client=unprivileged_client,
         vm_count=1,
@@ -311,31 +319,32 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         vmi_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
 
         vm.stop(wait=True)
-        wait_for_metric_absent(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
+        validate_metrics_value(
+            prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name), expected_value=0
+        )
         vm_info_uid_2 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
 
         running_vm(vm=vm)
-        vmi_info_uid_2 = wait_for_metric_label_value_change(
+        new_vmi_uid = vm.vmi.instance.metadata.uid
+        wait_for_metric_label_value(
             prometheus=prometheus,
             metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name),
             label="uid",
-            previous_value=vmi_info_uid_1,
+            expected_value=new_vmi_uid,
         )
         vm_info_uid_3 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
 
         assert vm_info_uid_2 == vm_info_uid_1, (
             f"kubevirt_vm_info uid changed after stop: {vm_info_uid_2} != {vm_info_uid_1}"
         )
-        assert vmi_info_uid_2 != vmi_info_uid_1, (
-            f"kubevirt_vmi_info uid did not change after start: {vmi_info_uid_2} == {vmi_info_uid_1}"
-        )
+        assert new_vmi_uid != vmi_info_uid_1, f"VMI uid did not change after start: {new_vmi_uid} == {vmi_info_uid_1}"
         assert vm_info_uid_3 == vm_info_uid_1, (
             f"kubevirt_vm_info uid changed after start: {vm_info_uid_3} != {vm_info_uid_1}"
         )
 
     @pytest.mark.sno
     def test_vm_info_series_replaced_after_delete_and_recreate_with_same_name(
-        self, prometheus, vm_for_info_metric_uid_lifecycle, unprivileged_client
+        self, prometheus, unprivileged_client, vm_for_info_metric_uid_lifecycle
     ):
         """
         Test that deleting a virtual machine and recreating a new virtual machine with the same
@@ -363,6 +372,10 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         old_uid = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
 
         vm.clean_up()
+        # teardown=False: the replacement VM keeps the same name/namespace as `vm`, so the
+        # vm_for_info_metric_uid_lifecycle fixture's own `vm.clean_up()` (name/namespace-based,
+        # not object-identity-based) deletes it at teardown; a second, local teardown here
+        # would double-delete.
         with VirtualMachineForTests(
             client=unprivileged_client,
             name=vm.name,
@@ -372,15 +385,18 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         ) as new_vm:
             running_vm(vm=new_vm)
 
-        new_uid = wait_for_metric_label_value_change(
+        new_uid = new_vm.instance.metadata.uid
+        wait_for_metric_label_value(
             prometheus=prometheus,
             metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name),
             label="uid",
-            previous_value=old_uid,
+            expected_value=new_uid,
         )
 
         assert new_uid != old_uid, f"kubevirt_vm_info uid unchanged after recreate: {new_uid} == {old_uid}"
-        wait_for_metric_absent(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO_BY_UID.format(uid=old_uid))
+        validate_metrics_value(
+            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO_BY_UID.format(uid=old_uid), expected_value=0
+        )
 
     def test_vm_and_vmi_info_uid_unchanged_across_live_migration(
         self, prometheus, admin_client, vm_for_info_metric_uid_lifecycle
@@ -412,9 +428,18 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         vmi_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
 
         migrate_vm_and_verify(vm=vm, client=admin_client)
+        # A query's evaluation time is not the returned sample's scrape time: right after
+        # migration completes, a query can still return a sample scraped before migration
+        # started. Wait for a sample scraped after migration completed so this actually
+        # exercises the post-migration metric state instead of re-reading a stale one.
+        migration_completed_at = time.time()
 
-        vm_info_uid_2 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
-        vmi_info_uid_2 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
+        vm_info_uid_2 = wait_for_fresh_metric_uid(
+            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name), since=migration_completed_at
+        )
+        vmi_info_uid_2 = wait_for_fresh_metric_uid(
+            prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name), since=migration_completed_at
+        )
 
         assert vm_info_uid_2 == vm_info_uid_1, (
             f"kubevirt_vm_info uid changed after live migration: {vm_info_uid_2} != {vm_info_uid_1}"
