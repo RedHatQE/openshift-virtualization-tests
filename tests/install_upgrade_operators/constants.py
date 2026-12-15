@@ -34,9 +34,6 @@ EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES = {
     "VideoConfig",
     "HotplugVolumes",
 }
-# DeclarativeHotplugVolumes replaces HotplugVolumes on clusters where
-# declarativeHotplugVolumes is enabled in HCO. Detected dynamically by the expected_value fixture.
-KUBEVIRT_FEATUREGATE_VARIANTS = {"DeclarativeHotplugVolumes"}
 S390X_SPECIFIC_KUBEVIRT_FEATUREGATES = {"SecureExecution"}
 EXPECTED_CDI_HARDCODED_FEATUREGATES = {
     "DataVolumeClaimAdoption",

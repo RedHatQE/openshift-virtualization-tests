@@ -14,7 +14,6 @@ from pytest_testconfig import py_config
 
 from tests.install_upgrade_operators.constants import (
     EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES,
-    KUBEVIRT_FEATUREGATE_VARIANTS,
     RESOURCE_NAME_STR,
     RESOURCE_NAMESPACE_STR,
     RESOURCE_TYPE_STR,
@@ -293,30 +292,15 @@ def jira_75721_open():
     return is_jira_open(jira_id="CNV-75721")
 
 
-@pytest.fixture(scope="session")
-def kubevirt_active_featuregates(admin_client, hco_namespace):
-    """Return the current KubeVirt featureGates before any test modification.
-
-    Needed because CNV 4.21 clusters differ in which hardcoded featuregates
-    HCO propagates to KubeVirt (see KUBEVIRT_FEATUREGATE_VARIANTS in constants).
-
-    Returns:
-        set[str]: Current featureGates from the KubeVirt CR, or empty set if unset.
-    """
-    kv = get_hyperconverged_kubevirt(admin_client=admin_client, hco_namespace=hco_namespace)
-    fgs = kv.instance.spec.configuration.developerConfiguration.featureGates
-    return set(fgs) if fgs else set()
-
-
 @pytest.fixture()
-def expected_value(request, is_s390x_cluster, kubevirt_active_featuregates):
+def expected_value(request, is_s390x_cluster, hyperconverged_resource_scope_session):
     expected = request.param.copy()
     if request.param == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES:
         if is_s390x_cluster:
             expected |= S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
-        # Different CNV 4.21 clusters differ in whether HCO uses DeclarativeHotplugVolumes or HotplugVolumes.
-        if "DeclarativeHotplugVolumes" in kubevirt_active_featuregates:
-            expected = (expected - {"HotplugVolumes"}) | KUBEVIRT_FEATUREGATE_VARIANTS
+        hco_fgs = hyperconverged_resource_scope_session.instance.to_dict()["spec"].get("featureGates", {})
+        if hco_fgs.get("declarativeHotplugVolumes", False):
+            expected = (expected - {"HotplugVolumes"}) | {"DeclarativeHotplugVolumes"}
     return expected
 
 
