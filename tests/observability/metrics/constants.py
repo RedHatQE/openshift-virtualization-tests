@@ -14,6 +14,11 @@ KUBEVIRT_VMI_FILESYSTEM_BYTES_WITH_MOUNT_POINT = (
 )
 KUBEVIRT_VMI_INFO = "kubevirt_vmi_info{{name='{vm_name}'}}"
 KUBEVIRT_VM_INFO = "kubevirt_vm_info{{name='{vm_name}'}}"
+KUBEVIRT_VMI_MEMORY_UNUSED_BYTES_JOIN_VM_INFO_BY_UID = (
+    "kubevirt_vmi_memory_unused_bytes{{name='{vm_name}'}} * on(namespace,name) group_left(uid) "
+    "kubevirt_vm_info{{name='{vm_name}'}}"
+)
+KUBEVIRT_VM_INFO_BY_UID = "kubevirt_vm_info{{uid='{uid}'}}"
 KUBEVIRT_VMI_STATUS_ADDRESSES = "kubevirt_vmi_status_addresses{{name='{vm_name}'}}"
 KUBEVIRT_VMI_MIGRATION_DATA_PROCESSED_BYTES = "kubevirt_vmi_migration_data_processed_bytes{{name='{vm_name}'}}"
 KUBEVIRT_VMI_MIGRATION_DATA_REMAINING_BYTES = "kubevirt_vmi_migration_data_remaining_bytes{{name='{vm_name}'}}"

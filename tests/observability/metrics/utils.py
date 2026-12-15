@@ -572,7 +572,54 @@ def get_metric_labels_non_empty_value(prometheus: Prometheus, metric_name: str) 
     except TimeoutExpiredError:
         LOGGER.info(f"Metric value of: {metric_name} is: {sample}, expected value: non empty value.")
         raise
-    return {}
+    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty value")
+
+
+def get_metric_uid(prometheus: Prometheus, metric_name: str) -> str:
+    return get_metric_labels_non_empty_value(prometheus=prometheus, metric_name=metric_name)["uid"]
+
+
+def wait_for_metric_absent(prometheus: Prometheus, metric_name: str) -> None:
+    samples = TimeoutSampler(
+        wait_timeout=TIMEOUT_5MIN,
+        sleep=TIMEOUT_30SEC,
+        func=prometheus.query_sampler,
+        query=metric_name,
+    )
+    sample = None
+    try:
+        for sample in samples:
+            if not sample:
+                return
+    except TimeoutExpiredError:
+        LOGGER.error(f"Metric {metric_name} did not become absent, last result: {sample}")
+        raise
+
+
+def wait_for_metric_label_value_change(
+    prometheus: Prometheus, metric_name: str, label: str, previous_value: str
+) -> str:
+    samples = TimeoutSampler(
+        wait_timeout=TIMEOUT_5MIN,
+        sleep=TIMEOUT_30SEC,
+        func=prometheus.query_sampler,
+        query=metric_name,
+    )
+    sample = None
+    try:
+        for sample in samples:
+            for entry in sample or []:
+                metric = entry.get("metric")
+                if metric:
+                    current_value = metric.get(label)
+                    if current_value not in (None, previous_value):
+                        return current_value
+    except TimeoutExpiredError:
+        LOGGER.error(f"Metric {metric_name} label {label} did not change from {previous_value}, last result: {sample}")
+        raise
+    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    raise TimeoutExpiredError(value=f"Metric {metric_name} label {label} did not change from {previous_value}")
 
 
 @contextmanager
