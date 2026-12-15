@@ -26,6 +26,7 @@ from utilities.constants.instance_types import (
 )
 from utilities.exceptions import MissingEnvironmentVariableError, UnsupportedCPUArchitectureError
 from utilities.pytest_utils import (
+    INI_MARKER_COUNT_KEY,
     _validate_storage_class_options,
     assert_incremental_classes_fully_collected,
     attach_datadog_junit_markers,
@@ -3719,7 +3720,20 @@ class TestAttachDatadogJunitMarkers:
         mock_logger: MagicMock,
     ) -> None:
         """Attaches sorted deduplicated marker properties idempotently while preserving existing properties."""
-        config = SimpleNamespace(option=SimpleNamespace(xmlpath="/tmp/junit.xml"))
+        ini_markers = [
+            "virt: virt tests",
+            "gating: gating tests",
+            "parametrize(argnames, argvalues): param",
+            "usefixtures(*names): fixtures",
+            "xfail(condition): expected fail",
+            "skip(reason=None): skip test",
+            "dependency: dep",
+        ]
+        config = SimpleNamespace(
+            option=SimpleNamespace(xmlpath="/tmp/junit.xml"),
+            stash={INI_MARKER_COUNT_KEY: 2},
+            getini=lambda name: ini_markers if name == "markers" else [],
+        )
         unhashable_prop = ("metadata", {"nested": ["value"]})
         annotated_markers = ("virt", "gating", "virt", "jira", "polarion", "parametrize", "usefixtures", "xfail")
         annotated_item = SimpleNamespace(
@@ -3746,4 +3760,29 @@ class TestAttachDatadogJunitMarkers:
         expected_summary = "Recorded Datadog JUnit XML marker properties for 2 collected tests"
         assert mock_logger.info.call_args.args[0] == expected_summary, (
             f"Unexpected summary info log: {mock_logger.info.call_args.args[0]}"
+        )
+
+    def test_attach_excludes_any_plugin_marker_registered_after_configure(self) -> None:
+        """Excludes any plugin marker registered after INI_MARKER_COUNT_KEY while emitting configured markers."""
+        ini_markers = [
+            "custom_project: from -c",
+            "custom_plugin(arg): added by plugin",
+        ]
+        config = SimpleNamespace(
+            option=SimpleNamespace(xmlpath="/tmp/junit.xml"),
+            stash={INI_MARKER_COUNT_KEY: 1},
+            getini=lambda name: ini_markers if name == "markers" else [],
+        )
+        item = SimpleNamespace(
+            user_properties=[],
+            iter_markers=lambda: [
+                SimpleNamespace(name="custom_project"),
+                SimpleNamespace(name="custom_plugin"),
+            ],
+        )
+
+        attach_datadog_junit_markers(config=config, items=[item])
+
+        assert item.user_properties == [("dd_tags[test.marker.custom_project]", "true")], (
+            f"Expected only configured marker to be emitted, got {item.user_properties}"
         )

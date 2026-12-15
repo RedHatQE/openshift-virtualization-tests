@@ -52,6 +52,7 @@ from utilities.exceptions import MissingEnvironmentVariableError, StorageSanityE
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
 from utilities.pytest_utils import (
+    INI_MARKER_COUNT_KEY,
     _inject_failure_junit,
     assert_incremental_classes_fully_collected,
     attach_datadog_junit_markers,
@@ -531,7 +532,9 @@ def mark_tests_by_team(item: Item) -> None:
             item.add_marker(marker=team)
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    config.stash[INI_MARKER_COUNT_KEY] = len(config.getini(name="markers"))
     patch_paramiko_for_fips()
 
     # test_deprecation_audit_logs should always run regardless the path that passed to pytest.

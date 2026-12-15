@@ -66,37 +66,7 @@ from utilities.os_utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
-
-# Exclude pytest built-in/plugin markers, execution-ordering, data-collection plumbing, and value-bearing ID markers.
-EXCLUDED_JUNIT_MARKERS: frozenset[str] = frozenset({
-    # Pytest built-in and plugin markers
-    "anyio",
-    "benchmark",
-    "dependency",
-    "filterwarnings",
-    "no_cover",
-    "order",
-    "parametrize",
-    "repeat",
-    "skip",
-    "skipif",
-    "timeout",
-    "tryfirst",
-    "trylast",
-    "usefixtures",
-    "xdist_group",
-    "xfail",
-    # Repo plumbing, ordering, and value-bearing ID markers
-    "data_collector_scope",
-    "early",
-    "first",
-    "incremental",
-    "jira",
-    "last",
-    "polarion",
-    "skip_must_gather_collection",
-})
-
+INI_MARKER_COUNT_KEY: pytest.StashKey[int] = pytest.StashKey()
 
 _failure_info: _FailureInfoDict | None = None
 
@@ -535,8 +505,9 @@ def attach_datadog_junit_markers(
 ) -> None:
     """Attach test markers as Datadog JUnit XML properties when --junitxml is enabled.
 
-    Excludes EXCLUDED_JUNIT_MARKERS and emits sorted, deduplicated, idempotent dd_tags[test.marker.<name>]="true"
-    entries on item.user_properties.
+    Excludes pytest built-in/plugin markers (registered after pytest_configure) and repo plumbing,
+    ordering, and value-bearing ID markers, emitting sorted, deduplicated, idempotent
+    dd_tags[test.marker.<name>]="true" entries on item.user_properties.
 
     Args:
         config: Pytest configuration object.
@@ -545,9 +516,26 @@ def attach_datadog_junit_markers(
     if not getattr(config.option, "xmlpath", None):
         return
 
+    excluded_repo_markers = frozenset({
+        "data_collector_scope",
+        "early",
+        "first",
+        "incremental",
+        "jira",
+        "last",
+        "order",
+        "polarion",
+        "skip_must_gather_collection",
+    })
+    ini_marker_count = config.stash[INI_MARKER_COUNT_KEY]
+    plugin_markers = {
+        line.partition(":")[0].partition("(")[0].strip() for line in config.getini(name="markers")[ini_marker_count:]
+    }
+    excluded_markers = excluded_repo_markers | plugin_markers
+
     for item in items:
         existing_property_names = {prop_name for prop_name, _prop_value in item.user_properties}
-        for marker_name in sorted({marker.name for marker in item.iter_markers()} - EXCLUDED_JUNIT_MARKERS):
+        for marker_name in sorted({marker.name for marker in item.iter_markers()} - excluded_markers):
             property_name = f"dd_tags[test.marker.{marker_name}]"
             if property_name not in existing_property_names:
                 item.user_properties.append((property_name, "true"))
