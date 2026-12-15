@@ -5,6 +5,7 @@ from tarfile import ReadError
 from typing import TYPE_CHECKING
 from zipfile import BadZipFile
 
+import requests
 from kubernetes.dynamic import DynamicClient
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
@@ -101,8 +102,8 @@ def validate_custom_cli_downloads_urls_downloadable(
     Validates that custom console CLI download URLs can be downloaded and extracted.
 
     Uses TimeoutSampler to retry each download because the route may not be ready
-    immediately after HCO updates the ConsoleCLIDownload resource, causing the route
-    to return HTTP 200 with error HTML that only fails at archive extraction time.
+    immediately after HCO updates the ConsoleCLIDownload resource. The route can
+    return a 503 or HTTP 200 with error HTML that only fails at archive extraction time.
 
     Args:
         urls: List of download URLs to validate.
@@ -119,6 +120,7 @@ def validate_custom_cli_downloads_urls_downloadable(
             sleep=TIMEOUT_10SEC,
             func=download_and_extract_file_from_cluster,
             exceptions_dict={
+                requests.exceptions.HTTPError: [],
                 ReadError: [],
                 BadZipFile: [],
                 EOFError: [],
