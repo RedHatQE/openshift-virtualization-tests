@@ -6,11 +6,9 @@ from logging import getLogger
 from typing import TYPE_CHECKING
 
 import pytest
-from kubernetes.client.exceptions import ApiException
 from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.secret import Secret
 from pytest_testconfig import config as py_config
-from timeout_sampler import TimeoutExpiredError
 
 from tests.storage.cbt.constants import (
     CBT_BACKUP_TYPE_FULL,
@@ -18,7 +16,6 @@ from tests.storage.cbt.constants import (
     CBT_ENABLED_LABEL,
 )
 from tests.storage.cbt.restore import (
-    CbtRestoreError,
     delete_restore_target_pvc,
     delete_restored_vm,
     read_push_full_backup_image,
@@ -385,7 +382,8 @@ def restore_target_pvc(
         PersistentVolumeClaim: Restore target PVC.
 
     Raises:
-        CbtRestoreError: When the PVC delete times out.
+        CbtRestoreError: When the PVC delete times out after the PVC was created.
+        ApiException: When PVC deletion is rejected after the PVC was created.
     """
     target_pvc = restore_target_pvc_handle(
         vm_name=push_full_backup_image.vm_name,
@@ -403,13 +401,7 @@ def restore_target_pvc(
         setup_failed = False
         yield target_pvc
     finally:
-        try:
-            delete_restore_target_pvc(pvc=target_pvc)
-        except (CbtRestoreError, ApiException) as cleanup_error:
-            # Keep a deploy failure when PVC deletion also fails.
-            if not setup_failed:
-                raise
-            LOGGER.error(f"Restore PVC {target_pvc.name} cleanup failed: {cleanup_error}")
+        delete_restore_target_pvc(pvc=target_pvc, preserve_setup_error=setup_failed)
 
 
 @pytest.fixture()
@@ -456,7 +448,9 @@ def restored_vm_from_push_chain(
         VirtualMachineForTests: Restored RHEL VM.
 
     Raises:
-        CbtRestoreError: When the restored VM is still present after deletion.
+        CbtRestoreError: When the restored VM is still present after a successful start.
+        ApiException: When deletion is rejected after a successful start.
+        TimeoutExpiredError: When stopping the VM times out after a successful start.
     """
     LOGGER.info(f"Creating restored VM {push_full_backup_image.vm_name} from PVC {restored_push_disk.name}")
     restored_vm = restored_vm_handle(
@@ -472,13 +466,7 @@ def restored_vm_from_push_chain(
         setup_failed = False
         yield restored_vm
     finally:
-        try:
-            delete_restored_vm(vm=restored_vm)
-        except (CbtRestoreError, ApiException, TimeoutExpiredError) as cleanup_error:
-            # Keep a deploy or startup failure when VM deletion also fails.
-            if not setup_failed:
-                raise
-            LOGGER.error(f"Restored VM {restored_vm.name} cleanup failed: {cleanup_error}")
+        delete_restored_vm(vm=restored_vm, preserve_setup_error=setup_failed)
 
 
 @pytest.fixture()

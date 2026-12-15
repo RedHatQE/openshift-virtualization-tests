@@ -17,6 +17,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic.exceptions import NotFoundError
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.exceptions import ExecOnPodError
@@ -182,30 +183,45 @@ def start_restored_vm(vm: VirtualMachineForTests) -> None:
     running_vm(vm=vm, ssh_timeout=TIMEOUT_5MIN)
 
 
-def delete_restored_vm(vm: VirtualMachineForTests) -> None:
+def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = False) -> None:
     """Delete a restored VM and require that it is gone.
 
     Args:
         vm: Restored VM to delete.
+        preserve_setup_error: When True, log a cleanup failure and return so an earlier setup error stays raised.
 
     Raises:
-        CbtRestoreError: When the VM is still present after deletion.
+        CbtRestoreError: When the VM is still present after deletion and preserve_setup_error is False.
+        ApiException: When the API rejects deletion and preserve_setup_error is False.
+        TimeoutExpiredError: When stopping the VM times out and preserve_setup_error is False.
     """
-    vm.clean_up(wait=True)
-    require_vm_deleted(vm=vm)
+    try:
+        vm.clean_up(wait=True)
+        require_vm_deleted(vm=vm)
+    except (CbtRestoreError, ApiException, TimeoutExpiredError) as cleanup_error:
+        if not preserve_setup_error:
+            raise
+        LOGGER.error(f"Restored VM {vm.name} cleanup failed: {cleanup_error}")
 
 
-def delete_restore_target_pvc(pvc: PersistentVolumeClaim) -> None:
+def delete_restore_target_pvc(pvc: PersistentVolumeClaim, preserve_setup_error: bool = False) -> None:
     """Delete a restore target PVC and wait until it is gone.
 
     Args:
         pvc: Restore target PVC to delete.
+        preserve_setup_error: When True, log a cleanup failure and return so an earlier setup error stays raised.
 
     Raises:
-        CbtRestoreError: When the PVC delete times out.
+        CbtRestoreError: When the PVC delete times out and preserve_setup_error is False.
+        ApiException: When the API rejects deletion and preserve_setup_error is False.
     """
-    if not pvc.clean_up(wait=True):
-        raise CbtRestoreError(f"Timed out deleting restore PVC {pvc.namespace}/{pvc.name}")
+    try:
+        if not pvc.clean_up(wait=True):
+            raise CbtRestoreError(f"Timed out deleting restore PVC {pvc.namespace}/{pvc.name}")
+    except (CbtRestoreError, ApiException) as cleanup_error:
+        if not preserve_setup_error:
+            raise
+        LOGGER.error(f"Restore PVC {pvc.name} cleanup failed: {cleanup_error}")
 
 
 def require_vm_deleted(vm: VirtualMachineForTests) -> None:
