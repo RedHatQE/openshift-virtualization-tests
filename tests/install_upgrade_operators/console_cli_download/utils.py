@@ -1,10 +1,15 @@
+from __future__ import annotations
+
 import logging
 from tarfile import ReadError
-from typing import Any
+from typing import TYPE_CHECKING
 from zipfile import BadZipFile
 
 from kubernetes.dynamic import DynamicClient
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
+
+if TYPE_CHECKING:
+    from py._path.local import LocalPath
 
 from utilities.constants.components import VIRTCTL_CLI_DOWNLOADS
 from utilities.constants.timeouts import (
@@ -91,7 +96,7 @@ def validate_custom_cli_downloads_urls_updated(
 
 def validate_custom_cli_downloads_urls_downloadable(
     urls: list[str],
-    tmpdir: Any,
+    tmpdir: LocalPath,
 ) -> None:
     """
     Validates that custom console CLI download URLs can be downloaded and extracted.
