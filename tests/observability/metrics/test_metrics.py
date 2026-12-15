@@ -158,7 +158,10 @@ class TestVMIMetricsLinuxVms:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
         validate_vmi_info_has_panic_device(
-            prometheus=prometheus, vm_name=vm_with_panic_device.name, has_panic_device=True
+            prometheus=prometheus,
+            vm_name=vm_with_panic_device.name,
+            namespace=vm_with_panic_device.namespace,
+            has_panic_device=True,
         )
 
 
@@ -190,6 +193,8 @@ class TestVMIMetricsWindowsVms:
             values_to_compare=windows_vm_info_to_compare,
         )
 
+    @pytest.mark.high_resource_vm
+    @pytest.mark.special_infra
     def test_kubevirt_vmi_info_has_panic_device_false_windows(self, prometheus, windows_vm_without_panic_device):
         """
         Test that kubevirt_vmi_info reports has_panic_device="false" for a Windows virtual machine
@@ -207,9 +212,14 @@ class TestVMIMetricsWindowsVms:
             - The has_panic_device label on kubevirt_vmi_info equals "false"
         """
         validate_vmi_info_has_panic_device(
-            prometheus=prometheus, vm_name=windows_vm_without_panic_device.name, has_panic_device=False
+            prometheus=prometheus,
+            vm_name=windows_vm_without_panic_device.name,
+            namespace=windows_vm_without_panic_device.namespace,
+            has_panic_device=False,
         )
 
+    @pytest.mark.high_resource_vm
+    @pytest.mark.special_infra
     def test_kubevirt_vmi_info_has_panic_device_true_windows(
         self, prometheus, windows_vm_with_panic_device_metrics_test
     ):
@@ -229,7 +239,10 @@ class TestVMIMetricsWindowsVms:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
         validate_vmi_info_has_panic_device(
-            prometheus=prometheus, vm_name=windows_vm_with_panic_device_metrics_test.name, has_panic_device=True
+            prometheus=prometheus,
+            vm_name=windows_vm_with_panic_device_metrics_test.name,
+            namespace=windows_vm_with_panic_device_metrics_test.namespace,
+            has_panic_device=True,
         )
 
 

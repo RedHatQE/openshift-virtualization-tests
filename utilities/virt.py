@@ -2361,6 +2361,7 @@ def windows_vm_from_golden_image(
     template_labels: dict[str, Any],
     vm_dict: dict[str, Any] | None = None,
     ssh: bool = True,
+    guest_agent: bool = True,
 ) -> Generator[VirtualMachineForTests]:
     """Creates and starts a Windows virtual machine from a golden image template.
 
@@ -2369,14 +2370,22 @@ def windows_vm_from_golden_image(
         namespace (Namespace): The namespace of the VM.
         data_volume_template (dict[str, Any]): dataVolumeTemplates dict for the VM spec.
         vm_name (str): The name of the VM.
-        template_labels (dict[str, Any]): Template labels identifying the Windows common template.
+        template_labels (dict[str, Any]): Template selection labels: os, workload, flavor, and
+            optional architecture, passed to Template.generate_template_labels to select the
+            Windows common template.
         vm_dict (dict[str, Any], optional): Additional VM spec overrides, e.g. a panic device.
         ssh (bool, default: True): If False, skip waiting for SSH connectivity.
+        guest_agent (bool, default: True): If False, skip waiting for the guest agent/interfaces.
 
     Yields:
         VirtualMachineForTests: the running virtual machine.
     """
-    request: dict[str, Any] = {"vm_name": vm_name, "template_labels": template_labels, "ssh": ssh}
+    request: dict[str, Any] = {
+        "vm_name": vm_name,
+        "template_labels": template_labels,
+        "ssh": ssh,
+        "guest_agent": guest_agent,
+    }
     if vm_dict:
         request["vm_dict"] = vm_dict
     with vm_instance_from_template(
