@@ -647,7 +647,7 @@ class TestResourceEditorValidateHCOReconcile:
 
     @patch("utilities.hco.wait_for_hco_conditions")
     @patch("utilities.hco.Namespace", new=MagicMock())
-    def test_resource_editor_update_wait_timeout_restores_and_reraises(self, mock_wait_hco):
+    def test_resource_editor_update_wait_timeout_restores_and_reraises(self, mock_wait_hco: MagicMock) -> None:
         """Test update reverts patches via restore() and re-raises when the post-update wait times out"""
         mock_client = MagicMock()
         mock_resource = MagicMock()
@@ -668,10 +668,10 @@ class TestResourceEditorValidateHCOReconcile:
             with pytest.raises(TimeoutExpiredError) as exc_info:
                 editor.update(backup_resources=True)
 
-            assert exc_info.value is timeout_error
+            assert exc_info.value is timeout_error, "Update must re-raise the original reconciliation timeout"
             mock_parent_update.assert_called_once_with(backup_resources=True)
             mock_parent_restore.assert_called_once()
-            assert mock_wait_hco.call_count == 2
+            assert mock_wait_hco.call_count == 2, "Update and restoration must each wait for reconciliation"
 
     @patch("utilities.hco.wait_for_hco_conditions")
     @patch("utilities.hco.Namespace", new=MagicMock())
