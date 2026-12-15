@@ -35,11 +35,7 @@ from utilities.constants import (
 )
 from utilities.infra import get_pod_by_name_prefix
 from utilities.jira import is_jira_open
-from utilities.network import (
-    IfaceNotFound,
-    compose_cloud_init_data_dict,
-    network_device,
-)
+from utilities.network import compose_cloud_init_data_dict, network_device
 from utilities.virt import VirtualMachineForTests, fedora_vm_body, vm_console_run_commands
 
 LOGGER = logging.getLogger(__name__)
@@ -363,7 +359,7 @@ def search_hot_plugged_interface_in_vmi(vm, interface_name):
     try:
         return wait_for_interface_hot_plug_completion(vmi=vm.vmi, interface_name=interface_name)
     except TimeoutExpiredError:
-        raise IfaceNotFound(name=interface_name)
+        raise VMInterfaceStatusNotFoundError(f"Interface {interface_name} not found in VM {vm.name} status")
 
 
 def get_kubemacpool_controller_log(
