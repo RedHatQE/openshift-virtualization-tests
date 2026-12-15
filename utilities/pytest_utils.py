@@ -11,9 +11,6 @@ import socket
 import sys
 import tempfile
 from collections import defaultdict
-from configparser import ConfigParser
-from configparser import Error as ConfigParserError
-from tomllib import TOMLDecodeError, loads
 from typing import TYPE_CHECKING, Any, cast
 
 import paramiko.pkey
@@ -70,7 +67,35 @@ from utilities.os_utils import (
 
 LOGGER = logging.getLogger(__name__)
 
-REPO_PYTEST_INI_PATH = pathlib.Path(__file__).resolve().parent.parent / "pytest.ini"
+# Exclude pytest built-in/plugin markers, execution-ordering, data-collection plumbing, and value-bearing ID markers.
+EXCLUDED_JUNIT_MARKERS: frozenset[str] = frozenset({
+    # Pytest built-in and plugin markers
+    "anyio",
+    "benchmark",
+    "dependency",
+    "filterwarnings",
+    "no_cover",
+    "order",
+    "parametrize",
+    "repeat",
+    "skip",
+    "skipif",
+    "timeout",
+    "tryfirst",
+    "trylast",
+    "usefixtures",
+    "xdist_group",
+    "xfail",
+    # Repo plumbing, ordering, and value-bearing ID markers
+    "data_collector_scope",
+    "early",
+    "first",
+    "incremental",
+    "jira",
+    "last",
+    "polarion",
+    "skip_must_gather_collection",
+})
 
 
 _failure_info: _FailureInfoDict | None = None
@@ -462,8 +487,9 @@ def get_tests_cluster_markers(items: list[pytest.Item], filepath: str | None = N
 
     markers_by_section: dict[str, list[str]] = {section_name: [] for section_name in section_headers.values()}
 
+    pytest_ini_path = pathlib.Path(__file__).resolve().parent.parent / "pytest.ini"
     current_section: str | None = None
-    with open(REPO_PYTEST_INI_PATH) as fd:
+    with open(pytest_ini_path) as fd:
         for line in fd:
             stripped = line.strip()
 
@@ -503,69 +529,14 @@ def get_tests_cluster_markers(items: list[pytest.Item], filepath: str | None = N
     return result
 
 
-# Exclude execution-ordering, data-collection plumbing, and value-bearing ID markers.
-EXCLUDED_JUNIT_MARKERS: frozenset[str] = frozenset({
-    "data_collector_scope",
-    "early",
-    "first",
-    "incremental",
-    "jira",
-    "last",
-    "order",
-    "polarion",
-    "skip_must_gather_collection",
-})
-
-
-def _get_project_markers(pytest_ini_path: pathlib.Path = REPO_PYTEST_INI_PATH) -> frozenset[str]:
-    """Parse project marker names from a pytest config, excluding EXCLUDED_JUNIT_MARKERS.
-
-    Follows pytest's config-format dispatch: `[tool:pytest]` for `.cfg`, `[pytest]` for other INI files,
-    `[pytest]` for `pytest.toml`/`.pytest.toml`, `[tool.pytest]`/`[tool.pytest.ini_options]` for `pyproject.toml`,
-    and `[tool.pytest]`/`[tool.pytest.ini_options]` falling back to `[pytest]` for other `.toml` files.
-    """
-    if pytest_ini_path.suffix == ".toml":
-        data = loads(pytest_ini_path.read_text(encoding="utf-8"))
-        if pytest_ini_path.name in {"pytest.toml", ".pytest.toml"}:
-            raw_markers = data.get("pytest", {}).get("markers", [])
-        else:
-            tool_pytest = data.get("tool", {}).get("pytest", {})
-            if tool_pytest or pytest_ini_path.name == "pyproject.toml":
-                raw_markers = (
-                    tool_pytest["markers"]
-                    if "markers" in tool_pytest
-                    else tool_pytest.get("ini_options", {}).get("markers", [])
-                )
-            else:
-                raw_markers = data.get("pytest", {}).get("markers", [])
-        marker_lines = raw_markers.splitlines() if isinstance(raw_markers, str) else raw_markers
-    else:
-        parser = ConfigParser(interpolation=None)
-        with pytest_ini_path.open(encoding="utf-8") as ini_file:
-            parser.read_file(f=ini_file)
-        section = "tool:pytest" if pytest_ini_path.suffix == ".cfg" else "pytest"
-        marker_lines = parser.get(section=section, option="markers", fallback="").splitlines()
-
-    marker_names: set[str] = set()
-    for line in marker_lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if marker_name := stripped.partition(":")[0].partition("(")[0].strip():
-            marker_names.add(marker_name)
-    return frozenset(marker_names) - EXCLUDED_JUNIT_MARKERS
-
-
 def attach_datadog_junit_markers(
     config: pytest.Config,
     items: list[pytest.Item],
 ) -> None:
-    """Attach project markers as Datadog JUnit XML properties when --junitxml is enabled.
+    """Attach test markers as Datadog JUnit XML properties when --junitxml is enabled.
 
-    Reads project markers from config.inipath (falling back to REPO_PYTEST_INI_PATH when config.inipath is None),
-    excludes EXCLUDED_JUNIT_MARKERS, and emits sorted, deduplicated, idempotent dd_tags[test.marker.<name>]="true"
-    entries on item.user_properties; logs a warning and returns early if the config fails to parse or no allowed
-    markers remain.
+    Excludes EXCLUDED_JUNIT_MARKERS and emits sorted, deduplicated, idempotent dd_tags[test.marker.<name>]="true"
+    entries on item.user_properties.
 
     Args:
         config: Pytest configuration object.
@@ -574,30 +545,14 @@ def attach_datadog_junit_markers(
     if not getattr(config.option, "xmlpath", None):
         return
 
-    ini_path = config.inipath or REPO_PYTEST_INI_PATH
-    try:
-        allowed_markers = _get_project_markers(pytest_ini_path=ini_path)
-    except (ConfigParserError, TOMLDecodeError) as parse_err:
-        LOGGER.warning(
-            f"Failed to parse pytest config {ini_path}: {parse_err}; skipping Datadog JUnit XML marker properties"
-        )
-        return
-
-    if not allowed_markers:
-        LOGGER.warning(f"No allowed project markers found in {ini_path}; skipping Datadog JUnit XML marker properties")
-        return
-
     for item in items:
         existing_property_names = {prop_name for prop_name, _prop_value in item.user_properties}
-        for marker_name in sorted({marker.name for marker in item.iter_markers()} & allowed_markers):
+        for marker_name in sorted({marker.name for marker in item.iter_markers()} - EXCLUDED_JUNIT_MARKERS):
             property_name = f"dd_tags[test.marker.{marker_name}]"
             if property_name not in existing_property_names:
                 item.user_properties.append((property_name, "true"))
 
-    LOGGER.info(
-        f"Recorded Datadog JUnit XML marker properties for {len(items)} collected tests "
-        f"using {len(allowed_markers)} allowed markers"
-    )
+    LOGGER.info(f"Recorded Datadog JUnit XML marker properties for {len(items)} collected tests")
 
 
 def exit_pytest_execution(
