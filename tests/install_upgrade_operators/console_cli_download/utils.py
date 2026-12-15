@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 from utilities.constants.components import VIRTCTL_CLI_DOWNLOADS
 from utilities.constants.timeouts import (
     TIMEOUT_1MIN,
-    TIMEOUT_3MIN,
     TIMEOUT_5SEC,
     TIMEOUT_10SEC,
 )
@@ -116,7 +115,7 @@ def validate_custom_cli_downloads_urls_downloadable(
     for url in urls:
         url_valid = False
         samples = TimeoutSampler(
-            wait_timeout=TIMEOUT_3MIN,
+            wait_timeout=TIMEOUT_1MIN,
             sleep=TIMEOUT_10SEC,
             func=download_and_extract_file_from_cluster,
             exceptions_dict={
