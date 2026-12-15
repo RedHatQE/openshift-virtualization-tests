@@ -120,6 +120,7 @@ def pod_deleting_thread_during_oadp_operations(request, admin_client):
 
 @pytest.fixture()
 def backup_with_pod_deletion_orchestration(
+    admin_client,
     oadp_backup_in_progress,
     pod_deleting_thread_during_oadp_operations,
 ):
@@ -161,6 +162,7 @@ def backup_with_pod_deletion_orchestration(
                 resources=[Deployment, DaemonSet],
                 namespace=pod_deleting_thread_during_oadp_operations["namespace_name"],
                 pod_prefix=pod_deleting_thread_during_oadp_operations["pod_prefix"],
+                client=admin_client,
             )
         except Exception:
             LOGGER.error(
