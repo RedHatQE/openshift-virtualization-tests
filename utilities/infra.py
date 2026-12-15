@@ -679,6 +679,7 @@ def get_all_console_links(console_cli_downloads_spec_links):
         requests.exceptions.SSLError: [],
         requests.exceptions.ConnectionError: [],
         requests.exceptions.Timeout: [],
+        requests.exceptions.HTTPError: [],
     },
 )
 def _download_file(url: str, local_file_name: str) -> str:
@@ -725,23 +726,7 @@ def get_and_extract_file_from_cluster(urls, system_os, dest_dir, machine_type=No
         machine_type = get_machine_platform()
     for url in urls:
         if system_os in url and machine_type in url:
-            samples = TimeoutSampler(
-                wait_timeout=TIMEOUT_2MIN,
-                sleep=TIMEOUT_10SEC,
-                func=download_and_extract_file_from_cluster,
-                exceptions_dict={requests.exceptions.HTTPError: []},
-                tmpdir=dest_dir,
-                url=url,
-            )
-            extracted_files = None
-            try:
-                for sample in samples:
-                    if sample:
-                        extracted_files = sample
-                        break
-            except TimeoutExpiredError:
-                LOGGER.error(f"Failed to download {url} within timeout")
-                raise
+            extracted_files = download_and_extract_file_from_cluster(tmpdir=dest_dir, url=url)
             assert len(extracted_files) == 1, (
                 f"Only a single file expected in archive: extracted_files={extracted_files}"
             )
