@@ -17,10 +17,9 @@ from utilities.constants.virt import (
     WIN_11,
 )
 
-pytestmark = [pytest.mark.tier3, pytest.mark.special_infra, pytest.mark.tekton]
+pytestmark = [pytest.mark.tier3, pytest.mark.special_infra, pytest.mark.tekton, pytest.mark.windows]
 
 
-@pytest.mark.windows
 @pytest.mark.usefixtures("extracted_kubevirt_tekton_resources", "processed_yaml_files")
 @pytest.mark.dependency(name="TestTektonResources")
 class TestTektonResources:
@@ -59,7 +58,6 @@ class TestTektonResources:
         )
 
 
-@pytest.mark.windows
 @pytest.mark.dependency(depends=["TestTektonResources"])
 class TestTektonEfiPipelineExecution:
     @pytest.mark.parametrize(
