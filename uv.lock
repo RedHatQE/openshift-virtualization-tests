@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -290,7 +290,7 @@ name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
+    { name = "pycparser", marker = "(python_full_version < '3.15' and implementation_name != 'PyPy') or (implementation_name != 'PyPy' and platform_python_implementation != 'PyPy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
 wheels = [
@@ -1425,7 +1425,7 @@ sdist = { url = "https://files.pythonhosted.org/packages/11/8c/5a03b7c28670dd355
 
 [[package]]
 name = "openshift-python-wrapper"
-version = "11.0.155"
+version = "11.0.156"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "authlib" },
@@ -1445,7 +1445,7 @@ dependencies = [
     { name = "timeout-sampler" },
     { name = "xmltodict" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/62/8d/a854aaf6d3938fcb72f7472c43112081a990a203c81ad5d1648b5c65666b/openshift_python_wrapper-11.0.155.tar.gz", hash = "sha256:1be3b49245faaa28b2e3be1b7280ffb5a5a40cbdc53d222dc4778c573c3ebdc1", size = 8295290, upload-time = "2026-11-23T18:49:38.697Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fd/39/bd2615a86a9ce6571884781edafe346db02dd8fa6263a160c806406de838/openshift_python_wrapper-11.0.156.tar.gz", hash = "sha256:f26c727fda3770a739833e3056a9108c7efd7c6a6558c6404080d596d001bfd6", size = 8293652, upload-time = "2026-12-09T09:01:47.033Z" }
 
 [[package]]
 name = "openshift-python-wrapper-data-collector"
@@ -1548,7 +1548,7 @@ requires-dist = [
     { name = "kubernetes", specifier = ">=34.1.0" },
     { name = "netaddr", specifier = ">=1.3.0" },
     { name = "openshift-python-utilities", specifier = ">=6.0.0" },
-    { name = "openshift-python-wrapper", specifier = ">=11.0.154" },
+    { name = "openshift-python-wrapper", specifier = ">=11.0.156" },
     { name = "openstacksdk", specifier = ">=4.1.0" },
     { name = "pexpect", specifier = ">=4.9.0" },
     { name = "podman", specifier = ">=5.2.0" },

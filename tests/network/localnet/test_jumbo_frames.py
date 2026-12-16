@@ -12,13 +12,16 @@ pytestmark = [
 ]
 
 
-@pytest.mark.polarion("CNV-12349")
 @pytest.mark.usefixtures("nncp_localnet_on_secondary_node_nic_with_jumbo_frame")
 def test_connectivity_ovs_bridge_jumbo_frames_no_fragmentation(
     subtests,
     cluster_hardware_mtu,
     ovs_bridge_localnet_running_jumbo_frame_vms,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-12349
+    """
     vm1, vm2 = ovs_bridge_localnet_running_jumbo_frame_vms
     iface = lookup_iface_status(vm=vm2, iface_name=LOCALNET_OVS_BRIDGE_INTERFACE, timeout=120)
     vm2_addresses = filter_link_local_addresses(ip_addresses=iface.ipAddresses)

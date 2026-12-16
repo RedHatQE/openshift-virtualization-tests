@@ -11,6 +11,7 @@ from ocp_resources.resource import Resource
 from ocp_resources.virtual_machine_export import VirtualMachineExport
 
 from tests.storage.constants import TEST_FILE_CONTENT, TEST_FILE_NAME
+from utilities.constants.timeouts import TIMEOUT_10MIN
 from utilities.infra import run_virtctl_command
 from utilities.storage import run_command_on_vm_and_check_output
 from utilities.virt import running_vm
@@ -67,7 +68,7 @@ def test_vmexport_snapshot_manifests(
     Jira: https://redhat.atlassian.net/browse/CNV-17429 # <skip-jira-utils-check>
     Polarion: CNV-9903
     """
-    running_vm(vm=vm_from_vmexport)
+    running_vm(vm=vm_from_vmexport, dv_wait_timeout=TIMEOUT_10MIN)
     run_command_on_vm_and_check_output(
         vm=vm_from_vmexport, command=f"cat {TEST_FILE_NAME}", expected_result=TEST_FILE_CONTENT
     )

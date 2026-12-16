@@ -24,12 +24,15 @@ if TYPE_CHECKING:
 
 @pytest.mark.s390x
 @pytest.mark.usefixtures("nncp_localnet_on_secondary_node_nic")
-@pytest.mark.polarion("CNV-11905")
 def test_connectivity_over_migration_between_ovs_bridge_localnet_vms(
     admin_client: DynamicClient,
     subtests: pytest.Subtests,
     ovs_bridge_localnet_active_connections: list[tuple[VMTcpClient, TcpServer]],
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-11905
+    """
     client, _ = ovs_bridge_localnet_active_connections[0]
     migrate_vm_and_verify(vm=client.vm, client=admin_client)
     for client, server in ovs_bridge_localnet_active_connections:
@@ -38,11 +41,14 @@ def test_connectivity_over_migration_between_ovs_bridge_localnet_vms(
 
 
 @pytest.mark.usefixtures("nncp_localnet_on_secondary_node_nic")
-@pytest.mark.polarion("CNV-12006")
 def test_connectivity_after_interface_state_change_in_ovs_bridge_localnet_vms(
     subtests,
     ovs_bridge_localnet_running_vms_one_with_interface_down,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-12006
+    """
     (vm1_with_initial_link_down, vm2) = ovs_bridge_localnet_running_vms_one_with_interface_down
     vm1_with_initial_link_down.set_interface_state(network_name=LOCALNET_OVS_BRIDGE_INTERFACE, state=LINK_STATE_UP)
 
