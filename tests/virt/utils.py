@@ -449,6 +449,7 @@ def get_or_create_golden_image_data_source(
         yield data_source
     else:
         LOGGER.warning(f"No DataSource {data_source_name} found or it doesn't have a source pvc/snapshot.")
+
         with create_dv(
             dv_name=data_source_name,
             namespace=golden_images_namespace.name,
@@ -461,21 +462,21 @@ def get_or_create_golden_image_data_source(
             yield from create_or_update_data_source(admin_client=admin_client, dv=dv)
 
 
-def get_data_volume_template_dict_with_default_storage_class(data_source: DataSource) -> dict[str, dict]:
+def get_data_volume_template_dict_with_default_storage_class(
+    data_source: DataSource, storage_class: str | None = None
+) -> dict[str, dict]:
     """
     Generates a dataVolumeTemplate dict with the py_config based storage class.
 
     Args:
         data_source (DataSource): The data source object used to create the data volume template.
+        storage_class (str, optional): Storage class name.
 
     Returns:
         dict[str, dict]: A dict representing the dataVolumeTemplate to be used in VM spec.
     """
     data_volume_template = data_volume_template_with_source_ref_dict(data_source=data_source)
-    data_volume_template["spec"]["storage"]["storageClassName"] = py_config["default_storage_class"]
-    data_volume_template["spec"]["storage"]["accessModes"] = [
-        py_config["default_storage_class_configuration"]["access_mode"]
-    ]
+    data_volume_template["spec"]["storage"]["storageClassName"] = storage_class or py_config["default_storage_class"]
     return data_volume_template
 
 
