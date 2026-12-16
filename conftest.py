@@ -50,7 +50,10 @@ from utilities.exceptions import MissingEnvironmentVariableError, StorageSanityE
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
 from utilities.pytest_utils import (
+    INI_MARKER_COUNT_KEY,
     _inject_failure_junit,
+    assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
@@ -464,6 +467,13 @@ def mark_tests_by_team(item: Item) -> None:
             item.add_marker(marker=team)
 
 
+@pytest.hookimpl(tryfirst=True)
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    config.stash[INI_MARKER_COUNT_KEY] = len(config.getini(name="markers"))
+    patch_paramiko_for_fips()
+
+
 def filter_upgrade_tests(
     items: list[Item],
     config: Config,
@@ -869,6 +879,7 @@ def pytest_collection_finish(session):
     if session.config.getoption("--collect-tests-markers"):
         get_tests_cluster_markers(items=session.items, filepath=session.config.getoption("--tests-markers-file"))
         pytest.exit(reason="Run with --collect-tests-markers. no tests are executed", returncode=0)
+    attach_datadog_junit_markers(config=session.config, items=session.items)
 
 
 def pytest_sessionfinish(session, exitstatus):
