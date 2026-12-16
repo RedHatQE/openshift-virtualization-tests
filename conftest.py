@@ -52,7 +52,6 @@ from utilities.logger import setup_logging
 from utilities.pytest_utils import (
     INI_MARKER_COUNT_KEY,
     _inject_failure_junit,
-    assert_incremental_classes_fully_collected,
     attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,

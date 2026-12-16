@@ -14,7 +14,6 @@ from utilities.exceptions import MissingEnvironmentVariableError
 from utilities.pytest_utils import (
     INI_MARKER_COUNT_KEY,
     _validate_storage_class_options,
-    assert_incremental_classes_fully_collected,
     attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
