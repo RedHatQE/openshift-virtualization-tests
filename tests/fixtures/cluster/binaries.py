@@ -7,6 +7,7 @@ import pytest
 
 from utilities.constants.components import VIRTCTL_CLI_DOWNLOADS
 from utilities.infra import download_file_from_cluster
+from utilities.pytest_utils import exit_pytest_execution
 
 LOGGER = logging.getLogger(__name__)
 
@@ -29,9 +30,19 @@ def virtctl_binary(installing_cnv, bin_directory, admin_client):
     if installed_virtctl:
         LOGGER.warning(f"Using previously installed: {installed_virtctl}")
         return
-    return download_file_from_cluster(
-        get_console_spec_links_name=VIRTCTL_CLI_DOWNLOADS, dest_dir=bin_directory, admin_client=admin_client
-    )
+    try:
+        return download_file_from_cluster(
+            get_console_spec_links_name=VIRTCTL_CLI_DOWNLOADS, dest_dir=bin_directory, admin_client=admin_client
+        )
+    except Exception as error:
+        exit_pytest_execution(
+            admin_client=admin_client,
+            log_message=(
+                f"Failed to download virtctl from the cluster; aborting the session instead of "
+                f"erroring every dependent test: {error}"
+            ),
+            return_code=100,
+        )
 
 
 @pytest.fixture(scope="session")
@@ -40,9 +51,19 @@ def oc_binary(bin_directory, admin_client):
     if installed_oc:
         LOGGER.warning(f"Using previously installed: {installed_oc}")
         return
-    return download_file_from_cluster(
-        get_console_spec_links_name="oc-cli-downloads", dest_dir=bin_directory, admin_client=admin_client
-    )
+    try:
+        return download_file_from_cluster(
+            get_console_spec_links_name="oc-cli-downloads", dest_dir=bin_directory, admin_client=admin_client
+        )
+    except Exception as error:
+        exit_pytest_execution(
+            admin_client=admin_client,
+            log_message=(
+                f"Failed to download oc from the cluster; aborting the session instead of "
+                f"erroring every dependent test: {error}"
+            ),
+            return_code=100,
+        )
 
 
 @pytest.fixture(scope="session")
