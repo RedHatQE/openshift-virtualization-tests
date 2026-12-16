@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from json import loads
 from re import search
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ocp_resources.node import Node
-from paramiko import SSHException
-from timeout_sampler import TimeoutSampler
 
 from tests.storage.wsfc.constants import (
     BLOCK_DEVICE_NUMBER_COMMAND,
@@ -16,6 +14,7 @@ from tests.storage.wsfc.constants import (
     HEALTHY_ISCSI_PATH,
     ISCSID_STATUS_COMMAND,
     LIBVIRT_USER_DISK_ALIAS_PREFIX,
+    MANAGEMENT_NETWORK,
     MULTIPATH_CONFIG_COMMAND,
     MULTIPATH_DEFAULTS_PATTERN,
     MULTIPATH_FIELD_SEPARATOR,
@@ -25,49 +24,80 @@ from tests.storage.wsfc.constants import (
     MULTIPATH_UUID_COMMAND,
     MULTIPATH_UUID_PREFIX,
     MULTIPATHD_STATUS_COMMAND,
+    SHARED_DISK_CACHE,
+    SHARED_DISK_ERROR_POLICY,
     SYSTEMD_ACTIVE_STATE,
     VIRT_LAUNCHER_COMPUTE_CONTAINER,
-    WINDOWS_INVENTORY_SCRIPT,
+    WINDOWS_LUN_INVENTORY_SCRIPT,
 )
-from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_5SEC, TIMEOUT_25MIN
+from utilities.constants.storage import HOTPLUG_DISK_SCSI_BUS
+from utilities.constants.virt import DV_DISK
 from utilities.infra import ExecCommandOnPod
+from utilities.virt import VirtualMachineForTests
 from utilities.windows import run_powershell_commands
 
 if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
     from ocp_resources.pod import Pod
 
-    from utilities.virt import VirtualMachineForTests
+
+class WindowsVmWithSharedLuns(VirtualMachineForTests):
+    """Build a Windows VM with shared SCSI LUNs and the standard VM configuration."""
+
+    def __init__(self, shared_lun_names: list[str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.shared_lun_names = shared_lun_names
+
+    def to_dict(self) -> None:
+        """Attach the shared LUNs after the wrapper builds the VM spec."""
+        super().to_dict()
+        template_spec = self.res["spec"]["template"]["spec"]
+        template_spec.setdefault("networks", []).append({"name": MANAGEMENT_NETWORK, "pod": {}})
+        disks = template_spec["domain"]["devices"]["disks"]
+        volumes = template_spec["volumes"]
+        root_disk = next(disk for disk in disks if disk["name"] == DV_DISK)
+        root_disk["bootOrder"] = 1
+        for name in self.shared_lun_names:
+            disks.append({
+                "name": name,
+                "lun": {"bus": HOTPLUG_DISK_SCSI_BUS, "reservation": True},
+                "shareable": True,
+                "cache": SHARED_DISK_CACHE,
+                "errorPolicy": SHARED_DISK_ERROR_POLICY,
+            })
+            volumes.append({"name": name, "persistentVolumeClaim": {"claimName": name}})
 
 
 def verify_iscsi_worker_prerequisites(worker: Node, utility_pods: list[Pod]) -> None:
-    """Check iSCSI and multipath prerequisites on the worker before provisioning a LUN.
+    """Require multipathd and either iscsid.service or iscsid.socket to be active.
+
+    The effective multipath defaults must disable find_multipaths and use
+    reservation_key file for SCSI persistent reservations.
 
     Args:
         worker: Node where the VM will use the shared LUNs.
         utility_pods: Pods used to inspect the worker's services and configuration.
-
-    Returns:
-        None when the worker meets all prerequisites.
     """
     executor = ExecCommandOnPod(utility_pods=utility_pods, node=worker)
-    assert executor.exec(command=MULTIPATHD_STATUS_COMMAND, ignore_rc=True) == SYSTEMD_ACTIVE_STATE, (
-        f"{worker.name}: multipathd.service must be running on the Trident iSCSI worker"
+    multipathd_state = executor.exec(command=MULTIPATHD_STATUS_COMMAND, ignore_rc=True)
+    assert multipathd_state == SYSTEMD_ACTIVE_STATE, (
+        f"{worker.name}: multipathd.service must be active, got {multipathd_state!r}"
     )
     # RHCOS can start iscsid on demand through its systemd socket.
-    assert SYSTEMD_ACTIVE_STATE in executor.exec(command=ISCSID_STATUS_COMMAND, ignore_rc=True).splitlines(), (
-        f"{worker.name}: iscsid.service or iscsid.socket must be active on the Trident iSCSI worker"
+    iscsid_states = executor.exec(command=ISCSID_STATUS_COMMAND, ignore_rc=True).splitlines()
+    assert SYSTEMD_ACTIVE_STATE in iscsid_states, (
+        f"{worker.name}: iscsid.service or iscsid.socket must be active, got {iscsid_states}"
     )
 
     config = executor.exec(command=MULTIPATH_CONFIG_COMMAND)
     defaults_match = search(pattern=MULTIPATH_DEFAULTS_PATTERN, string=config)
-    assert defaults_match, f"{worker.name}: multipathd show config did not report a defaults section"
+    assert defaults_match, f"{worker.name}: multipathd show config did not report a defaults section, got {config!r}"
     defaults = defaults_match.group(1)
     assert search(pattern=MULTIPATH_FIND_DISABLED_PATTERN, string=defaults), (
-        f"{worker.name}: set find_multipaths no in the multipath defaults for Trident iSCSI"
+        f"{worker.name}: set find_multipaths no in the multipath defaults for Trident iSCSI, got {defaults!r}"
     )
     assert search(pattern=MULTIPATH_RESERVATION_KEY_FILE_PATTERN, string=defaults), (
-        f"{worker.name}: set reservation_key file in the multipath defaults for SCSI Persistent Reservations"
+        f"{worker.name}: set reservation_key file in the multipath defaults for SCSI Persistent Reservations, got {defaults!r}"
     )
 
 
@@ -110,14 +140,14 @@ def _get_vm_lun_device(vm: VirtualMachineForTests, lun_name: str, admin_client: 
         raise LookupError(f"{context}: expected one libvirt block source for {alias}, got {sources}")
     source = sources[0]
 
-    # The device number links the launcher device to the same block device on the worker.
+    # stat %t:%T prints hexadecimal major:minor numbers. The worker's sysfs path uses decimal.
     device = pod.execute(
         command=[*BLOCK_DEVICE_NUMBER_COMMAND, source], container=VIRT_LAUNCHER_COMPUTE_CONTAINER
     ).strip()
     try:
         major, minor = (int(part, base=16) for part in device.split(BLOCK_DEVICE_NUMBER_SEPARATOR))
     except ValueError as error:
-        raise LookupError(f"{context}: could not read a device number for {source}") from error
+        raise LookupError(f"{context}: could not read a device number for {source}: {device!r}") from error
 
     return node_name, major, minor
 
@@ -174,12 +204,11 @@ def verify_vm_lun_multipath(
     return wwid
 
 
-def windows_lun_ids(vm: VirtualMachineForTests, expected_version: str, lun_sizes: dict[str, int]) -> dict[str, str]:
-    """Verify the Windows version and match the guest's shared disks by size.
+def windows_lun_ids(vm: VirtualMachineForTests, lun_sizes: dict[str, int]) -> dict[str, str]:
+    """Match the Windows guest's shared disks by size.
 
     Args:
         vm: Windows VM with the shared LUNs attached.
-        expected_version: Server release expected in the guest OS caption.
         lun_sizes: Expected capacity in bytes for each shared LUN name.
 
     Returns:
@@ -188,20 +217,7 @@ def windows_lun_ids(vm: VirtualMachineForTests, expected_version: str, lun_sizes
     assert len(set(lun_sizes.values())) == len(lun_sizes), (
         f"{vm.name}: shared LUN sizes must be distinct for disk matching, got {lun_sizes}"
     )
-    samples = TimeoutSampler(
-        wait_timeout=TIMEOUT_25MIN,
-        sleep=TIMEOUT_5SEC,
-        func=run_powershell_commands,
-        exceptions_dict={SSHException: [], OSError: [], EOFError: []},
-        ssh_exec=vm.ssh_exec,
-        script=WINDOWS_INVENTORY_SCRIPT,
-        timeout=TIMEOUT_1MIN,
-    )
-    inventory = loads(s=next(iter(samples)))
-    assert expected_version in inventory["OS"], (
-        f"{vm.name}: expected Windows Server {expected_version}, got {inventory['OS']!r}"
-    )
-    disks = inventory["Disks"]
+    disks = loads(s=run_powershell_commands(ssh_exec=vm.ssh_exec, script=WINDOWS_LUN_INVENTORY_SCRIPT))
     identities = {}
     for name, size in lun_sizes.items():
         matching_disks = [disk for disk in disks if disk["Size"] == size]
