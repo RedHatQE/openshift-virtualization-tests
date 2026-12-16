@@ -28,6 +28,7 @@ from utilities.infra import exit_pytest_execution
 LOGGER = logging.getLogger(__name__)
 INI_MARKER_COUNT_KEY: pytest.StashKey[int] = pytest.StashKey()
 
+
 def get_base_matrix_name(matrix_name):
     match = re.match(r".*?(.*?_matrix)_(?:.*_matrix)+", matrix_name)
     if match:
