@@ -140,7 +140,8 @@ def hpp_csi_cr_pool_resources_cleanup(
     Delete the HPP pool PVCs and PVs left behind after the function-scoped HPP CR is deleted.
 
     hpp_csi_custom_resource requests this fixture, so this teardown runs after that fixture
-    deletes the CR and verifies the deletion, including when the verification fails.
+    deletes the CR and verifies the deletion, including when the verification fails. Cleanup is
+    skipped while the CR or its pool pods are still present, so storage still in use is not deleted.
 
     Yields:
         dict: shared state where hpp_csi_custom_resource records whether its CR uses pvcTemplate
