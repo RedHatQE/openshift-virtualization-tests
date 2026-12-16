@@ -83,10 +83,12 @@ def enabled_scsi_persistent_reservations(
         return
 
     patch = {"spec": {"storage": {PERSISTENT_RESERVATION_CONFIGURATION: {"enabled": True}}}}
-    with ResourceEditor(patches={hco: patch}):
+    try:
+        with ResourceEditor(patches={hco: patch}):
+            wait_for_hco_post_update_stable_state(admin_client=admin_client, hco_namespace=hco_namespace)
+            yield
+    finally:
         wait_for_hco_post_update_stable_state(admin_client=admin_client, hco_namespace=hco_namespace)
-        yield
-    wait_for_hco_post_update_stable_state(admin_client=admin_client, hco_namespace=hco_namespace)
 
 
 @fixture(scope="class")
