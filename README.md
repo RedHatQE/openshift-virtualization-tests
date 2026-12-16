@@ -288,6 +288,8 @@ There are other parameters that can be passed to the test suite if needed.
 --jira-disable-docs-search
 ```
 
+At collection finish, root [`conftest.py`](conftest.py) invokes `attach_datadog_junit_markers` in [`utilities/pytest_utils.py`](utilities/pytest_utils.py), which records each test's applied markers (excluding pytest built-in/plugin markers and internal ordering, plumbing, and ID markers) as Datadog JUnit XML properties (`dd_tags[test.marker.<name>]="true"`) when `--junitxml` is passed.
+
 ### Using pytest_jira
 
 pytest_jira plugin allows you to link tests to existing tickets.
