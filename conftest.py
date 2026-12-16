@@ -39,11 +39,16 @@ from utilities.data_collector import (
 )
 from utilities.database import Database
 from utilities.exceptions import MissingEnvironmentVariableError, StorageSanityError
-from utilities.infra import _inject_failure_junit
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
 from utilities.pytest_utils import (
+    INI_MARKER_COUNT_KEY,
+    _inject_failure_junit,
+    assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
+    _inject_failure_junit,
     config_default_storage_class,
+    patch_paramiko_for_fips,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
     get_artifactory_server_url,
@@ -460,7 +465,11 @@ def remove_tests_from_list(items: list[Item], filter_str: str) -> tuple[list[Ite
     return discard_tests, items_to_return
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    config.stash[INI_MARKER_COUNT_KEY] = len(config.getini(name="markers"))
+    patch_paramiko_for_fips()
+
     # test_deprecation_audit_logs should always run regardless the path that passed to pytest.
     deprecation_tests_dir_path = "tests/deprecated_api"
     file_or_dir = config.option.file_or_dir
@@ -747,6 +756,15 @@ def pytest_sessionstart(session):
     # Source: https://github.com/myk-org/jenkins-job-insight/blob/main/examples/pytest-junitxml/conftest_junit_ai.py
     if session.config.option.analyze_with_ai:
         setup_ai_analysis(session=session)
+
+
+def pytest_collection_finish(session):
+    assert_incremental_classes_fully_collected(items=session.items)
+    validate_collected_tests_arch_params(session=session)
+    if session.config.getoption("--collect-tests-markers"):
+        get_tests_cluster_markers(items=session.items, filepath=session.config.getoption("--tests-markers-file"))
+        pytest.exit(reason="Run with --collect-tests-markers. no tests are executed", returncode=0)
+    attach_datadog_junit_markers(config=session.config, items=session.items)
 
 
 def pytest_sessionfinish(session, exitstatus):
