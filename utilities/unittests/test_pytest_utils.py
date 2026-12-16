@@ -8,11 +8,6 @@ from xml.etree import ElementTree
 
 import paramiko
 import pytest
-
-import utilities.constants
-
-# Circular dependencies are already mocked in conftest.py
-from utilities import pytest_utils as pytest_utils_module
 from utilities.constants.architecture import (
     AMD_64,
     ARM_64,
@@ -24,6 +19,11 @@ from utilities.constants.instance_types import (
     CENTOS_STREAM9_PREFERENCE,
     RHEL9_PREFERENCE,
 )
+
+import utilities.constants
+
+# Circular dependencies are already mocked in conftest.py
+from utilities import pytest_utils as pytest_utils_module
 from utilities.exceptions import MissingEnvironmentVariableError, UnsupportedCPUArchitectureError
 from utilities.pytest_utils import (
     INI_MARKER_COUNT_KEY,
