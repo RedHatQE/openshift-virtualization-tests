@@ -61,7 +61,7 @@ from utilities.os_utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
-
+INI_MARKER_COUNT_KEY: pytest.StashKey[int] = pytest.StashKey()
 
 _failure_info: _FailureInfoDict | None = None
 
@@ -492,6 +492,50 @@ def get_tests_cluster_markers(items: list[pytest.Item], filepath: str | None = N
             fd.write(json.dumps(result))
 
     return result
+
+
+def attach_datadog_junit_markers(
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    """Attach test markers as Datadog JUnit XML properties when --junitxml is enabled.
+
+    Excludes pytest built-in/plugin markers (registered after pytest_configure) and repo plumbing,
+    ordering, and value-bearing ID markers, emitting sorted, deduplicated, idempotent
+    dd_tags[test.marker.<name>]="true" entries on item.user_properties.
+
+    Args:
+        config: Pytest configuration object.
+        items: Collected pytest items to annotate.
+    """
+    if not getattr(config.option, "xmlpath", None):
+        return
+
+    excluded_repo_markers = frozenset({
+        "data_collector_scope",
+        "early",
+        "first",
+        "incremental",
+        "jira",
+        "last",
+        "order",
+        "polarion",
+        "skip_must_gather_collection",
+    })
+    ini_marker_count = config.stash[INI_MARKER_COUNT_KEY]
+    plugin_markers = {
+        line.partition(":")[0].partition("(")[0].strip() for line in config.getini(name="markers")[ini_marker_count:]
+    }
+    excluded_markers = excluded_repo_markers | plugin_markers
+
+    for item in items:
+        existing_property_names = {prop_name for prop_name, _prop_value in item.user_properties}
+        for marker_name in sorted({marker.name for marker in item.iter_markers()} - excluded_markers):
+            property_name = f"dd_tags[test.marker.{marker_name}]"
+            if property_name not in existing_property_names:
+                item.user_properties.append((property_name, "true"))
+
+    LOGGER.info(f"Recorded Datadog JUnit XML marker properties for {len(items)} collected tests")
 
 
 def exit_pytest_execution(
