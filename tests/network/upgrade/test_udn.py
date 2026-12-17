@@ -69,7 +69,6 @@ test_udn_vm_state_before_upgrade.__test__ = False
 @pytest.mark.dependency(name=BEFORE_UPGRADE_UDN_CONNECTIVITY_TEST_ID, scope=DEPENDENCY_SCOPE_SESSION)
 def test_connectivity_between_udn_vms_before_upgrade(running_udn_vms_upgrade):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
     Polarion: CNV-11617
 
     Test that two VMs with a primary UDN network can communicate with each other over IPv4.
@@ -141,7 +140,6 @@ test_udn_vm_state_after_upgrade.__test__ = False
 )
 def test_connectivity_between_udn_vms_after_upgrade(running_udn_vms_upgrade):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
     Polarion: CNV-16774
 
     Test that two VMs with a primary UDN network can communicate with each other over IPv4.

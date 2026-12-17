@@ -46,7 +46,7 @@ pytestmark = [
 @pytest.mark.dependency(name=BEFORE_UPGRADE_DEFAULT_BRIDGE_TEST_ID, scope=DEPENDENCY_SCOPE_SESSION)
 def test_default_bridge_localnet_connectivity_before_upgrade(subtests, localnet_running_vms_upgrade):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-87877 # <skip-jira-utils-check>
     Polarion: CNV-16258
 
     Preconditions:
@@ -76,7 +76,7 @@ def test_default_bridge_localnet_connectivity_before_upgrade(subtests, localnet_
 @pytest.mark.dependency(name=BEFORE_UPGRADE_DEDICATED_NIC_BRIDGE_TEST_ID, scope=DEPENDENCY_SCOPE_SESSION)
 def test_dedicated_nic_bridge_localnet_connectivity_before_upgrade(subtests, localnet_running_vms_upgrade):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-89537 # <skip-jira-utils-check>
     Polarion: CNV-16332
 
     Preconditions:
@@ -112,7 +112,7 @@ def test_dedicated_nic_bridge_localnet_connectivity_before_upgrade(subtests, loc
 )
 def test_default_bridge_localnet_connectivity_after_upgrade(subtests, localnet_running_vms_upgrade):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-87877 # <skip-jira-utils-check>
     Polarion: CNV-16259
 
     Preconditions:
@@ -149,7 +149,7 @@ def test_default_bridge_localnet_connectivity_after_upgrade(subtests, localnet_r
 )
 def test_dedicated_nic_bridge_localnet_connectivity_after_upgrade(subtests, localnet_running_vms_upgrade):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-89537 # <skip-jira-utils-check>
     Polarion: CNV-16333
 
     Preconditions:
