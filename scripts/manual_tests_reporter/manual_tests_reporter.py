@@ -1,5 +1,4 @@
 #!/usr/bin/env -S uv run python
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Manual Test Reporter — JUnit XML generator for manual tests.
 
 Interactive CLI that collects tests marked with ``@pytest.mark.manual``,
@@ -13,6 +12,7 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -34,8 +34,10 @@ from scripts.manual_tests_reporter.junit_report import (
     build_default_job_name,
     build_junit_xml,
     derive_cnv_xy_version,
+    normalize_job_display_name,
     normalize_job_name,
     normalize_suite_name,
+    resolve_testcase_markers,
     write_junit_report,
 )
 from utilities.exceptions import UnsupportedCPUArchitectureError
@@ -45,6 +47,28 @@ LOGGER = get_logger(name=__name__)
 TERMINAL_WIDTH = 80
 _DEFAULT_SUITE_NAME = "pytest"
 _DEFAULT_TESTS_DIR = Path(__file__).resolve().parents[2] / "tests"
+
+# Canonical suite-level Datadog tag order matching the JUnit XML specification.
+_CANONICAL_SUITE_TAG_ORDER: tuple[str, ...] = (
+    "cnv_xy_version",
+    "cnv_version",
+    "hco_bundle_version",
+    "ocp_version",
+    "cnv_channel",
+    "iib_image",
+    "job_name",
+    "job_display_name",
+    "cluster",
+    "cluster_domain",
+    "cluster_id",
+    "storage_class",
+    "cni",
+    "ip_stack",
+    "arch",
+    "marker",
+    "team",
+    "tier",
+)
 
 # Interactive chooser: numeric key -> defect label.
 _DEFECT_TYPES: dict[str, str] = {str(index): label for index, label in enumerate(DEFECT_LABELS, start=1)}
@@ -226,7 +250,7 @@ def _display_test_detail(test: ManualTestDetail, index: int, total: int) -> None
     click.echo(message=separator_line)
 
 
-def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResult]:
+def _run_interactive_mode(tests: list[ManualTestDetail], arch: str | None = None) -> list[ManualTestResult]:
     """Run interactive test result collection.
 
     Presents each manual test one-by-one and collects a verdict from the
@@ -235,6 +259,7 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
 
     Args:
         tests: List of manual tests to present.
+        arch: Optional cluster CPU architecture tag used to resolve per-test markers.
 
     Returns:
         List of ``ManualTestResult`` entries collected during the session.
@@ -244,7 +269,13 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
 
     try:
         for index, test in enumerate(tests, start=1):
+            markers = resolve_testcase_markers(
+                file_path=test.file_path,
+                explicit_markers=test.module_markers + test.class_markers + test.test_markers,
+                arch=arch,
+            )
             _display_test_detail(test=test, index=index, total=total)
+            start_time = time.monotonic()
 
             while True:
                 choice = (
@@ -258,7 +289,16 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
                 )
 
                 if choice == "p":
-                    results.append(ManualTestResult(test=test.node_id, status="PASSED", file_path=test.file_path))
+                    duration_seconds = round(number=max(0.0, time.monotonic() - start_time), ndigits=2)
+                    results.append(
+                        ManualTestResult(
+                            test=test.node_id,
+                            status="PASSED",
+                            file_path=test.file_path,
+                            markers=markers,
+                            duration_seconds=duration_seconds,
+                        )
+                    )
                     break
                 elif choice == "f":
                     while True:
@@ -276,6 +316,7 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
                         click.echo(message=f"Invalid choice '{defect_choice}'. Use 1-{len(_DEFECT_TYPES)}.")
                     issue_type_label = _DEFECT_TYPES[defect_choice]
                     comment = click.prompt(text="Comment (optional)", default="", show_default=False)
+                    duration_seconds = round(number=max(0.0, time.monotonic() - start_time), ndigits=2)
                     results.append(
                         ManualTestResult(
                             test=test.node_id,
@@ -283,11 +324,22 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
                             comment=comment,
                             issue_type_label=issue_type_label,
                             file_path=test.file_path,
+                            markers=markers,
+                            duration_seconds=duration_seconds,
                         )
                     )
                     break
                 elif choice == "s":
-                    results.append(ManualTestResult(test=test.node_id, status="SKIPPED", file_path=test.file_path))
+                    duration_seconds = round(number=max(0.0, time.monotonic() - start_time), ndigits=2)
+                    results.append(
+                        ManualTestResult(
+                            test=test.node_id,
+                            status="SKIPPED",
+                            file_path=test.file_path,
+                            markers=markers,
+                            duration_seconds=duration_seconds,
+                        )
+                    )
                     break
                 elif choice == "q":
                     click.echo(message="Quitting — keeping results collected so far.")
@@ -362,10 +414,28 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
     help="Override the CNV X.Y version suite tag (e.g., 4.20).",
 )
 @click.option(
+    "--hco-bundle-version",
+    type=str,
+    default=None,
+    help="Override the HCO bundle version suite tag (e.g., v5.1.0.rhel9-72).",
+)
+@click.option(
     "--ocp-version",
     type=str,
     default=None,
     help="Override the OpenShift version suite tag (e.g., 4.20.5).",
+)
+@click.option(
+    "--cnv-channel",
+    type=str,
+    default=None,
+    help="Override the CNV channel suite tag (e.g., stable, candidate, nightly).",
+)
+@click.option(
+    "--iib-image",
+    type=str,
+    default=None,
+    help="Override the IIB catalog image suite tag.",
 )
 @click.option(
     "--job-name",
@@ -373,9 +443,15 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
     default=None,
     help="Explicit Datadog job_name tag; if omitted, a default is suggested and prompted before verdicts.",
 )
+@click.option(
+    "--job-display-name",
+    type=str,
+    default=None,
+    help="Optional Datadog job_display_name override (defaults to job_name if omitted).",
+)
 @click.option("--cluster", type=str, default=None, help="Override the cluster suite tag.")
 @click.option("--cluster-domain", type=str, default=None, help="Override the cluster_domain suite tag.")
-@click.option("--cluster-id", type=str, default=None, help="Override the cluster_id (UUID) suite tag.")
+@click.option("--cluster-id", type=str, default=None, help="Override the cluster_id suite tag.")
 @click.option(
     "--storage-class",
     "--sc",
@@ -387,6 +463,18 @@ def _run_interactive_mode(tests: list[ManualTestDetail]) -> list[ManualTestResul
 @click.option("--cni", type=str, default=None, help="Override the cni suite tag.")
 @click.option("--ip-stack", type=str, default=None, help="Override the ip_stack suite tag (ipv4, ipv6, dual).")
 @click.option("--arch", type=str, default=None, help="Override the arch suite tag (e.g., amd64, arm64, multi).")
+@click.option(
+    "--team",
+    type=str,
+    default=None,
+    help="Optional suite-level team override (e.g., 'CNV Network'; omitted unless explicitly passed).",
+)
+@click.option(
+    "--tier",
+    type=str,
+    default=None,
+    help="Optional suite-level tier override (e.g., '2'; omitted unless explicitly passed).",
+)
 @click.option(
     "--dry-run",
     is_flag=True,
@@ -402,8 +490,12 @@ def main(
     from_cluster: bool,
     cnv_version: str | None,
     cnv_xy_version: str | None,
+    hco_bundle_version: str | None,
     ocp_version: str | None,
+    cnv_channel: str | None,
+    iib_image: str | None,
     job_name: str | None,
+    job_display_name: str | None,
     cluster: str | None,
     cluster_domain: str | None,
     cluster_id: str | None,
@@ -411,6 +503,8 @@ def main(
     cni: str | None,
     ip_stack: str | None,
     arch: str | None,
+    team: str | None,
+    tier: str | None,
     dry_run: bool,
 ) -> None:
     """Collect manual test verdicts interactively and write a JUnit XML report."""
@@ -426,6 +520,13 @@ def main(
             normalized_job_name = normalize_job_name(job_name=job_name)
         except ValueError as exc:
             raise click.ClickException(f"--job-name must be a non-empty string: {exc}") from exc
+
+    normalized_job_display_name: str | None = None
+    if job_display_name is not None:
+        try:
+            normalized_job_display_name = normalize_job_display_name(job_display_name=job_display_name)
+        except ValueError as exc:
+            raise click.ClickException(f"--job-display-name must be a non-empty string: {exc}") from exc
 
     # Collect manual tests before touching the filesystem or cluster so empty
     # scans or invalid -m expressions do not create output directories.
@@ -454,16 +555,19 @@ def main(
                 f"Current directory {Path.cwd()} is not writable; pass --output to a writable path."
             )
 
-    suite_tags: dict[str, str] = {}
+    raw_suite_tags: dict[str, str] = {}
     if from_cluster:
         cluster_tags = _load_cluster_tags()
-        suite_tags.update(cluster_tags)
+        raw_suite_tags.update(cluster_tags)
         click.echo(message=f"Loaded {len(cluster_tags)} cluster tags from connected cluster.")
 
     cli_tag_overrides: dict[str, str | None] = {
         "cnv_xy_version": cnv_xy_version,
         "cnv_version": cnv_version,
+        "hco_bundle_version": hco_bundle_version,
         "ocp_version": ocp_version,
+        "cnv_channel": cnv_channel,
+        "iib_image": iib_image,
         "cluster": cluster,
         "cluster_domain": cluster_domain,
         "cluster_id": cluster_id,
@@ -472,28 +576,35 @@ def main(
         "ip_stack": ip_stack,
         "arch": arch,
         "marker": marker,
+        "team": team,
+        "tier": tier,
     }
     for tag_key, tag_value in cli_tag_overrides.items():
         if tag_value is not None and tag_value.strip():
-            suite_tags[tag_key] = tag_value.strip()
+            raw_suite_tags[tag_key] = tag_value.strip()
 
     cnv_version_override = cnv_version.strip() if cnv_version is not None else ""
     cnv_xy_override = cnv_xy_version.strip() if cnv_xy_version is not None else ""
+    hco_bundle_override = hco_bundle_version.strip() if hco_bundle_version is not None else ""
     if cnv_version_override and not cnv_xy_override:
         derived_xy = derive_cnv_xy_version(cnv_version=cnv_version_override)
         if derived_xy is not None:
-            suite_tags["cnv_xy_version"] = derived_xy
+            raw_suite_tags["cnv_xy_version"] = derived_xy
         else:
-            suite_tags.pop("cnv_xy_version", None)
+            raw_suite_tags.pop("cnv_xy_version", None)
+    elif hco_bundle_override and not raw_suite_tags.get("cnv_xy_version"):
+        derived_xy = derive_cnv_xy_version(cnv_version=hco_bundle_override)
+        if derived_xy is not None:
+            raw_suite_tags["cnv_xy_version"] = derived_xy
 
     if normalized_job_name is not None:
-        suite_tags["job_name"] = normalized_job_name
+        resolved_job_name = normalized_job_name
     else:
         suggested_job_name = build_default_job_name(
             tests_dir=tests_dir,
-            cnv_xy_version=suite_tags.get("cnv_xy_version"),
+            cnv_xy_version=raw_suite_tags.get("cnv_xy_version"),
             marker=marker,
-            arch=suite_tags.get("arch"),
+            arch=raw_suite_tags.get("arch"),
         )
         try:
             entered_job_name = click.prompt(
@@ -505,12 +616,21 @@ def main(
             click.echo(message="\nAborted — no JUnit report was written.")
             sys.exit(0)
         try:
-            suite_tags["job_name"] = normalize_job_name(job_name=entered_job_name)
+            resolved_job_name = normalize_job_name(job_name=entered_job_name)
         except ValueError:
-            suite_tags["job_name"] = suggested_job_name
+            resolved_job_name = suggested_job_name
+
+    raw_suite_tags["job_name"] = resolved_job_name
+    raw_suite_tags["job_display_name"] = (
+        normalized_job_display_name if normalized_job_display_name is not None else resolved_job_name
+    )
+
+    suite_tags = {
+        tag_key: raw_suite_tags[tag_key] for tag_key in _CANONICAL_SUITE_TAG_ORDER if raw_suite_tags.get(tag_key)
+    }
 
     # Interactive verdict collection
-    results = _run_interactive_mode(tests=collected_tests)
+    results = _run_interactive_mode(tests=collected_tests, arch=suite_tags.get("arch"))
 
     # Summary
     pass_count = sum(1 for result in results if result.status == "PASSED")

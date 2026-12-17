@@ -1,4 +1,3 @@
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Architecture environment bootstrap for the manual_tests_reporter test package.
 
 Sets ``OPENSHIFT_VIRTUALIZATION_TEST_IMAGES_ARCH`` early enough that

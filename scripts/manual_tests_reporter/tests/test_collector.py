@@ -1,4 +1,3 @@
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Tests for scripts.manual_tests_reporter.collector module.
 
 See scripts/manual_tests_reporter/README.md for the tool this module belongs to.

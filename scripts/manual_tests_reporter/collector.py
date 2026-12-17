@@ -1,4 +1,3 @@
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Collector for manual tests marked with ``@pytest.mark.manual``.
 
 Scans the tests directory AST for tests selected by the ``manual``

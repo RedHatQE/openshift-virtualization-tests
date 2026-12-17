@@ -1,4 +1,3 @@
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Tests for scripts.manual_tests_reporter.junit_report module."""
 
 from __future__ import annotations
@@ -13,22 +12,28 @@ import pytest
 
 from scripts.manual_tests_reporter import junit_report as junit_report_module
 from scripts.manual_tests_reporter.junit_report import (
+    _EXCLUDE_FROM_TIER2_MARKERS,
+    _TEAM_MARKERS,
     CLASSIFICATION_BY_DEFECT_LABEL,
     UNCLASSIFIED_LABEL,
     VALID_STATUSES,
     ManualTestResult,
+    _format_duration,
     _node_id_to_classname_and_name,
     _sanitize_tag_text,
+    _sanitize_tag_value,
     _sanitize_xml_text,
     build_default_job_name,
     build_junit_xml,
     classification_for_issue_type,
     derive_cnv_xy_version,
+    normalize_job_display_name,
     normalize_job_name,
     normalize_suite_name,
+    resolve_testcase_markers,
     write_junit_report,
 )
-from scripts.manual_tests_reporter.tests.utils import read_element_properties
+from scripts.manual_tests_reporter.tests.utils import extract_ast_literal_assignment, read_element_properties
 
 JUNIT_REPORT_MODULE = "scripts.manual_tests_reporter.junit_report"
 
@@ -87,6 +92,22 @@ class TestSanitizers:
         actual = _sanitize_tag_text(text=raw_text)
         assert actual == expected, f"Expected {expected!r}, got {actual!r}"
 
+    @pytest.mark.parametrize(
+        ("raw_text", "expected"),
+        [
+            ("CNV Network", "CNV Network"),
+            ("tier2 and network", "tier2 and network"),
+            ("  CNV Network  ", "CNV Network"),
+            ("CNV\t\nNetwork\r\nTeam", "CNV Network Team"),
+            ("bad\x00val\x07\ud800\ufffe name", "badval name"),
+            ("\x00\x01\t\n ", ""),
+        ],
+    )
+    def test_sanitize_tag_value(self, raw_text: str, expected: str) -> None:
+        """Verify tag values preserve internal single spaces while removing illegal chars and collapsing tabs/newlines."""
+        actual = _sanitize_tag_value(text=raw_text)
+        assert actual == expected, f"Expected {expected!r} for {raw_text!r}, got {actual!r}"
+
 
 class TestNormalizeSuiteName:
     @pytest.mark.parametrize(
@@ -130,6 +151,182 @@ class TestNormalizeJobName:
         """Verify empty, whitespace-only, or control-char-only job names raise ValueError."""
         with pytest.raises(expected_exception=ValueError, match="job_name"):
             normalize_job_name(job_name=invalid_name)
+
+
+class TestNormalizeJobDisplayName:
+    @pytest.mark.parametrize(
+        ("raw_name", "expected"),
+        [
+            ("CNV Network", "CNV Network"),
+            ("  tier2 and network  ", "tier2 and network"),
+            ("Manual\t\nRun\r\nSuite", "Manual Run Suite"),
+            ("Job\x00\x01 Name", "Job Name"),
+        ],
+    )
+    def test_normalizes_valid_display_names(self, raw_name: str, expected: str) -> None:
+        """Verify display names preserve internal spaces while stripping control chars and outer whitespace."""
+        actual = normalize_job_display_name(job_display_name=raw_name)
+        assert actual == expected, f"Expected {expected!r} for {raw_name!r}, got {actual!r}"
+
+    @pytest.mark.parametrize("invalid_name", ["", "   \t\n", "\x01", "\x00\x1f", " \x01 "])
+    def test_rejects_empty_after_sanitization(self, invalid_name: str) -> None:
+        """Verify blank or control-char-only display names raise ValueError."""
+        with pytest.raises(expected_exception=ValueError, match="job_display_name"):
+            normalize_job_display_name(job_display_name=invalid_name)
+
+
+class TestFormatDuration:
+    @pytest.mark.parametrize(
+        ("seconds", "expected"),
+        [
+            (0.0, "0"),
+            (-1.5, "0"),
+            (0.001, "0"),
+            (float("nan"), "0"),
+            (float("inf"), "0"),
+            (float("-inf"), "0"),
+            (12.345, "12.35"),
+            (42.5, "42.5"),
+            (10.0, "10"),
+        ],
+    )
+    def test_formats_duration(self, seconds: float, expected: str) -> None:
+        """Verify duration clamping, rounding, and trailing-zero trimming."""
+        actual = _format_duration(seconds=seconds)
+        assert actual == expected, f"Expected {expected!r} for {seconds!r}, got {actual!r}"
+
+
+class TestResolveTestcaseMarkers:
+    @pytest.mark.parametrize(
+        ("file_path", "explicit_markers", "arch", "expected"),
+        [
+            pytest.param(
+                "tests/network/test_ping.py",
+                [
+                    "manual",
+                    "polarion(CNV-1234)",
+                    "parametrize(x, [1])",
+                    "usefixtures(admin_client)",
+                    "jira(CNV-999)",
+                    "skip",
+                    "skipif(True)",
+                    "xfail",
+                    "order(1)",
+                    "dependency",
+                    "filterwarnings(ignore)",
+                    "tryfirst",
+                    "trylast",
+                    "timeout(60)",
+                    "gating(fast)",
+                    "SMOKE",
+                ],
+                "amd64",
+                ("amd64", "gating", "network", "smoke", "tier2"),
+                id="explicit-with-args-plumbing-filtered-network-tier2-amd64",
+            ),
+            pytest.param(
+                "tests/install_upgrade_operators/test_hco.py",
+                ["manual"],
+                None,
+                ("iuo", "tier2"),
+                id="implicit-iuo-team-and-tier2",
+            ),
+            pytest.param(
+                "tests/deprecated_api/test_v1alpha.py",
+                ["manual"],
+                "multi",
+                (
+                    "data_protection",
+                    "infrastructure",
+                    "iuo",
+                    "network",
+                    "observability",
+                    "storage",
+                    "tier2",
+                    "virt",
+                ),
+                id="deprecated-api-multi-team-and-multi-arch-omitted",
+            ),
+            pytest.param(
+                "tests/network/test_dpdk.py",
+                ["manual", "tier3"],
+                " ARM64 ",
+                ("arm64", "network", "tier3"),
+                id="tier3-suppresses-tier2-and-normalizes-arch",
+            ),
+            pytest.param(
+                "tests/network/test_ovs.py",
+                ["manual", "ovs_dpdk"],
+                "",
+                ("network", "ovs_dpdk"),
+                id="ovs-dpdk-suppresses-tier2",
+            ),
+            pytest.param(
+                "tests/chaos/test_pod_kill.py",
+                ["manual"],
+                "MULTI",
+                ("chaos",),
+                id="chaos-dir-adds-chaos-and-suppresses-tier2",
+            ),
+            pytest.param(
+                "custom_dir/test_standalone.py",
+                ["manual"],
+                None,
+                ("tier2",),
+                id="path-outside-tests-gets-only-tier2",
+            ),
+            pytest.param(
+                "tests/network/tests/storage/test_x.py",
+                ["manual"],
+                None,
+                ("network", "tier2"),
+                id="nested-tests-dir-uses-first-tests-component",
+            ),
+        ],
+    )
+    def test_resolves_markers(
+        self,
+        file_path: str,
+        explicit_markers: list[str],
+        arch: str | None,
+        expected: tuple[str, ...],
+    ) -> None:
+        """Verify explicit, team, tier2, and arch marker resolution rules."""
+        actual = resolve_testcase_markers(
+            file_path=file_path,
+            explicit_markers=explicit_markers,
+            arch=arch,
+        )
+        assert actual == expected, (
+            f"Expected {expected!r} for file_path={file_path!r}, explicit_markers={explicit_markers!r}, "
+            f"arch={arch!r}; got {actual!r}"
+        )
+
+    def test_marker_tables_match_root_conftest(self) -> None:
+        """Verify junit_report marker mirrors stay in sync with root conftest.py via AST parsing."""
+        conftest_path = Path(__file__).resolve().parents[3] / "conftest.py"
+        assert conftest_path.is_file(), f"Expected root conftest.py at {conftest_path}"
+
+        raw_team_markers = extract_ast_literal_assignment(source_path=conftest_path, target_name="TEAM_MARKERS")
+        assert isinstance(raw_team_markers, dict), f"Expected dict for TEAM_MARKERS, got {type(raw_team_markers)!r}"
+        conftest_team_markers = {team: tuple(directories) for team, directories in raw_team_markers.items()}
+        assert _TEAM_MARKERS == conftest_team_markers, (
+            f"junit_report._TEAM_MARKERS drifted from conftest.TEAM_MARKERS: "
+            f"{_TEAM_MARKERS!r} != {conftest_team_markers!r}"
+        )
+
+        raw_exclude_markers = extract_ast_literal_assignment(
+            source_path=conftest_path,
+            target_name="EXCLUDE_MARKER_FROM_TIER2_MARKER",
+        )
+        assert isinstance(raw_exclude_markers, list), (
+            f"Expected list for EXCLUDE_MARKER_FROM_TIER2_MARKER, got {type(raw_exclude_markers)!r}"
+        )
+        conftest_exclude_markers = frozenset(raw_exclude_markers)
+        assert _EXCLUDE_FROM_TIER2_MARKERS == conftest_exclude_markers, (
+            f"junit_report._EXCLUDE_FROM_TIER2_MARKERS drifted from conftest.EXCLUDE_MARKER_FROM_TIER2_MARKER: "
+            f"{_EXCLUDE_FROM_TIER2_MARKERS!r} != {conftest_exclude_markers!r}"
+        )
 
 
 class TestDeriveCnvXyVersion:
@@ -296,7 +493,7 @@ class TestBuildJunitXml:
         )
 
     def test_suite_properties_emitted_and_sanitized(self) -> None:
-        """Verify optional suite-level tags are emitted under <testsuite><properties> and sanitized."""
+        """Verify suite tags preserve internal spaces, collapse tabs/newlines, and drop empty entries."""
         xml_content = build_junit_xml(
             results=[ManualTestResult(test="tests/net/test_a.py::test_one", status="PASSED")],
             suite_name="pytest",
@@ -306,7 +503,9 @@ class TestBuildJunitXml:
                 "cni": "OVNKubernetes",
                 "ip_stack": "dual",
                 "arch": "amd64",
-                "MARKER": "gating and not tier3",
+                "MARKER": "tier2 and network",
+                "team": "CNV Network",
+                "job_display_name": "Manual\t\nRun",
                 "empty_val": "   ",
                 "   ": "ignored",
             },
@@ -320,8 +519,77 @@ class TestBuildJunitXml:
             "dd_tags[cni]": "OVNKubernetes",
             "dd_tags[ip_stack]": "dual",
             "dd_tags[arch]": "amd64",
-            "dd_tags[marker]": "gating_and_not_tier3",
+            "dd_tags[marker]": "tier2 and network",
+            "dd_tags[team]": "CNV Network",
+            "dd_tags[job_display_name]": "Manual Run",
         }, f"Unexpected suite properties: {props!r}"
+
+    def test_durations_summed_on_suite_and_emitted_per_testcase(self) -> None:
+        """Verify testcase durations emit per-testcase time and sum into testsuite time."""
+        results = [
+            ManualTestResult(test="tests/net/test_a.py::test_fast", status="PASSED", duration_seconds=12.345),
+            ManualTestResult(test="tests/net/test_a.py::test_slow", status="FAILED", duration_seconds=42.5),
+            ManualTestResult(test="tests/net/test_a.py::test_neg", status="SKIPPED", duration_seconds=-3.0),
+        ]
+        suite = fromstring(text=build_junit_xml(results=results, suite_name="pytest")).find("testsuite")
+        assert suite is not None, "Expected <testsuite> element"
+        assert suite.get("time") == "54.84", f"Expected summed suite time='54.84', got {suite.get('time')!r}"
+        testcase_times = [case.get("time") for case in suite.findall("testcase")]
+        assert testcase_times == ["12.35", "42.5", "0"], f"Unexpected testcase times: {testcase_times!r}"
+
+    def test_non_finite_durations_clamped_and_excluded_from_suite_sum(self) -> None:
+        """Verify NaN, +inf, and -inf durations format as '0' and are excluded from testsuite time."""
+        results = [
+            ManualTestResult(test="tests/net/test_a.py::test_valid", status="PASSED", duration_seconds=12.5),
+            ManualTestResult(test="tests/net/test_a.py::test_nan", status="PASSED", duration_seconds=float("nan")),
+            ManualTestResult(test="tests/net/test_a.py::test_pos_inf", status="FAILED", duration_seconds=float("inf")),
+            ManualTestResult(
+                test="tests/net/test_a.py::test_neg_inf",
+                status="SKIPPED",
+                duration_seconds=float("-inf"),
+            ),
+        ]
+        suite = fromstring(text=build_junit_xml(results=results, suite_name="pytest")).find("testsuite")
+        assert suite is not None, "Expected <testsuite> element"
+        assert suite.get("time") == "12.5", (
+            f"Expected non-finite durations excluded from suite time '12.5', got {suite.get('time')!r}"
+        )
+        testcase_times = [case.get("time") for case in suite.findall("testcase")]
+        assert testcase_times == ["12.5", "0", "0", "0"], (
+            f"Expected non-finite testcase times formatted as '0', got {testcase_times!r}"
+        )
+
+    def test_testcase_marker_properties_precede_polarion_and_classification(self) -> None:
+        """Verify per-test dd_tags[test.marker.*] properties are emitted before polarion_id and tfa.classification."""
+        results = [
+            ManualTestResult(
+                test="tests/network/test_a.py::test_fail",
+                status="FAILED",
+                issue_type_label="Product Bug",
+                markers=("tier2", "Network", "amd64", "network", "   "),
+            )
+        ]
+        suite = fromstring(
+            text=build_junit_xml(
+                results=results,
+                suite_name="pytest",
+                polarion_lookup={"tests/network/test_a.py::test_fail": "CNV-2001"},
+            )
+        ).find("testsuite")
+        assert suite is not None, "Expected <testsuite> element"
+        testcase = suite.find("testcase")
+        assert testcase is not None, "Expected <testcase> element"
+        props = read_element_properties(parent=testcase)
+        expected_ordered = [
+            ("dd_tags[test.marker.amd64]", "true"),
+            ("dd_tags[test.marker.network]", "true"),
+            ("dd_tags[test.marker.tier2]", "true"),
+            ("dd_tags[polarion_id]", "CNV-2001"),
+            ("dd_tags[tfa.classification]", "product_bug"),
+        ]
+        assert list(props.items()) == expected_ordered, (
+            f"Expected ordered properties {expected_ordered!r}, got {list(props.items())!r}"
+        )
 
     @pytest.mark.parametrize("suite_tags", [None, {}, {"cluster": "   "}])
     def test_suite_properties_omitted_when_empty(self, suite_tags: dict[str, str] | None) -> None:

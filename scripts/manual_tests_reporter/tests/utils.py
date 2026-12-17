@@ -1,8 +1,8 @@
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Test utilities for manual_tests_reporter tests."""
 
 from __future__ import annotations
 
+import ast
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -10,6 +10,35 @@ from xml.etree import ElementTree
 
 from scripts.manual_tests_reporter.collector import ManualTestDetail
 from scripts.manual_tests_reporter.junit_report import write_junit_report
+
+
+def extract_ast_literal_assignment(source_path: Path, target_name: str) -> object:
+    """Extract a top-level literal assignment from a Python file using AST without importing it.
+
+    Args:
+        source_path: Path to the Python source file to parse.
+        target_name: Top-level variable name to look up.
+
+    Returns:
+        Python object produced by ``ast.literal_eval`` on the assigned expression.
+
+    Raises:
+        LookupError: If no top-level literal assignment to ``target_name`` exists.
+    """
+    tree = ast.parse(source=source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == target_name:
+                    return ast.literal_eval(node_or_string=node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == target_name
+            and node.value is not None
+        ):
+            return ast.literal_eval(node_or_string=node.value)
+    raise LookupError(f"Top-level assignment to {target_name!r} not found in {source_path}")
 
 
 def make_cluster_node(
@@ -34,6 +63,72 @@ def make_cluster_node(
     else:
         node_mock.labels = labels
     return node_mock
+
+
+def make_subscription(
+    name: str = "kubevirt-hyperconverged",
+    channel: str | None = "stable",
+    source: str | None = "iib-catalog",
+    source_namespace: str | None = "openshift-marketplace",
+    installed_csv: str | None = "kubevirt-hyperconverged-operator.v5.1.0",
+) -> MagicMock:
+    """Create a mock OpenShift Subscription with configurable spec and status fields.
+
+    Args:
+        name: Subscription ``spec.name`` package identifier.
+        channel: Subscription ``spec.channel`` value.
+        source: Subscription ``spec.source`` CatalogSource name.
+        source_namespace: Subscription ``spec.sourceNamespace`` namespace.
+        installed_csv: Subscription ``status.installedCSV`` value.
+
+    Returns:
+        MagicMock mimicking an ``ocp_resources.subscription.Subscription`` object.
+    """
+    subscription_mock = MagicMock()
+    subscription_mock.instance.spec.name = name
+    subscription_mock.instance.spec.channel = channel
+    subscription_mock.instance.spec.source = source
+    subscription_mock.instance.spec.sourceNamespace = source_namespace
+    subscription_mock.instance.status.installedCSV = installed_csv
+    return subscription_mock
+
+
+def make_install_plan(bundle_lookups: object) -> MagicMock:
+    """Create a mock OpenShift InstallPlan carrying ``status.bundleLookups``.
+
+    Args:
+        bundle_lookups: Sequence (or None) assigned to ``instance.status.bundleLookups``.
+
+    Returns:
+        MagicMock mimicking an ``ocp_resources.installplan.InstallPlan`` object.
+    """
+    install_plan_mock = MagicMock()
+    install_plan_mock.instance.status.bundleLookups = bundle_lookups
+    return install_plan_mock
+
+
+def make_mcd_pod(
+    phase: str = "Running",
+    exec_output: str = "v5.1.0.rhel9-72\n",
+    exec_side_effect: Exception | None = None,
+) -> MagicMock:
+    """Create a mock ``machine-config-daemon`` Pod for skopeo inspection tests.
+
+    Args:
+        phase: Pod ``status.phase`` value (e.g. ``"Running"``, ``"Pending"``).
+        exec_output: Return value of ``pod.execute(...)`` when ``exec_side_effect`` is None.
+        exec_side_effect: Optional exception raised by ``pod.execute(...)``.
+
+    Returns:
+        MagicMock mimicking an ``ocp_resources.pod.Pod`` object.
+    """
+    pod_mock = MagicMock()
+    pod_mock.instance.status.phase = phase
+    if exec_side_effect is not None:
+        pod_mock.execute.side_effect = exec_side_effect
+    else:
+        pod_mock.execute.return_value = exec_output
+    return pod_mock
 
 
 def make_detail(

@@ -1,4 +1,3 @@
-# Co-authored-by: Claude <noreply@anthropic.com>
 """Tests for scripts.manual_tests_reporter.manual_tests_reporter CLI."""
 
 from __future__ import annotations
@@ -222,20 +221,30 @@ class TestRunInteractiveMode:
         # 3) "f", default defect "4" (To Investigate), empty comment ""
         # 4) "s"
         prompt_responses = iter(["x", "p", "f", "9", "1", "packet drop", "f", "4", "", "s"])
+        monotonic_values = iter([10.0, 22.346, 30.0, 72.5, 100.0, 101.25, 200.0, 200.0])
 
-        with patch(target=f"{REPORTER_MODULE}.click.prompt", side_effect=prompt_responses):
-            results = _run_interactive_mode(tests=tests)
+        with (
+            patch(target=f"{REPORTER_MODULE}.click.prompt", side_effect=prompt_responses),
+            patch(target=f"{REPORTER_MODULE}.time.monotonic", side_effect=monotonic_values),
+        ):
+            results = _run_interactive_mode(tests=tests, arch="amd64")
 
         captured = capsys.readouterr().out
         assert "Invalid choice. Use p/f/s/q." in captured, f"Expected verdict retry message in output:\n{captured}"
         assert "Invalid choice '9'." in captured, f"Expected defect retry message in output:\n{captured}"
         assert len(results) == 4, f"Expected 4 results, got {len(results)}"
-        assert [(result.test, result.status, result.issue_type_label, result.comment) for result in results] == [
-            ("tests/net/test_a.py::test_pass", "PASSED", None, ""),
-            ("tests/net/test_a.py::test_fail_explicit", "FAILED", "Product Bug", "packet drop"),
-            ("tests/net/test_a.py::test_fail_default", "FAILED", "To Investigate", ""),
-            ("tests/net/test_a.py::test_skip", "SKIPPED", None, ""),
+        assert [
+            (result.test, result.status, result.issue_type_label, result.comment, result.duration_seconds)
+            for result in results
+        ] == [
+            ("tests/net/test_a.py::test_pass", "PASSED", None, "", 12.35),
+            ("tests/net/test_a.py::test_fail_explicit", "FAILED", "Product Bug", "packet drop", 42.5),
+            ("tests/net/test_a.py::test_fail_default", "FAILED", "To Investigate", "", 1.25),
+            ("tests/net/test_a.py::test_skip", "SKIPPED", None, "", 0.0),
         ], f"Unexpected interactive results: {results!r}"
+        assert all(result.markers == ("amd64", "tier2") for result in results), (
+            f"Expected resolved markers ('amd64', 'tier2') on all results, got {[result.markers for result in results]!r}"
+        )
 
     def test_quit_returns_partial_results(self) -> None:
         """Verify entering 'q' stops the session and returns verdicts collected so far."""
@@ -276,11 +285,12 @@ class TestMainCli:
         output_path = tmp_path / "out" / "report.xml"
         runner = CliRunner()
 
-        result = runner.invoke(
-            cli=main,
-            args=["--tests-dir", str(tests_dir), output_flag, str(output_path)],
-            input="\np\nf\n1\nbroken route\n",
-        )
+        with patch(target=f"{REPORTER_MODULE}.time.monotonic", side_effect=[100.0, 112.346, 200.0, 242.5]):
+            result = runner.invoke(
+                cli=main,
+                args=["--tests-dir", str(tests_dir), output_flag, str(output_path)],
+                input="\np\nf\n1\nbroken route\n",
+            )
 
         assert result.exit_code == 0, f"Expected exit code 0, got {result.exit_code}:\n{result.output}"
         assert output_path.is_file(), f"Expected JUnit report written to {output_path}"
@@ -290,17 +300,26 @@ class TestMainCli:
         assert suite is not None, "Expected <testsuite> element in output XML"
         assert suite.get("tests") == "2", f"Expected tests='2', got {suite.get('tests')!r}"
         assert suite.get("failures") == "1", f"Expected failures='1', got {suite.get('failures')!r}"
-        assert read_element_properties(parent=suite) == {"dd_tags[job_name]": "manual-network"}, (
-            "Expected auto-constructed job_name tag on testsuite"
-        )
+        assert suite.get("time") == "54.85", f"Expected suite time='54.85', got {suite.get('time')!r}"
+        assert list(read_element_properties(parent=suite).items()) == [
+            ("dd_tags[job_name]", "manual-network"),
+            ("dd_tags[job_display_name]", "manual-network"),
+        ], "Expected auto-constructed job_name and defaulting job_display_name tags on testsuite"
 
         testcases = suite.findall("testcase")
-        assert read_element_properties(parent=testcases[0]) == {"dd_tags[polarion_id]": "CNV-5555"}, (
-            "Expected Polarion ID property on first testcase"
+        assert [case.get("time") for case in testcases] == ["12.35", "42.5"], (
+            f"Expected per-testcase durations ['12.35', '42.5'], got {[case.get('time') for case in testcases]!r}"
         )
-        assert read_element_properties(parent=testcases[1]) == {"dd_tags[tfa.classification]": "product_bug"}, (
-            "Expected tfa.classification on failed testcase"
-        )
+        assert list(read_element_properties(parent=testcases[0]).items()) == [
+            ("dd_tags[test.marker.network]", "true"),
+            ("dd_tags[test.marker.tier2]", "true"),
+            ("dd_tags[polarion_id]", "CNV-5555"),
+        ], "Expected per-test markers before Polarion ID property on first testcase"
+        assert list(read_element_properties(parent=testcases[1]).items()) == [
+            ("dd_tags[test.marker.network]", "true"),
+            ("dd_tags[test.marker.tier2]", "true"),
+            ("dd_tags[tfa.classification]", "product_bug"),
+        ], "Expected per-test markers before tfa.classification on failed testcase"
 
     def test_default_timestamped_output_path_in_cwd(
         self,
@@ -321,16 +340,19 @@ class TestMainCli:
         assert len(written_files) == 1, f"Expected 1 timestamped XML file in {work_dir}, found {written_files!r}"
 
     def test_from_cluster_and_cli_tag_overrides(self, tmp_path: Path) -> None:
-        """Verify --from-cluster loads all cluster tags and explicit CLI flags override them."""
+        """Verify --from-cluster loads all 13 cluster tags and CLI flags override them in canonical 18-key order."""
         tests_dir = write_manual_tests_dir(tmp_path=tmp_path, test_count=1, marker="gating")
         output_path = tmp_path / "tagged.xml"
         cluster_attrs = ClusterAttributes(
-            cnv_version="4.19.1",
             cnv_xy_version="4.19",
+            cnv_version="4.19.1",
+            hco_bundle_version="v4.19.1.rhel9-10",
             ocp_version="4.19.3",
+            cnv_channel="candidate",
+            iib_image="registry-proxy.engineering.redhat.com/rh-osbs/iib:100000",
             cluster="cluster-from-ocp",
             cluster_domain="from-ocp.example.com",
-            cluster_id="00000000-0000-0000-0000-000000000000",
+            cluster_id="cluster-from-ocp",
             storage_class="sc-from-ocp",
             cni="OVNKubernetes",
             ip_stack="ipv4",
@@ -356,14 +378,20 @@ class TestMainCli:
                     "4.20.2",
                     "--cnv-xy-version",
                     "4.20-custom",
+                    "--hco-bundle-version",
+                    "v4.20.2.rhel9-72",
                     "--ocp-version",
                     "4.20.5",
+                    "--cnv-channel",
+                    "stable",
+                    "--iib-image",
+                    "registry-proxy.engineering.redhat.com/rh-osbs/iib:999999",
                     "--cluster",
                     "override-cluster",
                     "--cluster-domain",
                     "override.example.com",
                     "--cluster-id",
-                    "11111111-2222-3333-4444-555555555555",
+                    "override-cluster",
                     "--sc",
                     "override-sc",
                     "--cni",
@@ -374,6 +402,12 @@ class TestMainCli:
                     "multi",
                     "--job-name",
                     "override-job",
+                    "--job-display-name",
+                    "CNV Network Manual",
+                    "--team",
+                    "CNV Network",
+                    "--tier",
+                    "2",
                     "-m",
                     "gating",
                     "-k",
@@ -383,7 +417,7 @@ class TestMainCli:
             )
 
         assert result.exit_code == 0, f"Expected exit code 0, got {result.exit_code}:\n{result.output}"
-        assert "Loaded 10 cluster tags from connected cluster." in result.output, (
+        assert "Loaded 13 cluster tags from connected cluster." in result.output, (
             f"Expected cluster load banner in output:\n{result.output}"
         )
         assert "-m 'gating'" in result.output and "-k 'test_manual_0'" in result.output, (
@@ -392,20 +426,91 @@ class TestMainCli:
         suite = ElementTree.parse(source=output_path).getroot().find("testsuite")
         assert suite is not None, "Expected <testsuite> element"
         assert suite.get("name") == "net-manual", f"Expected suite name 'net-manual', got {suite.get('name')!r}"
-        assert read_element_properties(parent=suite) == {
-            "dd_tags[cnv_xy_version]": "4.20-custom",
-            "dd_tags[cnv_version]": "4.20.2",
-            "dd_tags[ocp_version]": "4.20.5",
-            "dd_tags[cluster]": "override-cluster",
-            "dd_tags[cluster_domain]": "override.example.com",
-            "dd_tags[cluster_id]": "11111111-2222-3333-4444-555555555555",
-            "dd_tags[storage_class]": "override-sc",
-            "dd_tags[cni]": "Multus",
-            "dd_tags[ip_stack]": "dual",
-            "dd_tags[arch]": "multi",
-            "dd_tags[marker]": "gating",
-            "dd_tags[job_name]": "override-job",
-        }, "Expected CLI flags to override all cluster tags and include marker and job_name tags"
+        expected_suite_props = [
+            ("dd_tags[cnv_xy_version]", "4.20-custom"),
+            ("dd_tags[cnv_version]", "4.20.2"),
+            ("dd_tags[hco_bundle_version]", "v4.20.2.rhel9-72"),
+            ("dd_tags[ocp_version]", "4.20.5"),
+            ("dd_tags[cnv_channel]", "stable"),
+            ("dd_tags[iib_image]", "registry-proxy.engineering.redhat.com/rh-osbs/iib:999999"),
+            ("dd_tags[job_name]", "override-job"),
+            ("dd_tags[job_display_name]", "CNV Network Manual"),
+            ("dd_tags[cluster]", "override-cluster"),
+            ("dd_tags[cluster_domain]", "override.example.com"),
+            ("dd_tags[cluster_id]", "override-cluster"),
+            ("dd_tags[storage_class]", "override-sc"),
+            ("dd_tags[cni]", "Multus"),
+            ("dd_tags[ip_stack]", "dual"),
+            ("dd_tags[arch]", "multi"),
+            ("dd_tags[marker]", "gating"),
+            ("dd_tags[team]", "CNV Network"),
+            ("dd_tags[tier]", "2"),
+        ]
+        actual_suite_props = list(read_element_properties(parent=suite).items())
+        assert actual_suite_props == expected_suite_props, (
+            f"Expected all 18 canonical suite tags in order {expected_suite_props!r}, got {actual_suite_props!r}"
+        )
+        testcase = suite.find("testcase")
+        assert testcase is not None, "Expected <testcase> element"
+        assert list(read_element_properties(parent=testcase).items()) == [
+            ("dd_tags[test.marker.gating]", "true"),
+            ("dd_tags[test.marker.network]", "true"),
+            ("dd_tags[test.marker.tier2]", "true"),
+        ], "Expected gating/network/tier2 markers with multi arch omitted"
+
+    @pytest.mark.parametrize(
+        ("from_cluster", "cluster_xy", "bundle_version", "expected_xy", "expected_job_name"),
+        [
+            pytest.param(False, None, "v5.1.0.rhel9-72", "5.1", "manual-cnv-5.1-network", id="derived-from-bundle"),
+            pytest.param(False, None, "custom-bundle", None, "manual-network", id="non-numeric-bundle"),
+            pytest.param(True, "4.20", "v5.1.0.rhel9-72", "4.20", "manual-cnv-4.20-network", id="preserves-cluster-xy"),
+        ],
+    )
+    def test_hco_bundle_version_fallback_derives_cnv_xy_version(
+        self,
+        tmp_path: Path,
+        from_cluster: bool,
+        cluster_xy: str | None,
+        bundle_version: str,
+        expected_xy: str | None,
+        expected_job_name: str,
+    ) -> None:
+        """Verify --hco-bundle-version derives cnv_xy_version only when cnv_xy_version is otherwise unset."""
+        tests_dir = write_manual_tests_dir(tmp_path=tmp_path, test_count=1)
+        output_path = tmp_path / "bundle_fallback.xml"
+        runner = CliRunner()
+        args = [
+            "--tests-dir",
+            str(tests_dir),
+            "--output",
+            str(output_path),
+            "--hco-bundle-version",
+            bundle_version,
+        ]
+        if from_cluster:
+            args.append("--from-cluster")
+
+        cluster_attrs = ClusterAttributes(cnv_xy_version=cluster_xy)
+        with patch(
+            target="scripts.manual_tests_reporter.cluster_info.get_cluster_attributes",
+            return_value=cluster_attrs,
+        ):
+            result = runner.invoke(cli=main, args=args, input="\np\n")
+
+        assert result.exit_code == 0, f"Expected exit code 0, got {result.exit_code}:\n{result.output}"
+        suite = ElementTree.parse(source=output_path).getroot().find("testsuite")
+        assert suite is not None, "Expected <testsuite> element"
+        props = read_element_properties(parent=suite)
+        assert props["dd_tags[hco_bundle_version]"] == bundle_version, f"Unexpected bundle version in {props!r}"
+        assert props.get("dd_tags[cnv_xy_version]") == expected_xy, (
+            f"Expected cnv_xy_version={expected_xy!r}, got {props!r}"
+        )
+        assert props["dd_tags[job_name]"] == expected_job_name, (
+            f"Expected job_name={expected_job_name!r}, got {props!r}"
+        )
+        assert props["dd_tags[job_display_name]"] == expected_job_name, (
+            f"Expected job_display_name={expected_job_name!r}, got {props!r}"
+        )
 
     @pytest.mark.parametrize(
         ("cli_cnv_version", "expected_xy", "expected_job_name"),
@@ -532,9 +637,10 @@ class TestMainCli:
         assert "Job name (" not in result.output, f"Expected job_name prompt to be skipped:\n{result.output}"
         suite = ElementTree.parse(source=output_path).getroot().find("testsuite")
         assert suite is not None, "Expected <testsuite> element"
-        assert read_element_properties(parent=suite) == {"dd_tags[job_name]": "ci-manual-job"}, (
-            "Expected trimmed --job-name value in XML properties"
-        )
+        assert read_element_properties(parent=suite) == {
+            "dd_tags[job_name]": "ci-manual-job",
+            "dd_tags[job_display_name]": "ci-manual-job",
+        }, "Expected trimmed --job-name value and defaulting job_display_name in XML properties"
 
     @pytest.mark.parametrize("blank_job_name", ["", "   \t", "\x01", "\x00\x1f"])
     def test_blank_job_name_fails_fast_before_prompting(self, tmp_path: Path, blank_job_name: str) -> None:
@@ -553,6 +659,51 @@ class TestMainCli:
             f"Expected job-name validation error in output:\n{result.output}"
         )
         assert not interactive_mock.called, "Expected failure before interactive prompting"
+
+    @pytest.mark.parametrize("blank_display_name", ["", "   \t", "\x01", "\x00\x1f"])
+    def test_blank_job_display_name_fails_fast_before_prompting(
+        self,
+        tmp_path: Path,
+        blank_display_name: str,
+    ) -> None:
+        """Verify blank or XML-control-char-only --job-display-name fails fast before prompting."""
+        tests_dir = write_manual_tests_dir(tmp_path=tmp_path, test_count=1)
+        runner = CliRunner()
+
+        with patch(target=f"{REPORTER_MODULE}._run_interactive_mode") as interactive_mock:
+            result = runner.invoke(
+                cli=main,
+                args=["--tests-dir", str(tests_dir), "--job-display-name", blank_display_name],
+            )
+
+        assert result.exit_code != 0, f"Expected non-zero exit code, got {result.exit_code}"
+        assert "--job-display-name must be a non-empty string" in result.output, (
+            f"Expected job-display-name validation error in output:\n{result.output}"
+        )
+        assert not interactive_mock.called, "Expected failure before interactive prompting"
+
+    def test_arch_propagates_to_testcase_markers(self, tmp_path: Path) -> None:
+        """Verify non-multi --arch emits dd_tags[test.marker.<arch>] on generated testcases."""
+        tests_dir = write_manual_tests_dir(tmp_path=tmp_path, test_count=1)
+        output_path = tmp_path / "arch_markers.xml"
+        runner = CliRunner()
+
+        result = runner.invoke(
+            cli=main,
+            args=["--tests-dir", str(tests_dir), "--output", str(output_path), "--arch", "amd64", "--job-name", "job"],
+            input="p\n",
+        )
+
+        assert result.exit_code == 0, f"Expected exit code 0, got {result.exit_code}:\n{result.output}"
+        suite = ElementTree.parse(source=output_path).getroot().find("testsuite")
+        assert suite is not None, "Expected <testsuite> element"
+        testcase = suite.find("testcase")
+        assert testcase is not None, "Expected <testcase> element"
+        assert list(read_element_properties(parent=testcase).items()) == [
+            ("dd_tags[test.marker.amd64]", "true"),
+            ("dd_tags[test.marker.network]", "true"),
+            ("dd_tags[test.marker.tier2]", "true"),
+        ], "Expected amd64, network, and tier2 per-test markers"
 
     @pytest.mark.parametrize(
         "import_exc",
