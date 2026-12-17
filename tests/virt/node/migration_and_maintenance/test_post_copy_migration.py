@@ -2,16 +2,17 @@ import logging
 
 import pytest
 from ocp_resources.migration_policy import MigrationPolicy
-from pytest_testconfig import config as py_config
 
-from tests.utils import clean_up_migration_jobs
+from tests.os_params import RHEL_LATEST, RHEL_LATEST_LABELS, WINDOWS_LATEST, WINDOWS_LATEST_LABELS
+from tests.utils import (
+    clean_up_migration_jobs,
+)
 from tests.virt.constants import VM_LABEL
 from tests.virt.utils import assert_migration_post_copy_mode
 from utilities.constants import (
     REGEDIT_PROC_NAME,
     TIMEOUT_15MIN,
     TIMEOUT_30MIN,
-    Images,
 )
 from utilities.virt import (
     check_migration_process_after_node_drain,
@@ -23,11 +24,7 @@ from utilities.virt import (
     start_and_fetch_processid_on_windows_vm,
 )
 
-pytestmark = [
-    pytest.mark.rwx_default_storage,
-    pytest.mark.usefixtures("created_post_copy_migration_policy"),
-    pytest.mark.data_collector_scope(scope="module"),
-]
+pytestmark = [pytest.mark.rwx_default_storage, pytest.mark.usefixtures("created_post_copy_migration_policy")]
 
 
 LOGGER = logging.getLogger(__name__)
@@ -80,31 +77,21 @@ def drained_node_with_hotplugged_vm(admin_client, hotplugged_vm):
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_scope_class, hotplugged_vm",
+    "golden_image_data_source_for_test_scope_class, hotplugged_vm",
     [
         pytest.param(
+            {"os_dict": RHEL_LATEST},
             {
-                "dv_name": "dv-rhel-latest-vm",
-                "image": py_config["latest_rhel_os_dict"]["image_path"],
-                "storage_class": py_config["default_storage_class"],
-                "dv_size": Images.Rhel.DEFAULT_DV_SIZE,
-            },
-            {
-                "template_labels": py_config["latest_rhel_os_dict"]["template_labels"],
+                "template_labels": RHEL_LATEST_LABELS,
                 "vm_name": "rhel-latest-post-copy-migration-vm",
                 "additional_labels": VM_LABEL,
             },
             id="RHEL-VM",
         ),
         pytest.param(
+            {"os_dict": WINDOWS_LATEST},
             {
-                "dv_name": "dv-windows-latest-vm",
-                "image": py_config.get("latest_windows_os_dict", {}).get("image_path"),
-                "storage_class": py_config["default_storage_class"],
-                "dv_size": Images.Windows.DEFAULT_DV_SIZE,
-            },
-            {
-                "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
+                "template_labels": WINDOWS_LATEST_LABELS,
                 "vm_name": "windows-latest-post-copy-migration-vm",
                 "additional_labels": VM_LABEL,
             },
@@ -123,6 +110,6 @@ class TestPostCopyMigration:
 
     @pytest.mark.dependency(name=f"{TESTS_CLASS_NAME}::node_drain", depends=[f"{TESTS_CLASS_NAME}::migrate_vm"])
     @pytest.mark.polarion("CNV-11422")
-    def test_node_drain(self, admin_client, hotplugged_vm, vm_background_process_id, drained_node_with_hotplugged_vm):
+    def test_node_drain(self, hotplugged_vm, vm_background_process_id, drained_node_with_hotplugged_vm):
         assert_migration_post_copy_mode(vm=hotplugged_vm)
         assert_same_pid_after_migration(orig_pid=vm_background_process_id, vm=hotplugged_vm)

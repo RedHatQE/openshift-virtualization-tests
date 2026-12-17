@@ -1,7 +1,5 @@
-import collections
 import logging
 
-import bitmath
 import pytest
 from ocp_resources.deployment import Deployment
 from ocp_resources.kube_descheduler import KubeDescheduler
@@ -18,7 +16,6 @@ from tests.virt.node.descheduler.utils import (
     calculate_vm_deployment,
     deploy_vms,
     get_non_terminated_pods,
-    get_pod_memory_requests,
     start_vms_with_process,
     vm_nodes,
     vms_per_nodes,
@@ -67,11 +64,6 @@ def descheduler_long_lifecycle_profile(admin_client):
 
 @pytest.fixture(scope="module")
 def allocatable_memory_per_node_scope_module(schedulable_nodes):
-    return get_allocatable_memory_per_node(schedulable_nodes=schedulable_nodes)
-
-
-@pytest.fixture(scope="class")
-def allocatable_memory_per_node_scope_class(schedulable_nodes):
     return get_allocatable_memory_per_node(schedulable_nodes=schedulable_nodes)
 
 
@@ -163,45 +155,6 @@ def drain_uncordon_node(
 @pytest.fixture()
 def completed_migrations(admin_client, namespace):
     check_pod_disruption_budget_for_completed_migrations(admin_client=admin_client, namespace=namespace.name)
-
-
-@pytest.fixture(scope="class")
-def non_terminated_pods_per_node(admin_client, schedulable_nodes):
-    return {node: get_non_terminated_pods(client=admin_client, node=node) for node in schedulable_nodes}
-
-
-@pytest.fixture(scope="class")
-def memory_requests_per_node(schedulable_nodes, non_terminated_pods_per_node):
-    memory_requests = collections.defaultdict(bitmath.Byte)
-    for node in schedulable_nodes:
-        for pod in non_terminated_pods_per_node[node]:
-            pod_instance = pod.exists
-            if pod_instance:
-                memory_requests[node] += get_pod_memory_requests(pod_instance=pod_instance)
-    LOGGER.info(f"memory_requests collection: {memory_requests}")
-    return memory_requests
-
-
-@pytest.fixture(scope="class")
-def available_memory_per_node(
-    schedulable_nodes,
-    allocatable_memory_per_node_scope_class,
-    memory_requests_per_node,
-):
-    return {
-        node: allocatable_memory_per_node_scope_class[node] - memory_requests_per_node[node]
-        for node in schedulable_nodes
-    }
-
-
-@pytest.fixture(scope="class")
-def node_with_most_available_memory(available_memory_per_node):
-    return max(available_memory_per_node, key=available_memory_per_node.get)
-
-
-@pytest.fixture(scope="class")
-def node_with_least_available_memory(available_memory_per_node):
-    return min(available_memory_per_node, key=available_memory_per_node.get)
 
 
 @pytest.fixture(scope="class")

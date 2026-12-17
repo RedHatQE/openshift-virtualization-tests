@@ -19,6 +19,7 @@ from utilities.constants import (
     BREW_REGISTERY_SOURCE,
     CNV_PODS_NO_HPP_CSI_HPP_POOL,
     DATA_SOURCE_NAME,
+    DATA_SOURCE_STR,
     DV_SIZE_STR,
     FLAVOR_STR,
     HCO_CATALOG_SOURCE,
@@ -207,6 +208,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel7",
         }
     },
     {
@@ -220,6 +222,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel7",
         }
     },
     {
@@ -233,6 +236,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel8",
         }
     },
     {
@@ -246,6 +250,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel8",
         }
     },
     {
@@ -259,6 +264,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel8",
         }
     },
     {
@@ -273,6 +279,7 @@ rhel_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "rhel9",
         }
     },
 ]
@@ -289,6 +296,7 @@ windows_os_matrix = [
                 WORKLOAD_STR: Template.Workload.DESKTOP,
                 FLAVOR_STR: Template.Flavor.MEDIUM,
             },
+            DATA_SOURCE_STR: "win10",
         }
     },
     {
@@ -302,6 +310,7 @@ windows_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.MEDIUM,
             },
+            DATA_SOURCE_STR: "win2k16",
         }
     },
     {
@@ -316,6 +325,7 @@ windows_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.MEDIUM,
             },
+            DATA_SOURCE_STR: "win2k19",
         }
     },
     {
@@ -329,6 +339,7 @@ windows_os_matrix = [
                 WORKLOAD_STR: Template.Workload.DESKTOP,
                 FLAVOR_STR: Template.Flavor.MEDIUM,
             },
+            DATA_SOURCE_STR: "win11",
         }
     },
     {
@@ -342,6 +353,7 @@ windows_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.MEDIUM,
             },
+            DATA_SOURCE_STR: "win2022",
         }
     },
     {
@@ -355,6 +367,7 @@ windows_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.MEDIUM,
             },
+            DATA_SOURCE_STR: "win2025",
         }
     },
 ]
@@ -371,6 +384,7 @@ fedora_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.SMALL,
             },
+            DATA_SOURCE_STR: "fedora",
         }
     },
 ]
@@ -387,6 +401,7 @@ centos_os_matrix = [
                 WORKLOAD_STR: Template.Workload.SERVER,
                 FLAVOR_STR: Template.Flavor.TINY,
             },
+            DATA_SOURCE_STR: "centos-stream9",
         }
     },
 ]
