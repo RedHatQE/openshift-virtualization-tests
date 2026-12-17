@@ -108,7 +108,7 @@ def verified_deleted_hostpath_provisioner_cr(
     admin_client: DynamicClient,
     hco_namespace: Namespace,
     schedulable_nodes: list[Node],
-) -> Generator[None]:
+) -> None:
     """Verify the deleted HPP CR's workloads are gone and its pool PVCs remain Bound."""
     verify_hpp_cr_deleted_successfully(
         hco_namespace=hco_namespace,
@@ -116,7 +116,6 @@ def verified_deleted_hostpath_provisioner_cr(
         admin_client=admin_client,
         is_hpp_cr_with_pvc_template=deteled_hostpath_provisioner_cr,
     )
-    yield
 
 
 @pytest.fixture(scope="module")
@@ -125,11 +124,10 @@ def cleaned_up_original_hpp_cr(
     deteled_hostpath_provisioner_cr: bool,
     admin_client: DynamicClient,
     hco_namespace: Namespace,
-) -> Generator[None]:
+) -> None:
     """Delete the HPP pool PVCs and PVs left behind by the original CR, if it used pvcTemplate storage pools."""
     if deteled_hostpath_provisioner_cr:
         clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
-    yield
 
 
 @pytest.fixture()
