@@ -2,6 +2,8 @@
 
 """Unit tests for pytest_utils module"""
 
+from ast import Attribute, Call, FunctionDef, Name, parse
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 from xml.etree import ElementTree
@@ -49,6 +51,7 @@ from utilities.pytest_utils import (
     get_current_running_data,
     get_matrix_params,
     get_tests_cluster_markers,
+    mark_multi_nic_tests,
     mark_nmstate_dependent_tests,
     ocs_storage_class_in_matrix,
     remove_tests_from_list,
@@ -889,6 +892,116 @@ class TestMarkNmstateDependentTests:
 
         assert result is items
         item.add_marker.assert_not_called()
+
+
+class TestMarkMultiNicTests:
+    """Test cases for mark_multi_nic_tests function."""
+
+    def test_adds_multi_nic_marker_when_fixture_present(self) -> None:
+        """Items requesting nodes_available_nics receive the multi_nic marker."""
+        item = MagicMock()
+        item.fixturenames = ["some_fixture", "nodes_available_nics"]
+        items = [item]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
+
+    def test_no_marker_when_fixture_absent(self) -> None:
+        """Items without nodes_available_nics in fixturenames are not marked."""
+        item = MagicMock()
+        item.fixturenames = ["other_fixture"]
+        items = [item]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item.add_marker.assert_not_called()
+
+    def test_item_missing_fixturenames_unchanged(self) -> None:
+        """Items without a fixturenames attribute are handled cleanly and not marked."""
+        item = MagicMock(spec=["add_marker"])
+        items = [item]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item.add_marker.assert_not_called()
+
+    def test_marks_only_multi_nic_items_in_mixed_list(self) -> None:
+        """Only items depending on nodes_available_nics receive the multi_nic marker."""
+        item_multi_nic = MagicMock()
+        item_multi_nic.fixturenames = ["some_fixture", "nodes_available_nics"]
+
+        item_single_nic = MagicMock()
+        item_single_nic.fixturenames = ["other_fixture"]
+
+        items = [item_multi_nic, item_single_nic]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item_multi_nic.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
+        item_single_nic.add_marker.assert_not_called()
+
+    def test_empty_items_list_returns_empty_list(self) -> None:
+        """An empty items list is returned unchanged."""
+        items: list[pytest.Item] = []
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result == [], "Expected mark_multi_nic_tests to return an empty list"
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+
+    def test_secondary_nic_fixtures_depend_on_nodes_available_nics(self) -> None:
+        """Secondary-NIC fixtures must chain through nodes_available_nics to nmstate_dependent_placeholder."""
+        node_nics_path = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "network" / "node_nics.py"
+        module_tree = parse(source=node_nics_path.read_text(encoding="utf-8"), filename=str(node_nics_path))
+
+        fixture_params: dict[str, set[str]] = {}
+        for node in module_tree.body:
+            if not isinstance(node, FunctionDef):
+                continue
+            decorator_targets = [
+                decorator.func if isinstance(decorator, Call) else decorator for decorator in node.decorator_list
+            ]
+            is_fixture = any(
+                (
+                    isinstance(target, Attribute)
+                    and isinstance(target.value, Name)
+                    and target.value.id == "pytest"
+                    and target.attr == "fixture"
+                )
+                or (isinstance(target, Name) and target.id == "fixture")
+                for target in decorator_targets
+            )
+            if is_fixture:
+                all_args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+                fixture_params[node.name] = {arg.arg for arg in all_args}
+
+        assert "nodes_available_nics" in fixture_params, (
+            f"Expected 'nodes_available_nics' fixture in {node_nics_path}; "
+            "mark_multi_nic_tests relies on this fixture name"
+        )
+        assert "nodes_active_nics" in fixture_params["nodes_available_nics"], (
+            f"Expected 'nodes_available_nics' in {node_nics_path} to depend on 'nodes_active_nics'"
+        )
+        assert "nodes_active_nics" in fixture_params, (
+            f"Expected 'nodes_active_nics' fixture to be defined in {node_nics_path}"
+        )
+        assert "nmstate_dependent_placeholder" in fixture_params["nodes_active_nics"], (
+            f"Expected 'nodes_active_nics' in {node_nics_path} to depend on 'nmstate_dependent_placeholder' "
+            "so every multi_nic test also receives the nmstate marker"
+        )
+        for dependent_fixture in ("hosts_common_available_ports", "worker_nodes_ipv4_false_secondary_nics"):
+            assert dependent_fixture in fixture_params, (
+                f"Expected '{dependent_fixture}' fixture to be defined in {node_nics_path}"
+            )
+            assert "nodes_available_nics" in fixture_params[dependent_fixture], (
+                f"Expected fixture '{dependent_fixture}' in {node_nics_path} to depend on "
+                "'nodes_available_nics' so mark_multi_nic_tests marks its dependents"
+            )
 
 
 class TestStopIfRunInProgress:
