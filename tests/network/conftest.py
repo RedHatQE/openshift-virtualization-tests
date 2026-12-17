@@ -3,6 +3,7 @@ Pytest conftest file for CNV network tests
 """
 
 import logging
+from typing import Final
 
 import pytest
 from kubernetes.dynamic import DynamicClient
@@ -16,6 +17,7 @@ from timeout_sampler import TimeoutExpiredError
 from libs.net.cluster import ipv4_supported_cluster, ipv6_supported_cluster
 from utilities.constants.components import CLUSTER, CLUSTER_NETWORK_ADDONS_OPERATOR, VIRT_HANDLER
 from utilities.constants.namespaces import NamespacesNames
+from utilities.constants.virt import NODE_HUGE_PAGES_1GI_KEY
 from utilities.infra import (
     get_deployment_by_name,
     wait_for_pods_running,
@@ -27,6 +29,7 @@ from utilities.pytest_utils import exit_pytest_execution
 
 LOGGER = logging.getLogger(__name__)
 ISTIO_SYSTEM_DEFAULT_NS = "istio-system"
+MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS: Final[int] = 8
 
 
 def get_index_number():
@@ -152,6 +155,7 @@ def network_sanity(
     sriov_namespace,
     sriov_node_policy,
     ovs_dpdk_dra_driver_namespace,
+    hugepages_gib_values,
 ):
     """
     Ensures the test cluster meets network requirements before executing tests.
@@ -202,18 +206,36 @@ def network_sanity(
                 LOGGER.info("Validated network lane is running against a DPDK-enabled cluster")
 
     def _verify_ovsdpdk() -> None:
-        if any(test.get_closest_marker("ovs_dpdk") for test in collected_tests):
-            LOGGER.info("Verifying if the cluster supports running OVS-DPDK tests")
-            if not ovs_dpdk_dra_driver_namespace.exists:
-                failure_msgs.append(
-                    f"OVS-DPDK DRA driver is not installed, the '{ovs_dpdk_dra_driver_namespace.name}' namespace "
-                    "does not exist"
-                )
-            else:
-                LOGGER.info(
-                    f"Validated network lane is running against an OVS-DPDK-enabled cluster "
-                    f"with '{ovs_dpdk_dra_driver_namespace.name}' namespace"
-                )
+        if not any(test.get_closest_marker("ovs_dpdk") for test in collected_tests):
+            return
+
+        LOGGER.info("Verifying if the cluster supports running OVS-DPDK tests")
+
+        if not ovs_dpdk_dra_driver_namespace.exists:
+            failure_msgs.append(
+                f"OVS-DPDK DRA driver is not installed, the '{ovs_dpdk_dra_driver_namespace.name}' namespace "
+                "does not exist"
+            )
+        else:
+            LOGGER.info(
+                f"Validated network lane is running against an OVS-DPDK-enabled cluster "
+                f"with '{ovs_dpdk_dra_driver_namespace.name}' namespace"
+            )
+
+        LOGGER.info(
+            f"Verifying all workers have at least {MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS}Gi allocatable "
+            f"{NODE_HUGE_PAGES_1GI_KEY} (GiB per node with hugepages: {hugepages_gib_values})"
+        )
+        if not hugepages_gib_values or min(hugepages_gib_values) < MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS:
+            failure_msgs.append(
+                f"OVS-DPDK needs at least {MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS}Gi {NODE_HUGE_PAGES_1GI_KEY} "
+                f"on each worker; allocatable per worker: {hugepages_gib_values}"
+            )
+        else:
+            LOGGER.info(
+                f"Validated all workers have at least {MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS}Gi "
+                f"{NODE_HUGE_PAGES_1GI_KEY} for OVS-DPDK"
+            )
 
     def _verify_service_mesh():
         if any(test.get_closest_marker("service_mesh") for test in collected_tests):

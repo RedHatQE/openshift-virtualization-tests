@@ -59,6 +59,12 @@ class CPU:
 class Memory:
     guest: str
     maxGuest: str | None = None
+    hugepages: Hugepages | None = None
+
+
+@dataclass
+class Hugepages:
+    pageSize: str
 
 
 @dataclass

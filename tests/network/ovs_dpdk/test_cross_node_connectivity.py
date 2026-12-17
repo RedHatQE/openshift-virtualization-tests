@@ -7,6 +7,7 @@ Preconditions:
 Markers:
     - ovs_dpdk
     - special_infra
+    - hugepages
 """
 
 import pytest
