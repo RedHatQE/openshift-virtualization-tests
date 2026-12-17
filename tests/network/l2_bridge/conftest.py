@@ -20,12 +20,14 @@ from tests.network.libs.dhcpd import (
 )
 from utilities.constants.networking import LINUX_BRIDGE
 from utilities.data_utils import name_prefix
+from utilities.exceptions import ResourceValueError
 from utilities.infra import get_node_selector_dict
 from utilities.network import (
     get_vmi_mac_address_by_iface_name,
     network_device,
     network_nad,
 )
+from utilities.virt import wait_for_ssh_connectivity
 
 #: Test setup example (third octet is random)
 #       .........                                                                                    ..........
@@ -205,6 +207,7 @@ def l2_bridge_running_vm_a(
     ) as vm:
         vm.start(wait=True)
         vm.wait_for_agent_connected()
+        wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
@@ -232,15 +235,36 @@ def l2_bridge_running_vm_b(namespace, worker_node2, l2_bridge_all_nads, unprivil
     ) as vm:
         vm.start(wait=True)
         vm.wait_for_agent_connected()
+        wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
 @pytest.fixture(scope="class")
 def eth3_nmcli_connection_uuid(l2_bridge_running_vm_b):
+    # The current Fedora guest image cloud-init renders a `dhcp4: false` interface
+    # as a NetworkManager keyfile with no IP configuration, which NetworkManager
+    # never activates (the device GENERAL.CON-UUID stays empty), so explicitly
+    # ensure an eth3 connection profile exists.
     rc, out, _ = l2_bridge_running_vm_b.ssh_exec.run_command(
-        command=shlex.split(f"nmcli -g GENERAL.CON-UUID device show {DHCP_INTERFACE_NAME}")
+        command=shlex.split(f"nmcli -g connection.uuid connection show {DHCP_INTERFACE_NAME}"),
     )
-    assert not rc, "Could not extract connection uuid by device name"
+    if rc or not out.strip():
+        run_ssh_commands(
+            host=l2_bridge_running_vm_b.ssh_exec,
+            commands=[
+                shlex.split(
+                    f"sudo nmcli connection add type ethernet ifname {DHCP_INTERFACE_NAME} "
+                    f"con-name {DHCP_INTERFACE_NAME} ipv4.method disabled ipv6.method disabled"
+                ),
+            ],
+        )
+        rc, out, _ = l2_bridge_running_vm_b.ssh_exec.run_command(
+            command=shlex.split(f"nmcli -g connection.uuid connection show {DHCP_INTERFACE_NAME}"),
+        )
+    if not out.strip():
+        raise ResourceValueError(
+            f"{l2_bridge_running_vm_b.name}: no NetworkManager connection profile exists for {DHCP_INTERFACE_NAME}"
+        )
     return out.strip()
 
 
