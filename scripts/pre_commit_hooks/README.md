@@ -190,10 +190,85 @@ directive text, and source fingerprint. The HEAD-versus-index linter ratchet
 compares directive identities by rule, normalized directive text, and source
 fingerprint; manifest records additionally bind the exception to the path. The
 fingerprint is a SHA-256 of the directive rule, normalized directive comment,
-and the smallest enclosing statement's attribute-free AST. It is stable across
-line shifts when the statement and directive remain the same. When semicolons
-place multiple simple statements on one line, a trailing directive fingerprints
-the rightmost statement on that line.
+and the directive's enclosing source. It is stable across line shifts when the
+statement and directive remain the same.
+
+What "enclosing source" means depends on the construct. For `noqa` and
+`type-ignore` (not `pylint-disable`), a continuation comment-only line —
+either backslash-continued (`stmt \\\n    # noqa`) or inside open brackets —
+resolves to the preceding code line of its logical line before the
+per-construct rules below apply, so it maps to that continued statement,
+compound header, or clause rather than a standalone comment sentinel:
+
+- **Simple statements and single-line suites** — the complete attribute-free
+  AST of the smallest enclosing statement. When semicolons place several
+  simple statements on one line, or a single-line suite packs a statement
+  after its header (`if cond: stmt  # noqa`), a trailing directive
+  fingerprints the rightmost inline statement rather than the enclosing
+  compound header.
+- **Multi-line compound statement headers (`noqa`, `type-ignore`)** — only the
+  header. This covers `if`, `elif` (which has its own `If` header),
+  `for`/`async for`, `while`, `with`/`async with`, `try`, and `match`, plus
+  `def`/`async def`/`class` including their decorators, parenthesized multiline
+  headers and decorators (including comment-only lines inside open brackets),
+  and `except`/`except*` (with `except*` distinguished from `except`) and `case`
+  headers (starting at `case`, so pattern and guard are part of the header).
+  Nested `except`/`except*` and `case` headers inside `try` and `match` are
+  preserved while suite bodies are omitted. Directives on decorator lines
+  before `def`/`async def`/`class` include a per-decorator indexed prefix
+  (`decorator[<index>]:`), so moving a `noqa`/`type-ignore` directive between
+  stacked decorators or between a decorator line and its
+  `def`/`async def`/`class` line changes its fingerprint while unrelated
+  suite-body edits still leave both unchanged. An `else:` or
+  `finally:` line fingerprints that clause together with the enclosing header;
+  any other code line at or after the first child (such as a continuation `;`
+  or backslash-split `else`/`finally`) falls back to the complete enclosing
+  node AST. Unrelated suite-body edits therefore leave header and clause
+  fingerprints unchanged, while header or clause-header edits invalidate them.
+- **Block-scoped `pylint-disable`** — for directives on headers, code lines, or
+  in-suite comment-only lines, the complete attribute-free AST of the smallest
+  enclosing statement or `except`/`except*`/`case` clause (with `except*`
+  distinguished from `except`), including suite bodies. Edits to the selected
+  AST invalidate the fingerprint, so a block-scoped suppression cannot silently
+  cover newly added body code. A one-for-one relocation to a different context
+  with an identical selected AST (for example, identical `if` blocks in two
+  different functions) can still match, while the occurrence limit below
+  prevents extra copies. Pre-`def`/`class` decorator lines are kept distinct
+  from the decorated body: an inline `# pylint: disable` on a decorator line
+  fingerprints that decorated node with a per-decorator indexed prefix
+  (`decorator[<index>]:`) so inline `# pylint: disable` directives on stacked
+  decorators also have distinct fingerprints, while a standalone comment-only
+  line between decorators or before `def`/`class` resolves to the enclosing
+  block (statement, class, or module) scope (matching pylint's block scope) so
+  a function-scoped suppression cannot silently widen across a class or
+  module. Logical-line continuation remapping does not apply to
+  `pylint-disable`, so comment-only lines inside parenthesized simple
+  statements, inside parenthesized or backslash-continued decorators, or after
+  backslash-continued statements skip non-compound statements and resolve to
+  their enclosing compound block or module scope (matching pylint's block-level
+  behavior) rather than colliding with inline statement or decorator
+  directives.
+- **Standalone comments** — comment-only lines that are not remapped to a
+  logical-line continuation (for `noqa`/`type-ignore`, lines neither
+  backslash-continued nor inside open brackets) use distinct sentinels so
+  directives cannot escalate across scopes:
+  - Top-of-file standalone comments before the first code token use a
+    file-header sentinel (`file-comment`), preventing inert in-body or
+    post-code `# type: ignore` directives from being promoted to PEP 484
+    file-wide suppressions.
+  - Post-code module-level standalone comments outside any node (or resolving
+    to module scope) use a module-level sentinel (`comment`).
+  - For `noqa`/`type-ignore`, comment-only lines whose smallest enclosing node
+    is a compound statement or `except`/`except*`/`case` clause (top of a
+    suite, between decorators, or between statements — not inside a multiline
+    simple statement or parenthesized header/decorator) use a separate
+    in-compound sentinel (`compound-comment`), so they neither collide with the
+    enclosing header nor share a fingerprint with module-level or top-of-file
+    comments, while still surviving unrelated edits and line shifts.
+    `compound-comment` also covers indented trailing standalone comments inside
+    a lexical compound suite (so removing the final statement of a function or
+    class does not change an indented trailing comment's fingerprint), while a
+    dedented comment after the suite remains module-level (`comment`).
 
 The six manifest fields above are fixed; there is no occurrence field. Matching
 unchanged occurrences from `HEAD` are consumed one-for-one first. Each exact
