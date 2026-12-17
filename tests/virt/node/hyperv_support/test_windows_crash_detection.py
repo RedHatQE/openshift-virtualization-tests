@@ -14,7 +14,7 @@ from timeout_sampler import TimeoutExpiredError
 from tests.os_params import WINDOWS_LATEST, WINDOWS_LATEST_LABELS
 from utilities.constants.timeouts import TIMEOUT_10SEC
 from utilities.data_collector import collect_vnc_screenshot_for_vms
-from utilities.virt import running_vm, vm_instance_from_template
+from utilities.virt import windows_vm_from_golden_image
 
 pytestmark = [
     pytest.mark.special_infra,
@@ -65,17 +65,14 @@ def windows_vm_with_panic_device(
     namespace,
     golden_image_data_volume_template_for_test_scope_function,
 ):
-    vm_dict = {"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}}
-    request.param["vm_dict"] = vm_dict
-
-    with vm_instance_from_template(
-        request=request,
+    yield from windows_vm_from_golden_image(
         unprivileged_client=unprivileged_client,
         namespace=namespace,
         data_volume_template=golden_image_data_volume_template_for_test_scope_function,
-    ) as vm:
-        running_vm(vm=vm)
-        yield vm
+        vm_name=request.param["vm_name"],
+        template_labels=request.param["template_labels"],
+        vm_dict={"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}},
+    )
 
 
 @pytest.mark.parametrize(

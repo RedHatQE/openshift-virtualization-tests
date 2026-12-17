@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import logging
+from typing import TYPE_CHECKING
 
 import bitmath
 import pytest
@@ -87,9 +90,19 @@ from utilities.storage import (
 from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
+    get_data_volume_template_dict_with_default_storage_class,
+    get_or_create_golden_image_data_source,
     running_vm,
+    vm_instance_from_template,
+    windows_vm_from_golden_image,
 )
 from utilities.vnc_utils import VNCConnection
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    from kubernetes.dynamic import DynamicClient
+    from ocp_resources.namespace import Namespace
 
 LOGGER = logging.getLogger(__name__)
 MINIMUM_QEMU_GUEST_AGENT_VERSION_FOR_GUEST_LOAD_METRICS = "9.6"
@@ -264,6 +277,94 @@ def vm_with_cpu_spec(namespace, unprivileged_client, is_s390x_cluster):
     ) as vm:
         running_vm(vm=vm)
         yield vm
+
+
+@pytest.fixture()
+def vm_with_panic_device(namespace: Namespace, unprivileged_client: DynamicClient) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Linux virtual machine configured with an ISA panic device.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    name = "vm-with-panic-device"
+    body = fedora_vm_body(name=name)
+    body["spec"]["template"]["spec"]["domain"]["devices"]["panicDevices"] = [{"model": "isa"}]
+    with VirtualMachineForTests(
+        name=name,
+        namespace=namespace.name,
+        body=body,
+        client=unprivileged_client,
+    ) as vm:
+        running_vm(vm=vm, wait_for_interfaces=False, check_ssh_connectivity=False)
+        yield vm
+
+
+@pytest.fixture(scope="class")
+def windows_golden_image_data_source(
+    admin_client: DynamicClient, golden_images_namespace: Namespace
+) -> Generator[DataSource]:
+    """Retrieves or creates the golden image DataSource for the latest Windows OS.
+
+    Yields:
+        DataSource: the Windows golden image DataSource.
+    """
+    yield from get_or_create_golden_image_data_source(
+        admin_client=admin_client,
+        golden_images_namespace=golden_images_namespace,
+        os_dict=py_config["latest_windows_os_dict"],
+    )
+
+
+@pytest.fixture()
+def windows_vm_without_panic_device(
+    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Windows virtual machine with an explicitly empty panic device list.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    with vm_instance_from_template(
+        request={
+            "vm_name": "vm-without-panic-device-windows",
+            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
+            "vm_dict": {"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": []}}}}}},
+            "ssh": False,
+            "guest_agent": False,
+        },
+        unprivileged_client=unprivileged_client,
+        namespace=namespace,
+        data_volume_template=get_data_volume_template_dict_with_default_storage_class(
+            data_source=windows_golden_image_data_source
+        ),
+    ) as vm:
+        assert not vm.instance.spec.template.spec.domain.devices.panicDevices, (
+            f"VM {vm.name} unexpectedly has panic devices configured"
+        )
+        yield vm
+
+
+@pytest.fixture()
+def windows_vm_with_panic_device_metrics_test(
+    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Windows virtual machine configured with a hyperv panic device.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    yield from windows_vm_from_golden_image(
+        unprivileged_client=unprivileged_client,
+        namespace=namespace,
+        data_volume_template=get_data_volume_template_dict_with_default_storage_class(
+            data_source=windows_golden_image_data_source
+        ),
+        vm_name="vm-with-panic-device-windows",
+        template_labels=py_config["latest_windows_os_dict"]["template_labels"],
+        vm_dict={"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}},
+        ssh=False,
+        guest_agent=False,
+    )
 
 
 @pytest.fixture(scope="class")

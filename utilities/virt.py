@@ -2353,6 +2353,50 @@ def get_data_volume_template_dict_with_default_storage_class(
     return data_volume_template
 
 
+def windows_vm_from_golden_image(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    data_volume_template: dict[str, Any],
+    vm_name: str,
+    template_labels: dict[str, Any],
+    vm_dict: dict[str, Any] | None = None,
+    ssh: bool = True,
+    guest_agent: bool = True,
+) -> Generator[VirtualMachineForTests]:
+    """Creates and starts a Windows virtual machine from a golden image template.
+
+    Args:
+        unprivileged_client (DynamicClient): Client to use to create the VM.
+        namespace (Namespace): The namespace of the VM.
+        data_volume_template (dict[str, Any]): dataVolumeTemplates dict for the VM spec.
+        vm_name (str): The name of the VM.
+        template_labels (dict[str, Any]): Template selection labels: os, workload, flavor, and
+            optional architecture, passed to Template.generate_template_labels to select the
+            Windows common template.
+        vm_dict (dict[str, Any], optional): Additional VM spec overrides, e.g. a panic device.
+        ssh (bool, default: True): If False, skip waiting for SSH connectivity.
+        guest_agent (bool, default: True): If False, skip waiting for the guest agent/interfaces.
+
+    Yields:
+        VirtualMachineForTests: the running virtual machine.
+    """
+    request: dict[str, Any] = {
+        "vm_name": vm_name,
+        "template_labels": template_labels,
+        "ssh": ssh,
+        "guest_agent": guest_agent,
+    }
+    if vm_dict:
+        request["vm_dict"] = vm_dict
+    with vm_instance_from_template(
+        request=request,
+        unprivileged_client=unprivileged_client,
+        namespace=namespace,
+        data_volume_template=data_volume_template,
+    ) as vm:
+        yield vm
+
+
 def _uncordon_and_stabilize(admin_client: DynamicClient, node: Node, hco_namespace: Namespace) -> None:
     """
     Uncordon a node and wait for KubeVirt to stabilize.
