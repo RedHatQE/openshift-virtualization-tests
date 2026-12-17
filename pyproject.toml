@@ -214,7 +214,7 @@ exclude_lines = [
   "raise AssertionError",
   "raise NotImplementedError",
   "if __name__ == .__main__.:",
-  "pass",
+  "^ *pass *$",
   "except ImportError:",
 ]
 show_missing = true
