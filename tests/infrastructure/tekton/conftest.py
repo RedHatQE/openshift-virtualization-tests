@@ -116,6 +116,12 @@ def csv_instance(csv_scope_session):
 @pytest.fixture(scope="session")
 def tekton_test_image_name_and_digest(csv_scope_session):
     test_images_nvrs = csv_scope_session.instance.metadata.annotations.get("test-images-nvrs")
+    if not test_images_nvrs:
+        raise ValueError(
+            "CSV annotation 'test-images-nvrs' is missing; Tekton tests require a classic OLM "
+            f"ClusterServiceVersion and are unsupported when only an OLM v1 stand-in is available "
+            f"(csv={csv_scope_session.name})."
+        )
     for test_image in test_images_nvrs.split(","):
         if KUBEVIRT_TEKTON_AVAILABLE_TASKS_TEST in test_image:
             return test_image.strip()
