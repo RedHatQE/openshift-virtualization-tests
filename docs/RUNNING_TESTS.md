@@ -198,6 +198,8 @@ There are other parameters that can be passed to the test suite if needed.
 --jira
 ```
 
+At collection finish, root [`conftest.py`](../conftest.py) invokes `attach_datadog_junit_markers` in [`utilities/pytest_utils.py`](../utilities/pytest_utils.py), which records each test's applied markers (excluding pytest built-in/plugin markers and internal ordering, plumbing, and ID markers) as Datadog JUnit XML properties (`dd_tags[test.marker.<name>]="true"`) when `--junitxml` is passed.
+
 ### Logging
 
 Log file 'pytest-tests.log' is generated with the full pytest output in openshift-virtualization-tests root directory.
