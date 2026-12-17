@@ -1,6 +1,7 @@
 """Unit tests for utilities.virt helpers."""
 
 import importlib
+import json
 import sys
 from json import JSONDecodeError
 from unittest.mock import MagicMock, patch
@@ -86,6 +87,110 @@ class TestDeschedulerExclusion:
         assert DESCHEDULER_PREFER_NO_EVICTION_ANNOTATION not in annotations, (
             "Annotation set when no eviction strategy specified"
         )
+
+
+class _FuncInvokingSampler:
+    """Stand-in for TimeoutSampler that invokes the wrapped func on each sample."""
+
+    def __init__(self, **kwargs: object) -> None:
+        self.func = kwargs["func"]
+        self.cmd = kwargs["cmd"]
+
+    def __iter__(self) -> "_FuncInvokingSampler":
+        while True:
+            sample = self.func(self.cmd)
+            yield sample
+            if sample is not None:
+                return
+
+
+@mark.unit
+class TestGetOcImageInfo:
+    IMAGE_INFO = {"name": "quay.io/test/image", "digest": "sha256:abc123"}
+
+    def setup_method(self) -> None:
+        virt.get_oc_image_info.cache_clear()
+
+    def test_returns_parsed_json(self) -> None:
+        with (
+            patch.object(
+                target=virt,
+                attribute="run_command",
+                return_value=(True, json.dumps(self.IMAGE_INFO), ""),
+            ) as run_command,
+            patch.object(target=virt, attribute="TimeoutSampler", new=_FuncInvokingSampler),
+        ):
+            result = virt.get_oc_image_info(image="quay.io/test/image")
+
+        assert result == self.IMAGE_INFO, "Expected parsed image info JSON"
+        run_command.assert_called_once_with(
+            command=["oc", "image", "-o", "json", "info", "quay.io/test/image", "--filter-by-os", "linux/amd64"],
+            check=False,
+            verify_stderr=False,
+        )
+
+    def test_stderr_warning_does_not_discard_valid_json(self) -> None:
+        with (
+            patch.object(
+                target=virt,
+                attribute="run_command",
+                return_value=(True, json.dumps(self.IMAGE_INFO), "warning on stderr"),
+            ),
+            patch.object(target=virt, attribute="TimeoutSampler", new=_FuncInvokingSampler),
+        ):
+            result = virt.get_oc_image_info(image="quay.io/test/image")
+
+        assert result == self.IMAGE_INFO, "Valid JSON discarded due to non-fatal stderr warning"
+
+    def test_retries_transient_failure_then_succeeds(self) -> None:
+        with (
+            patch.object(
+                target=virt,
+                attribute="run_command",
+                side_effect=[(False, "", "503 Service Unavailable"), (True, json.dumps(self.IMAGE_INFO), "")],
+            ) as run_command,
+            patch.object(target=virt, attribute="TimeoutSampler", new=_FuncInvokingSampler),
+        ):
+            result = virt.get_oc_image_info(image="quay.io/test/image")
+
+        assert result == self.IMAGE_INFO, "Transient Quay failure was not retried"
+        assert run_command.call_count == 2, "Expected a single retry before success"
+
+    def test_timeout_logs_last_error(self) -> None:
+        class _ExhaustedSampler(_FuncInvokingSampler):
+            def __iter__(self) -> "_ExhaustedSampler":
+                self.func(self.cmd)
+                raise TimeoutExpiredError(value="Timed out")
+
+        with (
+            patch.object(
+                target=virt,
+                attribute="run_command",
+                return_value=(False, "", "503 Service Unavailable"),
+            ),
+            patch.object(target=virt, attribute="TimeoutSampler", new=_ExhaustedSampler),
+            patch.object(target=virt, attribute="LOGGER") as logger,
+        ):
+            with raises(TimeoutExpiredError):
+                virt.get_oc_image_info(image="quay.io/test/image")
+
+        timeout_log = logger.error.call_args.args[-1]
+        assert "503 Service Unavailable" in timeout_log, "Timeout log lost the last underlying error"
+
+    def test_caches_successful_result(self) -> None:
+        with (
+            patch.object(
+                target=virt,
+                attribute="run_command",
+                return_value=(True, json.dumps(self.IMAGE_INFO), ""),
+            ) as run_command,
+            patch.object(target=virt, attribute="TimeoutSampler", new=_FuncInvokingSampler),
+        ):
+            first_result = virt.get_oc_image_info(image="quay.io/test/image")
+            second_result = virt.get_oc_image_info(image="quay.io/test/image")
+
+        assert first_result == second_result == self.IMAGE_INFO, "Cached result differs from direct result"
+        assert run_command.call_count == 1, "Repeated call should hit the cache instead of running oc again"
 
 
 class TestVirtualMachineForTestsLabel:
