@@ -1048,19 +1048,20 @@ def login_to_account(login_command):
         return False
 
 
-def get_resources_by_name_prefix(prefix, namespace, api_resource_name):
+def get_resources_by_name_prefix(prefix, namespace, api_resource_name, client):
     """
     Args:
         prefix (str): str
         namespace (str): Namespace name.
         api_resource_name (str): API Object name
+        client (DynamicClient): Client used to list the resources.
 
     Returns:
          A list of all matching objects in the given resource
     """
     return [
         resource_object
-        for resource_object in api_resource_name.get(namespace=namespace)
+        for resource_object in api_resource_name.get(client=client, namespace=namespace)
         if resource_object.name.startswith(prefix)
     ]
 

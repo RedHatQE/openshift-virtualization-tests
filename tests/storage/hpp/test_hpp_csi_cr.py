@@ -5,20 +5,26 @@ Test suite to verify the Hostpath Provisioner CSI Custom Resource permutations
 import io
 import logging
 import os
+from collections.abc import Generator
 
 import pytest
 import yaml
+from kubernetes.dynamic import DynamicClient
 from ocp_resources.hostpath_provisioner import HostPathProvisioner
+from ocp_resources.namespace import Namespace
+from ocp_resources.node import Node
 from ocp_resources.storage_class import StorageClass
+from timeout_sampler import TimeoutExpiredError
 
 from tests.storage.hpp.utils import (
     check_disk_count_in_vm_and_image_location,
     cirros_dv_on_hpp,
+    clean_up_hpp_pool_resources,
     is_hpp_cr_with_pvc_template,
     verify_hpp_cr_deleted_successfully,
     verify_hpp_cr_installed_successfully,
+    wait_for_terminating_hpp_pool_pvcs_deleted,
 )
-from utilities.constants.pytest import QUARANTINED
 from utilities.storage import HppCsiStorageClass, create_vm_from_dv
 
 LOGGER = logging.getLogger(__name__)
@@ -34,39 +40,115 @@ STORAGE_CLASS_TO_STORAGE_POOL_MAPPING = {
 
 pytestmark = [
     pytest.mark.hpp,
-    pytest.mark.xfail(
-        reason=f"{QUARANTINED}: HPP CR tests failing due to missing client; tracked in CNV-102899",
-        run=False,
-    ),
 ]
 
 
 @pytest.fixture(scope="module")
-def deteled_hostpath_provisioner_cr(admin_client, hco_namespace, schedulable_nodes, hostpath_provisioner_scope_module):
-    if hostpath_provisioner_scope_module.exists:
-        yaml_object = io.StringIO(yaml.dump(hostpath_provisioner_scope_module.instance.to_dict()))
+def deteled_hostpath_provisioner_cr(
+    admin_client: DynamicClient,
+    hco_namespace: Namespace,
+    schedulable_nodes: list[Node],
+    hostpath_provisioner_scope_module: HostPathProvisioner,
+) -> Generator[bool]:
+    """
+    Delete the pre-existing HPP CR before the module tests and restore it when they finish.
+
+    Yields:
+        bool: True when a CR was deleted and it used pvcTemplate storage pools, False otherwise.
+    """
+    if not hostpath_provisioner_scope_module.exists:
+        yield False
+        return
+
+    yaml_object = io.StringIO(yaml.dump(hostpath_provisioner_scope_module.instance.to_dict()))
+    is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hostpath_provisioner_scope_module)
+    is_setup_completed = False
+    # Restore the original HPP CR even if setup fails after the deletion, otherwise the
+    # cluster is left without a hostpath provisioner for all subsequent tests.
+    try:
         LOGGER.warning(f"Custom Resource {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} already exists, deleting it")
-        is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hostpath_provisioner_scope_module)
         hostpath_provisioner_scope_module.clean_up()
-        verify_hpp_cr_deleted_successfully(
-            hco_namespace=hco_namespace,
-            schedulable_nodes=schedulable_nodes,
-            admin_client=admin_client,
-            is_hpp_cr_with_pvc_template=is_cr_with_pvc_template,
-        )
-        yield
-        # Recreate HPP CR after the test if it was deleted
+        if hostpath_provisioner_scope_module.exists:
+            raise TimeoutExpiredError(
+                f"Setup: failed to delete the original {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} "
+                "Custom Resource before the tests, it still exists"
+            )
+        is_setup_completed = True
+        yield is_cr_with_pvc_template
+    finally:
         recreated_hpp_cr = HostPathProvisioner(name=HostPathProvisioner.Name.HOSTPATH_PROVISIONER, client=admin_client)
-        recreated_hpp_cr.yaml_file = yaml_object
-        recreated_hpp_cr.deploy()
-        verify_hpp_cr_installed_successfully(
-            hco_namespace=hco_namespace,
-            schedulable_nodes=schedulable_nodes,
-            admin_client=admin_client,
-            hpp_custom_resource=recreated_hpp_cr,
-        )
-    else:
-        yield
+        if recreated_hpp_cr.exists:
+            restore_error = (
+                f"Restore: a {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} Custom Resource still exists, "
+                "cannot recreate the original HPP Custom Resource"
+            )
+            if is_setup_completed:
+                # A CR left behind by the tests must not silently replace the original one.
+                raise TimeoutExpiredError(restore_error)
+            # Setup already failed and its exception is propagating; log instead of raising
+            # so the root cause is not masked.
+            LOGGER.error(restore_error)
+        else:
+            wait_for_terminating_hpp_pool_pvcs_deleted(hco_namespace=hco_namespace)
+            LOGGER.info(f"Recreating the original {HostPathProvisioner.Name.HOSTPATH_PROVISIONER} Custom Resource")
+            recreated_hpp_cr.yaml_file = yaml_object
+            recreated_hpp_cr.deploy()
+            # Confirm the restoration brought the original hostpath provisioner back.
+            verify_hpp_cr_installed_successfully(
+                hco_namespace=hco_namespace,
+                schedulable_nodes=schedulable_nodes,
+                admin_client=admin_client,
+                hpp_custom_resource=recreated_hpp_cr,
+            )
+
+
+@pytest.fixture(scope="module")
+def verified_deleted_hostpath_provisioner_cr(
+    deteled_hostpath_provisioner_cr: bool,
+    admin_client: DynamicClient,
+    hco_namespace: Namespace,
+    schedulable_nodes: list[Node],
+) -> None:
+    """Verify the deleted HPP CR's workloads are gone and its pool PVCs remain Bound."""
+    verify_hpp_cr_deleted_successfully(
+        hco_namespace=hco_namespace,
+        schedulable_nodes=schedulable_nodes,
+        admin_client=admin_client,
+        is_hpp_cr_with_pvc_template=deteled_hostpath_provisioner_cr,
+    )
+
+
+@pytest.fixture(scope="module")
+def cleaned_up_original_hpp_cr(
+    verified_deleted_hostpath_provisioner_cr: None,
+    deteled_hostpath_provisioner_cr: bool,
+    admin_client: DynamicClient,
+    hco_namespace: Namespace,
+) -> None:
+    """Delete the HPP pool PVCs and PVs left behind by the original CR, if it used pvcTemplate storage pools."""
+    if deteled_hostpath_provisioner_cr:
+        clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
+
+
+@pytest.fixture()
+def hpp_csi_cr_pool_resources_cleanup(
+    admin_client: DynamicClient, hco_namespace: Namespace
+) -> Generator[dict[str, bool]]:
+    """
+    Delete the HPP pool PVCs and PVs left behind after the function-scoped HPP CR is deleted.
+
+    hpp_csi_custom_resource requests this fixture, so this teardown runs after that fixture
+    deletes the CR and verifies the deletion, including when the verification fails. Cleanup is
+    skipped while the CR or its pool pods are still present, so storage still in use is not deleted.
+
+    Yields:
+        dict: shared state where hpp_csi_custom_resource records whether its CR uses pvcTemplate
+            storage pools; cleanup runs only in that case.
+    """
+    hpp_cr_state = {"is_cr_with_pvc_template": False}
+    yield hpp_cr_state
+    if hpp_cr_state["is_cr_with_pvc_template"]:
+        clean_up_hpp_pool_resources(admin_client=admin_client, hco_namespace=hco_namespace)
 
 
 @pytest.fixture()
@@ -75,7 +157,8 @@ def hpp_csi_custom_resource(
     admin_client,
     schedulable_nodes,
     hco_namespace,
-    deteled_hostpath_provisioner_cr,
+    cleaned_up_original_hpp_cr,
+    hpp_csi_cr_pool_resources_cleanup,
 ):
     """
     Creates HPP CSI Custom resource from yaml
@@ -83,9 +166,9 @@ def hpp_csi_custom_resource(
     file_path = os.path.abspath(f"tests/storage/hpp/manifests/{request.param}")
     assert os.path.exists(file_path)
 
-    is_cr_with_pvc_template = False
     with HostPathProvisioner(yaml_file=file_path, client=admin_client) as hpp_csi_cr:
         is_cr_with_pvc_template = is_hpp_cr_with_pvc_template(hpp_custom_resource=hpp_csi_cr)
+        hpp_csi_cr_pool_resources_cleanup["is_cr_with_pvc_template"] = is_cr_with_pvc_template
         verify_hpp_cr_installed_successfully(
             hco_namespace=hco_namespace,
             schedulable_nodes=schedulable_nodes,

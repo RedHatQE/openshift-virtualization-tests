@@ -1131,6 +1131,7 @@ def verify_hpp_pool_pvcs_are_bound(schedulable_nodes, hco_namespace):
         prefix=HPP_POOL,
         namespace=hco_namespace.name,
         api_resource_name=PersistentVolumeClaim,
+        client=hco_namespace.client,
     )
     num_of_pvcs = len(pvcs)
     num_of_schedulable_nodes = len(schedulable_nodes)
