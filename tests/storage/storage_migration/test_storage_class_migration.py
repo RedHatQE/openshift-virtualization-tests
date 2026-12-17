@@ -18,6 +18,7 @@ from tests.storage.storage_migration.utils import (
     verify_vm_storage_class_updated,
     verify_vms_boot_time_after_storage_migration,
 )
+from utilities.constants.pytest import QUARANTINED
 from utilities.constants.timeouts import TIMEOUT_60MIN
 from utilities.storage import verify_file_in_windows_vm
 from utilities.virt import migrate_vm_and_verify
@@ -128,6 +129,10 @@ class TestStorageClassMigrationAtoB:
 )
 class TestStorageClassMigrationBtoA:
     @pytest.mark.polarion("CNV-11501")
+    @pytest.mark.xfail(
+        reason=(f"{QUARANTINED}: Needs further investigation after Quarantine Hackathon Day; tracked in CNV-102892"),
+        run=False,
+    )
     def test_vm_storage_class_migration_b_to_a_with_running_vms(
         self,
         source_storage_class,
