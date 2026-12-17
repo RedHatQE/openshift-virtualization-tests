@@ -3,10 +3,13 @@ Pytest conftest file for CNV network tests
 """
 
 import logging
+from collections.abc import Generator
 
 import pytest
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
+from ocp_resources.hyperconverged import HyperConverged
+from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.namespace import Namespace
 from ocp_resources.network_config_openshift_io import Network
 from ocp_resources.performance_profile import PerformanceProfile
@@ -15,7 +18,10 @@ from timeout_sampler import TimeoutExpiredError
 
 from libs.net.cluster import ipv4_supported_cluster, ipv6_supported_cluster
 from utilities.constants.components import CLUSTER, CLUSTER_NETWORK_ADDONS_OPERATOR, VIRT_HANDLER
+from utilities.constants.hco import HCO_DEFAULT_CPU_MODEL_KEY
 from utilities.constants.namespaces import NamespacesNames
+from utilities.exceptions import ClusterSanityError
+from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.infra import (
     get_deployment_by_name,
     wait_for_pods_running,
@@ -137,6 +143,71 @@ def mtv_namespace_scope_session(admin_client: DynamicClient) -> Namespace:
     return Namespace(name=NamespacesNames.OPENSHIFT_MTV, client=admin_client)
 
 
+@pytest.fixture(scope="session")
+def hco_default_cpu_model_for_migration(
+    admin_client: DynamicClient,
+    hyperconverged_resource_scope_session: HyperConverged,
+    host_cpu_model: dict[str, str] | None,
+    cluster_common_modern_node_cpu: str | None,
+) -> Generator[str | None]:
+    """
+    Sets HCO defaultCPUModel to a CPU model supported by all nodes on heterogeneous-CPU clusters.
+
+    VMs without an explicit CPU model default to host-model, which can live-migrate only to nodes
+    matching the source node CPU. A cluster default CPU model common to all nodes makes every node
+    a valid migration target.
+    Interim workaround until homogeneous clusters are provided for network test runs: Jira - VMEDO-1557.
+
+    Yields:
+        The CPU model set as HCO defaultCPUModel, or None when HCO is left unchanged:
+        the cluster is homogeneous, or ARM (VMs use host-passthrough; named CPU models do not apply).
+
+    Raises:
+        ClusterSanityError: If the cluster is heterogeneous and no CPU model is common to all nodes.
+    """
+    # host_cpu_model is None only on arm64
+    if host_cpu_model is None:
+        LOGGER.info(
+            f"arm64 cluster, HCO {HCO_DEFAULT_CPU_MODEL_KEY} is not changed. "
+            f"VMs use host-passthrough and nodes have no CPU model labels"
+        )
+        yield None
+        return
+
+    if len(set(host_cpu_model.values())) == 1:
+        LOGGER.info(f"Homogeneous CPU cluster, HCO {HCO_DEFAULT_CPU_MODEL_KEY} is not changed")
+        yield None
+        return
+
+    if not cluster_common_modern_node_cpu:
+        raise ClusterSanityError(
+            err_str=(
+                "Heterogeneous CPU cluster has no CPU model common to all nodes, VMs cannot live-migrate. "
+                f"Host model per node: {host_cpu_model}"
+            )
+        )
+    LOGGER.info(
+        f"Heterogeneous CPU cluster (host model per node: {host_cpu_model}), "
+        f"setting HCO {HCO_DEFAULT_CPU_MODEL_KEY} to {cluster_common_modern_node_cpu} for the test session"
+    )
+    with ResourceEditorValidateHCOReconcile(
+        admin_client=admin_client,
+        patches={
+            hyperconverged_resource_scope_session: {
+                "spec": {
+                    "virtualization": {
+                        "virtualMachineOptions": {HCO_DEFAULT_CPU_MODEL_KEY: cluster_common_modern_node_cpu}
+                    }
+                }
+            }
+        },
+        wait_for_reconcile_post_update=True,
+        list_resource_reconcile=[KubeVirt],
+    ):
+        yield cluster_common_modern_node_cpu
+    LOGGER.info(f"HCO {HCO_DEFAULT_CPU_MODEL_KEY} restored")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def network_sanity(
     admin_client,
@@ -152,6 +223,7 @@ def network_sanity(
     sriov_namespace,
     sriov_node_policy,
     ovs_dpdk_dra_driver_namespace,
+    hco_default_cpu_model_for_migration,
 ):
     """
     Ensures the test cluster meets network requirements before executing tests.
