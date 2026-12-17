@@ -2720,17 +2720,36 @@ def wait_for_kv_stabilize(admin_client, hco_namespace):
 
 
 @cache
-def get_oc_image_info(  # type: ignore[return]
-    image: str, pull_secret: str | None = None, architecture: str = LINUX_AMD_64
-) -> dict[str, Any]:
+def get_oc_image_info(image: str, pull_secret: str | None = None, architecture: str = LINUX_AMD_64) -> dict[str, Any]:
+    """
+    Get image information for the given image using `oc image info`.
+
+    Args:
+        image: Image reference to inspect (e.g. quay.io/repo/image:tag)
+        pull_secret: Path to a registry pull-secret file, if the registry requires authentication
+        architecture: OS/architecture filter passed to `oc image info`
+
+    Returns:
+        dict: Parsed `oc image info` JSON output for the image.
+
+    Raises:
+        TimeoutExpiredError: When image info cannot be retrieved within the timeout.
+    """
+    last_err: str | None = None
 
     def _get_image_json(cmd: str) -> dict[str, Any] | None:
-        _, out, err = run_command(command=shlex.split(cmd), check=False)
-        if err:
-            LOGGER.error("Failed to get image info from quay", extra={"image": image, "error": err})
+        nonlocal last_err
+        succeeded, out, err = run_command(command=shlex.split(cmd), check=False, verify_stderr=False)
+        if not succeeded:
+            last_err = err
+            LOGGER.error(f"Failed to get image info for {image}: {err}")
             return None
 
-        return json.loads(out)
+        try:
+            return json.loads(out)
+        except JSONDecodeError:
+            last_err = f"unparseable output: {out}"
+            raise
 
     base_command = f"oc image -o json info {image} --filter-by-os {architecture}"
     if pull_secret:
@@ -2741,16 +2760,19 @@ def get_oc_image_info(  # type: ignore[return]
         for sample in TimeoutSampler(
             wait_timeout=TIMEOUT_1MIN,
             sleep=TIMEOUT_5SEC,
-            exceptions_dict={JSONDecodeError: [], TypeError: []},
+            exceptions_dict={JSONDecodeError: []},
             func=_get_image_json,
             cmd=base_command,
         ):
-            if sample:
+            if sample is not None:
                 return sample
 
     except TimeoutExpiredError:
-        LOGGER.error(f"Failed to parse {base_command}")
+        LOGGER.error(f"Failed to get image info for {base_command}, last error: {last_err}")
         raise
+
+    # Unreachable: TimeoutSampler raises TimeoutExpiredError when exhausted.
+    raise TimeoutExpiredError(value=f"Failed to get image info for {image}")
 
 
 def taint_node_no_schedule(node):
