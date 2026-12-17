@@ -355,6 +355,19 @@ This is a test suite - internal APIs have NO backward compatibility requirements
   - `##### Special notes for reviewer:` — must be present (may be empty)
   - `##### jira-ticket:` — must be present (may be empty)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:92746eb80f1f39741efb506c15eed9166b334afda5c77ee0b1ead5b3cc8f3c5e -->
+
+### Test Execution Plans
+
+When preparing a test execution plan requested by `openshift-virtualization-qe-bot-3`:
+
+- Verify that the smoke marker search returns actual test file paths before concluding smoke impact is `False`. An empty or failed search does not verify that smoke tests are unaffected.
+- For changes to pytest session or collection code, or runtime behavior mocked in unit tests, include concrete pytest commands to run against a real cluster for both the error or fix path and the normal regression path. State the expected result of each command. Use collection only checks for startup failures where appropriate, or a single lightweight test for runtime behavior.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Utilities Unit Test Requirements
 
 Changes under `utilities/` require matching unit test coverage unless an exception below applies. If you add a function, add its tests. If you change behavior, update the assertions. Do not treat a passing `utilities-unittests` as proof of coverage — it only runs existing tests. Missing test coverage for new or modified utility code is a defect.
