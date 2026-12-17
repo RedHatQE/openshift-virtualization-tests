@@ -1,14 +1,23 @@
+from __future__ import annotations
+
 import logging
+from tarfile import ReadError
+from typing import TYPE_CHECKING
+from zipfile import BadZipFile
 
 from kubernetes.dynamic import DynamicClient
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
+
+if TYPE_CHECKING:
+    from py._path.local import LocalPath
 
 from utilities.constants.components import VIRTCTL_CLI_DOWNLOADS
 from utilities.constants.timeouts import (
     TIMEOUT_1MIN,
     TIMEOUT_5SEC,
+    TIMEOUT_10SEC,
 )
-from utilities.infra import get_console_spec_links
+from utilities.infra import download_and_extract_file_from_cluster, get_console_spec_links
 
 LOGGER = logging.getLogger(__name__)
 CUSTOMIZED_VIRT_DL = "customized-virt-dl"
@@ -82,3 +91,48 @@ def validate_custom_cli_downloads_urls_updated(
                 f"There are urls that are not updated with new hostname: {urls_not_updated_with_new_hostname}"
             )
         raise
+
+
+def validate_custom_cli_downloads_urls_downloadable(
+    urls: list[str],
+    tmpdir: LocalPath,
+) -> None:
+    """
+    Validates that custom console CLI download URLs can be downloaded and extracted.
+
+    Uses TimeoutSampler to retry each download because the route may not be ready
+    immediately after HCO updates the ConsoleCLIDownload resource. The route can
+    return a 503 or HTTP 200 with error HTML that only fails at archive extraction time.
+
+    Args:
+        urls: List of download URLs to validate.
+        tmpdir: Temporary directory for downloaded files.
+
+    Raises:
+        AssertionError: If any URL fails to download and extract within the timeout period.
+    """
+    invalid_urls = []
+    for url in urls:
+        url_valid = False
+        samples = TimeoutSampler(
+            wait_timeout=TIMEOUT_1MIN,
+            sleep=TIMEOUT_10SEC,
+            func=download_and_extract_file_from_cluster,
+            exceptions_dict={
+                ReadError: [],
+                BadZipFile: [],
+                EOFError: [],
+            },
+            tmpdir=tmpdir,
+            url=url,
+        )
+        try:
+            for sample in samples:
+                if sample:
+                    url_valid = True
+                    break
+        except TimeoutExpiredError:
+            LOGGER.error(f"Failed to download and extract URL within timeout: {url}")
+        if not url_valid:
+            invalid_urls.append(url)
+    assert not invalid_urls, f"Some urls are not valid: {invalid_urls}"
