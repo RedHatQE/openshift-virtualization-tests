@@ -1,15 +1,25 @@
+import time
+
 import pytest
 
 from tests.observability.metrics.constants import (
     KUBEVIRT_VM_INFO,
+    KUBEVIRT_VM_INFO_BY_UID,
     KUBEVIRT_VMI_INFO,
+    KUBEVIRT_VMI_MEMORY_UNUSED_BYTES_JOIN_VM_INFO_BY_UID,
 )
 from tests.observability.metrics.utils import (
     assert_vm_metric_labels,
     compare_kubevirt_vmi_info_metric_with_vm_info,
+    get_metric_uid,
+    wait_for_fresh_metric_uid,
+    wait_for_metric_label_value,
 )
+from tests.utils import create_vms
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
+from utilities.infra import unique_name
 from utilities.monitoring import validate_metrics_value
+from utilities.virt import VirtualMachineForTests, fedora_vm_body, migrate_vm_and_verify, running_vm
 
 pytestmark = [pytest.mark.post_upgrade]
 
@@ -90,8 +100,7 @@ class TestVMIMetricsLinuxVms:
             values_to_compare=linux_vm_info_to_compare,
         )
 
-    @pytest.mark.manual
-    def test_vm_info_and_vmi_info_uid_differ(self):
+    def test_vm_info_and_vmi_info_uid_differ(self, prometheus, single_metric_vm):
         """
         Test that kubevirt_vm_info and kubevirt_vmi_info each report the correct Kubernetes uid
         for the same running VM, and that the two uid values differ.
@@ -113,11 +122,21 @@ class TestVMIMetricsLinuxVms:
             - The uid label value from kubevirt_vm_info does not equal the uid label value from
               kubevirt_vmi_info
         """
+        vm_uid = single_metric_vm.instance.metadata.uid
+        vmi_uid = single_metric_vm.vmi.instance.metadata.uid
+        vm_info_uid = get_metric_uid(
+            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=single_metric_vm.name)
+        )
+        vmi_info_uid = get_metric_uid(
+            prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=single_metric_vm.name)
+        )
+        assert vm_info_uid == vm_uid, f"kubevirt_vm_info uid {vm_info_uid} != VM uid {vm_uid}"
+        assert vmi_info_uid == vmi_uid, f"kubevirt_vmi_info uid {vmi_info_uid} != VMI uid {vmi_uid}"
+        assert vm_info_uid != vmi_info_uid, (
+            f"kubevirt_vm_info uid {vm_info_uid} equals kubevirt_vmi_info uid {vmi_info_uid}"
+        )
 
-    test_vm_info_and_vmi_info_uid_differ.__test__ = False
-
-    @pytest.mark.manual
-    def test_join_vmi_memory_unused_bytes_with_vm_info_by_uid(self):
+    def test_join_vmi_memory_unused_bytes_with_vm_info_by_uid(self, prometheus, single_metric_vm):
         """
         Test that joining kubevirt_vmi_memory_unused_bytes with kubevirt_vm_info on namespace and
         name, carrying the uid label across via group_left, surfaces the virtual machine's uid.
@@ -137,8 +156,14 @@ class TestVMIMetricsLinuxVms:
             - The uid label value in the joined query result equals the virtual machine's uid
               recorded in step 1
         """
-
-    test_join_vmi_memory_unused_bytes_with_vm_info_by_uid.__test__ = False
+        vm_uid = single_metric_vm.instance.metadata.uid
+        joined_uid = get_metric_uid(
+            prometheus=prometheus,
+            metric_name=KUBEVIRT_VMI_MEMORY_UNUSED_BYTES_JOIN_VM_INFO_BY_UID.format(
+                vm_name=single_metric_vm.name, namespace=single_metric_vm.namespace
+            ),
+        )
+        assert joined_uid == vm_uid, f"Joined query uid {joined_uid} != VM uid {vm_uid}"
 
     @pytest.mark.manual
     def test_kubevirt_vmi_info_has_panic_device_true_linux(self):
@@ -230,6 +255,22 @@ class TestVMIMetricsWindowsVms:
     test_kubevirt_vmi_info_has_panic_device_true_windows.__test__ = False
 
 
+@pytest.fixture()
+def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
+    # Unique name per invocation: single_metrics_namespace is module-scoped and shared across
+    # this module's tests, so a fixed name would let a prior test's not-yet-stale series
+    # satisfy this test's queries.
+    vm = create_vms(
+        name_prefix=unique_name(name="test-vm-info-uid-lifecycle"),
+        namespace_name=single_metrics_namespace.name,
+        client=unprivileged_client,
+        vm_count=1,
+    )[0]
+    running_vm(vm=vm)
+    yield vm
+    vm.clean_up()
+
+
 class TestLinuxVMAndVMIInfoUidLifecycle:
     """
     kubevirt_vm_info / kubevirt_vmi_info uid behavior across virtual machine stop/start,
@@ -241,18 +282,15 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         - Running Linux virtual machine, not shared with other tests in this module
     """
 
-    __test__ = False
-
-    @pytest.mark.manual
-    def test_vm_info_uid_unchanged_vmi_info_uid_changes_across_stop_start(self):
+    @pytest.mark.sno
+    def test_vm_info_uid_unchanged_vmi_info_uid_changes_across_stop_start(
+        self, prometheus, vm_for_info_metric_uid_lifecycle
+    ):
         """
         Test that kubevirt_vm_info's uid stays unchanged and kubevirt_vmi_info's uid changes to a
         new value across a virtual machine stop/start cycle.
 
         Jira: https://redhat.atlassian.net/browse/CNV-95594  # <skip-jira-utils-check>
-
-        Markers:
-            - sno
 
         Preconditions:
             - Running Linux virtual machine, not shared with other tests in this module
@@ -276,18 +314,44 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
               step 7 does not equal the value from step 2, and the kubevirt_vm_info uid label
               value from step 8 equals the value from step 1
         """
+        vm = vm_for_info_metric_uid_lifecycle
+        vm_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
+        vmi_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
 
-    @pytest.mark.manual
-    def test_vm_info_series_replaced_after_delete_and_recreate_with_same_name(self):
+        vm.stop(wait=True)
+        validate_metrics_value(
+            prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name), expected_value=0
+        )
+        vm_info_uid_2 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
+
+        running_vm(vm=vm)
+        new_vmi_uid = vm.vmi.instance.metadata.uid
+        wait_for_metric_label_value(
+            prometheus=prometheus,
+            metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name),
+            label="uid",
+            expected_value=new_vmi_uid,
+        )
+        vm_info_uid_3 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
+
+        assert vm_info_uid_2 == vm_info_uid_1, (
+            f"kubevirt_vm_info uid changed after stop: {vm_info_uid_2} != {vm_info_uid_1}"
+        )
+        assert new_vmi_uid != vmi_info_uid_1, f"VMI uid did not change after start: {new_vmi_uid} == {vmi_info_uid_1}"
+        assert vm_info_uid_3 == vm_info_uid_1, (
+            f"kubevirt_vm_info uid changed after start: {vm_info_uid_3} != {vm_info_uid_1}"
+        )
+
+    @pytest.mark.sno
+    def test_vm_info_series_replaced_after_delete_and_recreate_with_same_name(
+        self, prometheus, unprivileged_client, vm_for_info_metric_uid_lifecycle
+    ):
         """
         Test that deleting a virtual machine and recreating a new virtual machine with the same
         name produces a kubevirt_vm_info series with a new uid, replacing the series for the
         deleted virtual machine's uid.
 
         Jira: https://redhat.atlassian.net/browse/CNV-95594  # <skip-jira-utils-check>
-
-        Markers:
-            - sno
 
         Preconditions:
             - Running Linux virtual machine, not shared with other tests in this module
@@ -304,9 +368,39 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
             - The kubevirt_vm_info uid label value from step 5 does not equal the value from
               step 1, and no active kubevirt_vm_info series reports the uid value from step 1
         """
+        vm = vm_for_info_metric_uid_lifecycle
+        old_uid = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
 
-    @pytest.mark.manual
-    def test_vm_and_vmi_info_uid_unchanged_across_live_migration(self):
+        vm.clean_up()
+        # teardown=False: the replacement VM keeps the same name/namespace as `vm`, so the
+        # vm_for_info_metric_uid_lifecycle fixture's own `vm.clean_up()` (name/namespace-based,
+        # not object-identity-based) deletes it at teardown; a second, local teardown here
+        # would double-delete.
+        with VirtualMachineForTests(
+            client=unprivileged_client,
+            name=vm.name,
+            namespace=vm.namespace,
+            body=fedora_vm_body(name=vm.name),
+            teardown=False,
+        ) as new_vm:
+            running_vm(vm=new_vm)
+
+        new_uid = new_vm.instance.metadata.uid
+        wait_for_metric_label_value(
+            prometheus=prometheus,
+            metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name),
+            label="uid",
+            expected_value=new_uid,
+        )
+
+        assert new_uid != old_uid, f"kubevirt_vm_info uid unchanged after recreate: {new_uid} == {old_uid}"
+        validate_metrics_value(
+            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO_BY_UID.format(uid=old_uid), expected_value=0
+        )
+
+    def test_vm_and_vmi_info_uid_unchanged_across_live_migration(
+        self, prometheus, admin_client, vm_for_info_metric_uid_lifecycle
+    ):
         """
         Test that kubevirt_vm_info's and kubevirt_vmi_info's uid values remain unchanged after a
         virtual machine live migration.
@@ -329,3 +423,27 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
             - The kubevirt_vm_info uid label value from step 4 equals the value from step 1, and
               the kubevirt_vmi_info uid label value from step 5 equals the value from step 2
         """
+        vm = vm_for_info_metric_uid_lifecycle
+        vm_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
+        vmi_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
+
+        migrate_vm_and_verify(vm=vm, client=admin_client)
+        # A query's evaluation time is not the returned sample's scrape time: right after
+        # migration completes, a query can still return a sample scraped before migration
+        # started. Wait for a sample scraped after migration completed so this actually
+        # exercises the post-migration metric state instead of re-reading a stale one.
+        migration_completed_at = time.time()
+
+        vm_info_uid_2 = wait_for_fresh_metric_uid(
+            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name), since=migration_completed_at
+        )
+        vmi_info_uid_2 = wait_for_fresh_metric_uid(
+            prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name), since=migration_completed_at
+        )
+
+        assert vm_info_uid_2 == vm_info_uid_1, (
+            f"kubevirt_vm_info uid changed after live migration: {vm_info_uid_2} != {vm_info_uid_1}"
+        )
+        assert vmi_info_uid_2 == vmi_info_uid_1, (
+            f"kubevirt_vmi_info uid changed after live migration: {vmi_info_uid_2} != {vmi_info_uid_1}"
+        )

@@ -572,7 +572,77 @@ def get_metric_labels_non_empty_value(prometheus: Prometheus, metric_name: str) 
     except TimeoutExpiredError:
         LOGGER.info(f"Metric value of: {metric_name} is: {sample}, expected value: non empty value.")
         raise
-    return {}
+    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty value")
+
+
+def get_metric_uid(prometheus: Prometheus, metric_name: str) -> str:
+    """Poll `metric_name` until it reports a non-empty `uid` label, then return it.
+
+    Blocks up to 5 minutes. Raises TimeoutExpiredError if no sample with a non-empty
+    `uid` label is seen in that time.
+    """
+    return get_metric_labels_non_empty_value(prometheus=prometheus, metric_name=metric_name)["uid"]
+
+
+def wait_for_metric_label_value(prometheus: Prometheus, metric_name: str, label: str, expected_value: str) -> None:
+    """Poll `metric_name` until some returned series has `label` equal to `expected_value`.
+
+    Unlike asserting on a single query, this tolerates more than one series matching
+    `metric_name` transiently (e.g. an old and a new series briefly coexisting after a
+    delete/recreate) by scanning every series in each sample rather than only the first.
+    Blocks up to 5 minutes. Raises TimeoutExpiredError if no sample ever matches.
+    """
+    samples = TimeoutSampler(
+        wait_timeout=TIMEOUT_5MIN,
+        sleep=TIMEOUT_30SEC,
+        func=prometheus.query_sampler,
+        query=metric_name,
+    )
+    sample = None
+    try:
+        for sample in samples:
+            for entry in sample or []:
+                metric = entry.get("metric")
+                if metric and metric.get(label) == expected_value:
+                    return
+    except TimeoutExpiredError:
+        LOGGER.error(f"Metric {metric_name} label {label} never equaled {expected_value}, last result: {sample}")
+        raise
+    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    raise TimeoutExpiredError(value=f"Metric {metric_name} label {label} never equaled {expected_value}")
+
+
+def wait_for_fresh_metric_uid(prometheus: Prometheus, metric_name: str, since: float) -> str:
+    """Poll `metric_name` until a sample scraped at or after `since` (Unix epoch seconds) is
+    seen, then return its `uid` label.
+
+    A Prometheus query's evaluation time is not the scrape time of the sample it returns: an
+    instant query can still return a sample scraped before `since` (e.g. right after an
+    operation like a live migration completes, before the next scrape has happened). This
+    guards against reading such a stale sample by checking each result's own sample
+    timestamp. Blocks up to 5 minutes. Raises TimeoutExpiredError if no fresh sample with a
+    non-empty `uid` label is seen in that time.
+    """
+    samples = TimeoutSampler(
+        wait_timeout=TIMEOUT_5MIN,
+        sleep=TIMEOUT_30SEC,
+        func=prometheus.query_sampler,
+        query=metric_name,
+    )
+    sample = None
+    try:
+        for sample in samples:
+            for entry in sample or []:
+                metric = entry.get("metric")
+                value = entry.get("value")
+                if metric and metric.get("uid") and value and float(value[0]) >= since:
+                    return metric["uid"]
+    except TimeoutExpiredError:
+        LOGGER.error(f"Metric {metric_name} did not report a fresh sample since {since}, last result: {sample}")
+        raise
+    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a fresh sample since {since}")
 
 
 @contextmanager
