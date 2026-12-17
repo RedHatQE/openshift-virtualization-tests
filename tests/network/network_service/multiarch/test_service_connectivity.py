@@ -23,9 +23,11 @@ class TestMultiArchService:
         - VM on AMD64 node
     """
 
-    @pytest.mark.polarion("CNV-15943")
     def test_services_between_amd_client_to_arm_server(self, amd_vm, arm_vm, clusterip_service_for_arm_vm):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Polarion: CNV-15943
+
         Preconditions:
             1. ClusterIP Service exposing the ARM VM
 
@@ -43,9 +45,11 @@ class TestMultiArchService:
                     f"via ClusterIP service {service_ip}:{IPERF_SERVER_PORT} failed"
                 )
 
-    @pytest.mark.polarion("CNV-16264")
     def test_services_between_arm_client_to_amd_server(self, arm_vm, amd_vm, clusterip_service_for_amd_vm):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Polarion: CNV-16264
+
         Preconditions:
             1. ClusterIP Service exposing the AMD VM
 
