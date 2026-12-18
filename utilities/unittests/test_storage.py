@@ -1,10 +1,17 @@
 """Unit tests for utilities/storage.py"""
 
+from __future__ import annotations
+
 import importlib
 import sys
-from unittest.mock import patch
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
 
 import pytest
+from requests import HTTPError
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Other test modules (test_hco, test_ssp) mock utilities.storage in sys.modules.
 # Clear the mock and reimport the real module to test actual behavior.
@@ -15,7 +22,7 @@ import utilities.storage
 
 importlib.reload(utilities.storage)
 
-from utilities.storage import construct_datavolume_source_dict
+from utilities.storage import construct_datavolume_source_dict, download_image_to_file
 
 
 class TestConstructDatavolumeSourceDictHttp:
@@ -163,3 +170,26 @@ class TestConstructDatavolumeSourceDictUnsupported:
     def test_unsupported_source_raises_value_error(self):
         with pytest.raises(ValueError, match="Unsupported source type: ftp"):
             construct_datavolume_source_dict(source="ftp")
+
+
+class TestDownloadImageToFile:
+    @patch("utilities.storage.requests.get")
+    def test_successful_download_returns_true(self, mock_get: MagicMock, tmp_path: Path) -> None:
+        dest = str(tmp_path / "image.qcow2")
+        mock_resp = MagicMock()
+        mock_resp.iter_content.return_value = [b"chunk1", b"chunk2"]
+        mock_get.return_value.__enter__.return_value = mock_resp
+
+        assert download_image_to_file(url="http://example.com/image.qcow2", dest=dest) is True, (
+            "download_image_to_file should return True on success"
+        )
+        assert open(dest, "rb").read() == b"chunk1chunk2", "file should contain concatenated response chunks"
+
+    @patch("utilities.storage.requests.get")
+    def test_http_error_propagates(self, mock_get: MagicMock) -> None:
+        mock_resp = MagicMock()
+        mock_resp.raise_for_status.side_effect = HTTPError("503")
+        mock_get.return_value.__enter__.return_value = mock_resp
+
+        with pytest.raises(HTTPError):
+            download_image_to_file(url="http://example.com/image.qcow2", dest="/dev/null")
