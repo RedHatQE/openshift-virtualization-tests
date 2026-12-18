@@ -190,7 +190,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.2
         with:
-          version: "0.13.16"
+          version: "0.14.0"
 
       - name: Install Bitwarden Secrets Manager CLI
         if: ${{ !inputs.no_secrets }}
