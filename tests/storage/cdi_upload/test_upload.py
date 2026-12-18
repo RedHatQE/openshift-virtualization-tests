@@ -56,7 +56,7 @@ def test_successful_upload_token_validity(
     unprivileged_client,
     namespace,
     data_volume_multi_storage_scope_function,
-    upload_file_path,
+    alpine_image_path,
 ):
     dv = data_volume_multi_storage_scope_function
     dv.wait_for_status(status=DataVolume.Status.UPLOAD_READY, timeout=TIMEOUT_3MIN)
@@ -77,7 +77,7 @@ def test_successful_upload_token_validity(
         pvc_name=dv.pvc.name,
     ) as utr:
         token = utr.create().status.token
-        wait_for_upload_response_code(token=token, data=upload_file_path, response_code=HTTP_OK, client=admin_client)
+        wait_for_upload_response_code(token=token, data=alpine_image_path, response_code=HTTP_OK, client=admin_client)
         dv.wait_for_dv_success(stop_status_func=dv_stop_status_restart_threshold, dv=dv)
 
 
@@ -121,7 +121,7 @@ def test_successful_upload_token_expiry(
 @pytest.mark.polarion("CNV-2015")
 def test_successful_concurrent_uploads(
     admin_client,
-    upload_file_path,
+    alpine_image_path,
     namespace,
     storage_class_matrix__module__,
 ):
@@ -144,7 +144,7 @@ def test_successful_concurrent_uploads(
         namespace_name=namespace.name,
         storage_class=[*storage_class_matrix__module__][0],
         num_dvs=CONCURRENT_UPLOAD_DVS_COUNT,
-        upload_file_path=upload_file_path,
+        upload_file_path=alpine_image_path,
     )
 
 

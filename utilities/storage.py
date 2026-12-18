@@ -451,6 +451,9 @@ def download_image_to_file(url: str, dest: str) -> bool:
 
     Returns:
         True on success.
+
+    Raises:
+        requests.HTTPError: If the server returns a non-2xx status code.
     """
     with requests.get(url=url, stream=True, timeout=(10, 30)) as resp:
         resp.raise_for_status()

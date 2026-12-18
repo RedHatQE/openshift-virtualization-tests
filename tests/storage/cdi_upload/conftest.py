@@ -27,8 +27,8 @@ DEFAULT_DV_SIZE = Images.Cdi.DEFAULT_DV_SIZE
 LOCAL_PATH = f"/tmp/{Images.Cdi.QCOW2_IMG}"
 
 
-@pytest.fixture(scope="function")
-def upload_file_path(tmpdir, internal_http_route):
+@pytest.fixture(scope="module")
+def alpine_image_path(tmp_path_factory, internal_http_route):
     """Download the Alpine QCOW2 image from the internal HTTP server to a local temp file.
 
     Retries the full HTTP GET and file write as one unit until it succeeds or the
@@ -36,13 +36,13 @@ def upload_file_path(tmpdir, internal_http_route):
     automatically.
 
     Args:
-        tmpdir: Pytest-managed temporary directory, removed after the test.
+        tmp_path_factory: Pytest factory for temporary directories, supports module scope.
         internal_http_route: OpenShift Route exposing the in-cluster HTTP image server.
 
     Yields:
         str: Absolute path to the downloaded QCOW2 file on the execution server.
     """
-    local_name = f"{tmpdir}/{Images.Alpine.QCOW2_IMG_VERSIONED}"
+    local_name = str(tmp_path_factory.mktemp("cdi_upload") / Images.Alpine.QCOW2_IMG_VERSIONED)
     url = f"http://{internal_http_route.host}/{Images.Alpine.QCOW2_IMG_VERSIONED}"
     for sample in TimeoutSampler(
         wait_timeout=TIMEOUT_1MIN,
