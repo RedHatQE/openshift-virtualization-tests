@@ -300,7 +300,6 @@ def migrated_vmb_without_waiting_for_success(
     raises=HighPacketLossError,
 )
 @pytest.mark.ipv4
-@pytest.mark.polarion("CNV-2060")
 @pytest.mark.s390x
 def test_ping_vm_migration(
     vma,
@@ -310,11 +309,14 @@ def test_ping_vm_migration(
     ping_in_background,
     migrated_vmb_and_wait_for_success,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Polarion: CNV-2060
+    """
     assert_low_packet_loss(vm=running_vma)
 
 
 @pytest.mark.ipv4
-@pytest.mark.polarion("CNV-2063")
 @pytest.mark.s390x
 def test_ssh_vm_migration(
     namespace,
@@ -326,13 +328,16 @@ def test_ssh_vm_migration(
     ssh_in_background,
     migrated_vmb_and_wait_for_success,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Polarion: CNV-2063
+    """
     src_ip = str(lookup_iface_status_ip(vm=running_vma, iface_name=br1test_nad.name, ip_family=4))
     assert_ssh_alive(ssh_vm=running_vma, src_ip=src_ip)
 
 
 @pytest.mark.post_upgrade
 @pytest.mark.ipv4
-@pytest.mark.polarion("CNV-5565")
 @pytest.mark.s390x
 def test_connectivity_after_migration_and_restart(
     namespace,
@@ -343,6 +348,10 @@ def test_connectivity_after_migration_and_restart(
     running_vmb,
     restarted_vmb,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-5786 # <skip-jira-utils-check>
+    Polarion: CNV-5565
+    """
     assert_ping_successful(
         src_vm=running_vma,
         dst_ip=lookup_iface_status_ip(vm=running_vmb, iface_name=br1test_nad.name, ip_family=4),
@@ -354,8 +363,8 @@ def test_connectivity_after_migration_and_restart(
 @pytest.mark.parametrize(
     "ip_family",
     [
-        pytest.param("ipv4", marks=[pytest.mark.ipv4, pytest.mark.polarion("CNV-12508")]),
-        pytest.param("ipv6", marks=[pytest.mark.ipv6, pytest.mark.polarion("CNV-12509")]),
+        pytest.param("ipv4", marks=[pytest.mark.ipv4]),
+        pytest.param("ipv6", marks=[pytest.mark.ipv6]),
     ],
 )
 def test_migration_with_masquerade(
@@ -364,6 +373,11 @@ def test_migration_with_masquerade(
     running_vmb,
     ip_family,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-12655 # <skip-jira-utils-check>
+    Polarion: CNV-12508
+    Polarion: CNV-12509
+    """
     http_port_accessible(
         vm=running_vma,
         server_ip=running_vmb.custom_service.service_ip(admin_client=admin_client, ip_family=ip_family),
@@ -372,7 +386,6 @@ def test_migration_with_masquerade(
 
 
 @pytest.mark.ipv4
-@pytest.mark.polarion("CNV-6548")
 @pytest.mark.s390x
 def test_ping_from_migrated_vm(
     br1test_nad,
@@ -383,4 +396,8 @@ def test_ping_from_migrated_vm(
     vma_ip_address,
     migrated_vmb_without_waiting_for_success,
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-5786 # <skip-jira-utils-check>
+    Polarion: CNV-6548
+    """
     assert_ping_successful(src_vm=running_vmb, dst_ip=vma_ip_address, count=10)

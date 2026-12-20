@@ -257,7 +257,6 @@ def modified_nncp(
 class TestConnectivityAfterNmstateChanged:
     @pytest.mark.post_upgrade
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-5780")
     def test_nmstate_restart_and_check_connectivity(
         self,
         nncp_ready,
@@ -271,7 +270,12 @@ class TestConnectivityAfterNmstateChanged:
         vmb_dst_ip,
         vmb_pinged,
     ):
-        # Running 5 nmstate restarts since we saw some failures after few restarts.
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-8721 # <skip-jira-utils-check>
+        Polarion: CNV-5780
+
+        Running 5 nmstate restarts since we saw some failures after few restarts.
+        """
         for idx in range(5):
             restart_nmstate_handler(
                 admin_client=admin_client,
@@ -291,7 +295,6 @@ class TestConnectivityAfterNmstateChanged:
             )
 
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-7746")
     def test_ssh_alive_after_restart_nmstate_handler(
         self,
         nncp_ready,
@@ -303,11 +306,14 @@ class TestConnectivityAfterNmstateChanged:
         ssh_in_vm_background,
         restarted_nmstate_handler,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-8721 # <skip-jira-utils-check>
+        Polarion: CNV-7746
+        """
         assert_ssh_alive(ssh_vm=nmstate_linux_bridge_attached_running_vmb, src_ip=vma_src_ip)
 
     @pytest.mark.gating
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-5839")
     # Not marked as `conformance`; requires NMState
     def test_connectivity_after_nncp_change(
         self,
@@ -320,6 +326,9 @@ class TestConnectivityAfterNmstateChanged:
         modified_nncp,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Polarion: CNV-5839
+
         This test verifies that connectivity wasn't broken due to change of node network configuration.
         """
         # We expect some packets lost due to change of node network configuration.
