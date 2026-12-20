@@ -25,7 +25,7 @@ class TestWithDhcpOverBridge:
         running_nmstate_vmb,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-10590 # <skip-jira-utils-check>
         Polarion: CNV-3002
         """
         assert_ping_successful(
@@ -44,7 +44,7 @@ class TestWithDhcpOverBridge:
         running_nmstate_vmb,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-10590 # <skip-jira-utils-check>
         Polarion: CNV-3003
         """
         assert_ping_successful(src_vm=running_nmstate_vma, dst_ip=PUBLIC_DNS_SERVER_IP)
@@ -64,7 +64,7 @@ class TestAfterBridgeTeardown:
         running_nmstate_vmb,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-10590 # <skip-jira-utils-check>
         Polarion: CNV-3028
         """
         assert_ping_successful(
@@ -81,7 +81,7 @@ class TestAfterBridgeTeardown:
         running_nmstate_vmb,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-10590 # <skip-jira-utils-check>
         Polarion: CNV-3029
         """
         assert_ping_successful(src_vm=running_nmstate_vma, dst_ip=PUBLIC_DNS_SERVER_IP)

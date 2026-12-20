@@ -310,7 +310,7 @@ def test_ping_vm_migration(
     migrated_vmb_and_wait_for_success,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-5786 # <skip-jira-utils-check>
     Polarion: CNV-2060
     """
     assert_low_packet_loss(vm=running_vma)
@@ -329,7 +329,7 @@ def test_ssh_vm_migration(
     migrated_vmb_and_wait_for_success,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-1548 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-5786 # <skip-jira-utils-check>
     Polarion: CNV-2063
     """
     src_ip = str(lookup_iface_status_ip(vm=running_vma, iface_name=br1test_nad.name, ip_family=4))
