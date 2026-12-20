@@ -1720,14 +1720,15 @@ def wait_for_ssh_connectivity(
 ) -> None:
     LOGGER.info(f"Wait for {vm.name} SSH connectivity.")
 
-    for sample in TimeoutSampler(
+    for rc, _, _ in TimeoutSampler(
         wait_timeout=timeout,
         sleep=TIMEOUT_5SEC,
         func=vm.ssh_exec.run_command,
         command=["exit"],
         tcp_timeout=tcp_timeout,
+        io_timeout=tcp_timeout,
     ):
-        if sample:
+        if rc == 0:
             return
 
 

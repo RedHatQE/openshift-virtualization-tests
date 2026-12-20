@@ -3,7 +3,12 @@ import pytest
 from tests.network.network_policy.libnetpolicy import TEST_PORTS, ApplyNetworkPolicy
 from utilities.infra import create_ns, get_node_selector_dict
 from utilities.network import compose_cloud_init_data_dict
-from utilities.virt import VirtualMachineForTests, fedora_vm_body, prepare_cloud_init_user_data
+from utilities.virt import (
+    VirtualMachineForTests,
+    fedora_vm_body,
+    prepare_cloud_init_user_data,
+    wait_for_ssh_connectivity,
+)
 
 
 @pytest.fixture(scope="module")
@@ -75,6 +80,7 @@ def network_policy_vma(
     ) as vm:
         vm.start(wait=True)
         vm.wait_for_agent_connected()
+        wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
@@ -92,4 +98,5 @@ def network_policy_vmb(unprivileged_client, worker_node1, namespace_2, ipv6_prim
     ) as vm:
         vm.start(wait=True)
         vm.wait_for_agent_connected()
+        wait_for_ssh_connectivity(vm=vm)
         yield vm
