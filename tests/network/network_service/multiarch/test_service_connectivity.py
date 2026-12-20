@@ -25,7 +25,7 @@ class TestMultiArchService:
 
     def test_services_between_amd_client_to_arm_server(self, amd_vm, arm_vm, clusterip_service_for_arm_vm):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-89646 # <skip-jira-utils-check>
         Polarion: CNV-15943
 
         Preconditions:
@@ -47,7 +47,7 @@ class TestMultiArchService:
 
     def test_services_between_arm_client_to_amd_server(self, arm_vm, amd_vm, clusterip_service_for_amd_vm):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-89646 # <skip-jira-utils-check>
         Polarion: CNV-16264
 
         Preconditions:
