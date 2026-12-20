@@ -15,9 +15,7 @@ from tests.observability.metrics.utils import (
     wait_for_fresh_metric_uid,
     wait_for_metric_label_value,
 )
-from tests.utils import create_vms
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
-from utilities.infra import unique_name
 from utilities.monitoring import validate_metrics_value
 from utilities.virt import VirtualMachineForTests, fedora_vm_body, migrate_vm_and_verify, running_vm
 
@@ -253,26 +251,6 @@ class TestVMIMetricsWindowsVms:
         """
 
     test_kubevirt_vmi_info_has_panic_device_true_windows.__test__ = False
-
-
-@pytest.fixture()
-def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
-    """Yield a running Linux VM, not shared with any other test, for tests that stop,
-    delete, recreate, or migrate it. Deletes the VM (by name/namespace) at teardown.
-
-    Unique name per invocation: single_metrics_namespace is module-scoped and shared across
-    this module's tests, so a fixed name would let a prior test's not-yet-stale series
-    satisfy this test's queries.
-    """
-    vm = create_vms(
-        name_prefix=unique_name(name="test-vm-info-uid-lifecycle"),
-        namespace_name=single_metrics_namespace.name,
-        client=unprivileged_client,
-        vm_count=1,
-    )[0]
-    running_vm(vm=vm)
-    yield vm
-    vm.clean_up()
 
 
 class TestLinuxVMAndVMIInfoUidLifecycle:

@@ -579,10 +579,32 @@ def get_metric_labels_non_empty_value(prometheus: Prometheus, metric_name: str) 
 def get_metric_uid(prometheus: Prometheus, metric_name: str) -> str:
     """Poll `metric_name` until it reports a non-empty `uid` label, then return it.
 
+    Does not delegate to `get_metric_labels_non_empty_value`: that helper only checks that
+    the metric dict is non-empty, not that it specifically has a `uid` label, so indexing
+    its result with `["uid"]` could raise KeyError on a transient sample missing that label
+    instead of retrying.
+
     Blocks up to 5 minutes. Raises TimeoutExpiredError if no sample with a non-empty
     `uid` label is seen in that time.
     """
-    return get_metric_labels_non_empty_value(prometheus=prometheus, metric_name=metric_name)["uid"]
+    samples = TimeoutSampler(
+        wait_timeout=TIMEOUT_5MIN,
+        sleep=TIMEOUT_30SEC,
+        func=prometheus.query_sampler,
+        query=metric_name,
+    )
+    sample = None
+    try:
+        for sample in samples:
+            for entry in sample or []:
+                metric = entry.get("metric")
+                if metric and metric.get("uid"):
+                    return metric["uid"]
+    except TimeoutExpiredError:
+        LOGGER.info(f"Metric {metric_name} did not report a non-empty uid, last result: {sample}")
+        raise
+    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty uid")
 
 
 def wait_for_metric_label_value(prometheus: Prometheus, metric_name: str, label: str, expected_value: str) -> None:

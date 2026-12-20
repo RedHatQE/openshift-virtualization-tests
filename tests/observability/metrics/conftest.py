@@ -177,6 +177,26 @@ def single_metric_vm(single_metrics_namespace, unprivileged_client):
 
 
 @pytest.fixture()
+def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
+    """Yield a running Linux VM, not shared with any other test, for tests that stop,
+    delete, recreate, or migrate it. Deletes the VM (by name/namespace) at teardown.
+
+    Unique name per invocation: single_metrics_namespace is module-scoped and shared across
+    this module's tests, so a fixed name would let a prior test's not-yet-stale series
+    satisfy this test's queries.
+    """
+    vm = create_vms(
+        name_prefix=unique_name(name="test-vm-info-uid-lifecycle"),
+        namespace_name=single_metrics_namespace.name,
+        client=unprivileged_client,
+        vm_count=1,
+    )[0]
+    running_vm(vm=vm)
+    yield vm
+    vm.clean_up()
+
+
+@pytest.fixture()
 def virt_up_metrics_values(request, prometheus):
     """Get value(int) from the 'up' recording rules(metrics)."""
     query_response = prometheus.query_sampler(
