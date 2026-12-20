@@ -257,9 +257,13 @@ class TestVMIMetricsWindowsVms:
 
 @pytest.fixture()
 def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
-    # Unique name per invocation: single_metrics_namespace is module-scoped and shared across
-    # this module's tests, so a fixed name would let a prior test's not-yet-stale series
-    # satisfy this test's queries.
+    """Yield a running Linux VM, not shared with any other test, for tests that stop,
+    delete, recreate, or migrate it. Deletes the VM (by name/namespace) at teardown.
+
+    Unique name per invocation: single_metrics_namespace is module-scoped and shared across
+    this module's tests, so a fixed name would let a prior test's not-yet-stale series
+    satisfy this test's queries.
+    """
     vm = create_vms(
         name_prefix=unique_name(name="test-vm-info-uid-lifecycle"),
         namespace_name=single_metrics_namespace.name,
@@ -379,6 +383,7 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         with VirtualMachineForTests(
             client=unprivileged_client,
             name=vm.name,
+            generate_unique_name=False,
             namespace=vm.namespace,
             body=fedora_vm_body(name=vm.name),
             teardown=False,

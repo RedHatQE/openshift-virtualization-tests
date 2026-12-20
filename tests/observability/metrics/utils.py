@@ -624,11 +624,14 @@ def wait_for_fresh_metric_uid(prometheus: Prometheus, metric_name: str, since: f
     timestamp. Blocks up to 5 minutes. Raises TimeoutExpiredError if no fresh sample with a
     non-empty `uid` label is seen in that time.
     """
+    # An instant query's value[0] is the query evaluation time, not the returned sample's
+    # scrape time, so it is always >= `since` and useless for freshness. Wrapping with
+    # timestamp() makes the sample's own timestamp the query's value instead.
     samples = TimeoutSampler(
         wait_timeout=TIMEOUT_5MIN,
         sleep=TIMEOUT_30SEC,
         func=prometheus.query_sampler,
-        query=metric_name,
+        query=f"timestamp({metric_name})",
     )
     sample = None
     try:
@@ -636,7 +639,7 @@ def wait_for_fresh_metric_uid(prometheus: Prometheus, metric_name: str, since: f
             for entry in sample or []:
                 metric = entry.get("metric")
                 value = entry.get("value")
-                if metric and metric.get("uid") and value and float(value[0]) >= since:
+                if metric and metric.get("uid") and value and float(value[1]) >= since:
                     return metric["uid"]
     except TimeoutExpiredError:
         LOGGER.error(f"Metric {metric_name} did not report a fresh sample since {since}, last result: {sample}")
