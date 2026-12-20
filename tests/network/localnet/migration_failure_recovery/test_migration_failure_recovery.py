@@ -1,7 +1,7 @@
 """
-Network tests migrated from Polarion.
+OVN localnet connectivity after a live migration that recovers from a failed one.
 
-Jira: https://redhat.atlassian.net/browse/CNV-100210  # <skip-jira-utils-check>
+Jira: https://redhat.atlassian.net/browse/CNV-99180 # <skip-jira-utils-check>
 """
 
 import pytest
@@ -10,17 +10,15 @@ import pytest
 @pytest.mark.manual
 def test_migration_recovery_preserves_connectivity():
     """
-    Test that a recovery migration after a failed migration preserves OVN localnet connectivity. [TS-CNV-100210-004]
+    Jira: https://redhat.atlassian.net/browse/CNV-24261 # <skip-jira-utils-check>
+    Polarion: CNV-16814
 
-    Priority: P2 — Polarion sets no importance
-    Jira: https://redhat.atlassian.net/browse/CNV-24261  # <skip-jira-utils-check>
-    Source: Polarion CNV-16814 lists no preconditions, steps or expected result; the Preconditions, Steps
-        and Expected below are proposed from the case's description. The Preconditions are corrected in
-        team review (triage finding, for the team to confirm) to say how the first migration is made to
-        fail, the way bug CNV-89394 was verified.
+    Test that a recovery migration after a failed migration preserves OVN localnet connectivity.
+
+    Connectivity is verified over IPv4 only: the bug is a layer-2 issue (a stale logical switch port),
+    so the IP family of the traffic does not affect what is exercised.
 
     Markers:
-        - polarion("CNV-16814")
         - ipv4
 
     Preconditions:
