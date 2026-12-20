@@ -1,5 +1,5 @@
 """
-Windows Server failover clusters on a shared iSCSI LUN with SCSI persistent reservation.
+Windows Server failover clusters on shared iSCSI LUNs with SCSI persistent reservation.
 
 Jira: https://redhat.atlassian.net/browse/CNV-103848  # <skip-jira-utils-check>
 """
@@ -9,7 +9,16 @@ import pytest
 
 class TestScsiPersistentReservation:
     """
-    Tests for a Windows Server failover cluster on a shared iSCSI LUN with SCSI persistent reservation.
+    Tests for a Windows Server failover cluster whose VMs share iSCSI LUNs with SCSI persistent
+    reservation. The first test builds and validates the cluster; the others use it.
+
+    Markers:
+        - incremental
+
+    Preconditions:
+        - persistentReservation feature gate enabled in the HyperConverged CR
+        - Two 70 GiB iSCSI LUNs on the NetApp storage provider, mapped to every worker node
+        - Storage class for the iSCSI LUNs
     """
 
     @pytest.mark.manual
@@ -18,78 +27,31 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16871
 
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN.
+        Test that a Windows Server failover cluster built on the shared iSCSI LUNs passes the
+        cluster validation.
 
         Preconditions:
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - persistentReservation feature gate enabled in the HyperConverged CR
+            - Two 70 GiB iSCSI LUNs mapped to every worker node, with their storage class
 
         Steps:
-            1. Set the FeatureGate to true in hco:; oc edit hco -n openshift-cnv; persistentReservation: true
-            2. Create 2 * 70 GB ISCSI LUNs on the Netapp Storage Provider and Map them both to the Worker nodes of the cluster
-            3. Create a storage class
-            4. Create 3 PVs on the ISCSI LUNs
-            5. Create 3 PVCs using the PV
-            6. Create 3 VMS referencing the same 2 PVC's
-            7. Start all 3 VMs
-            8. Add a NAD to each VM
-            9. Configure static IP Addresses on all NADs on all 3 VMS using a router as the default Gateway. Verify that you have ping between all vms
-            10. Access each VM
-            11. Install Virtio-Win-Guest-Tools from CD-Rom
-            12. Install the Active Directory and Domain Controller on the Management VM (select one of the VMs for this and it will manage the Windows shared cluster)
-            13. Create and Format the Disk in the Disk management tools:
-            14. Install Windows Shared Cluster software on each of the 3 VMs
-            15. Validate the Windows Server Failover cluster
+            1. Create three PVs on the iSCSI LUNs and three PVCs bound to them
+            2. Create and start three Windows VMs that all reference the same two PVCs: a
+               management VM, a first cluster member VM and a second cluster member VM
+            3. Add a network attachment to each VM, with a static IP address and a router as
+               the default gateway
+            4. Install the virtio-win guest tools in each VM from the CD-ROM
+            5. Install Active Directory and the domain controller on the management VM
+            6. Create and format the shared cluster disk in Disk Management
+            7. Install Windows Server Failover Clustering on each VM and create the cluster
+            8. Run the Windows Server failover cluster validation
 
         Expected:
-            - Done
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.xtdkw8yhe56x
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.3fb4pi36wtas
-            - DONE; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.2g3mkz4nc5x9
-            - Done:; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.thlneovcrnr8
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.ndxgb9vnywgb
-            - Done
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.whqvjgrdkfqc
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.mw8niyo7a5rm
-            - Done:; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.9dtdon74uac2
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=kix.wn4ip514nb87
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.abwithkvyb09
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.bq198uu27x7d
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.2c9nbff1tti4
-            - Done; See: https://learn.microsoft.com/en-us/troubleshoot/windows-server/high-availability/validate-hardware-failover-cluster
+            - (step 3) Each VM pings the other two over the network attachment
+            - (step 8) Every test in the cluster validation report passed
         """
 
     test_windows_shared_cluster_setup.__test__ = False
-
-    @pytest.mark.manual
-    def test_persist_command_via_guest_agent_with_multipath(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-11761
-
-        Test that [Storage] Create a VM with a persistently reserved ISCSI LUN and verify persist command via the guest agent with multipath enabled configured on the host. Connected to:.
-
-        Preconditions:
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Create a PV as follows:; apiVersion: v1; kind: PersistentVolume; metadata:; name: pv-scsi-1; spec:; capacity:; storage: 1Gi; volumeMode: Block; accessModes:; ReadWriteOnce; persistentVolumeReclaimPolicy: Delete; storageClassName: local; local:; path: /dev/dm-0; nodeAffinity:; required:; nodeSelectorTerms:; matchExpressions:; key: kubernetes.io/hostname; operator: In; values:; node01; ---
-            2. Create a PVC as follows:; apiVersion: v1; kind: PersistentVolumeClaim; metadata:; name: pvc-scsi-1; spec:; accessModes:; ReadWriteOnce; volumeMode: Block; resources:; requests:; storage: 1Gi; storageClassName: local; ---
-            3. Create the VM as follows:; apiVersion: kubevirt.io/v1; kind: VirtualMachine; metadata:; labels:; kubevirt.io/vm: vm; name: vm; spec:; running: true; template:; metadata:; labels:; kubevirt.io/vm: vm; spec:; domain:; devices:; disks:; disk:; bus: virtio; name: containerdisk; disk:; bus: virtio; name: cloudinitdisk; lun:; bus: scsi; reservation: true; name: scsidisk; interfaces:; masquerade: {}; name: default; machine:; type: q35; resources:; requests:; memory: 1Gi; networks:; name: default; pod: {}; terminationGracePeriodSeconds: 0; volumes:; containerDisk:; image: registry:5000/kubevirt/fedora-with-test-tooling-container-disk:devel; name: containerdisk; cloudInitNoCloud:; userData: |-; #cloud-config; password: fedora; chpasswd: { expire: False }; name: cloudinitdisk; name: scsidisk; persistentVolumeClaim:; claimName: pvc-scsi-1; networks:; name: default; pod: {}; af
-            4. The following steps are to be executed on the host:
-            5. Install device-mapper-multipath on the host:; # On the host; $ yum install -y device-mapper-multipath targetcli sg3_utils strace; $ mpathconf --enable; $ systemctl restart multipathd; $ modprobe tcm_loop; $ mount -t configfs configfs /sys/kernel/config/; $ mkdir -p /disks; $ targetcli backstores/fileio create disk1 /disks/disk.img 1G; $ targetcli loopback/ create 50014051998a423d; $ targetcli loopback/naa.50014051998a423d/luns create /backstores/fileio/disk1; $ targetcli loopback/ create 50014051998a423e; $ targetcli loopback/naa.50014051998a423e/luns create /backstores/fileio/disk1; $ multipath -ll; mpatha (360014059d3f633190b84e6cb83a3f672) dm-0 LIO-ORG,disk1; size=1.0G features='0' hwhandler='1 alua' wp=rw; |-+- policy='service-time 0' prio=50 status=active; | `- 6:0:1:0 sda 8:0 active ready running; `-+- policy='service-time 0' prio=50 status=enabled; `- 7:0:1:0 sdb 8:16 active ready running
-            6. Run the following steps on the vm guest:
-            7. sg_persist -i -k /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk; PR generation=0x0, there are NO registered reservation keys; sg_persist -o -G --param-sark=12345678 /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk; sg_persist -i -k /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk; PR generation=0x1, 1 registered reservation key follows:; 0x12345678; sg_persist -o -R --prout-type 5 --param-rk=12345678 /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk; sg_persist -i -k /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk; PR generation=0x1, 1 registered reservation key follows:; 0x12345678; sg_persist -i -r /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk; PR generation=0x1, Reservation follows:; Key=0x12345678; scope: LU_SCOPE, type: Write Exclusive, registrants only; sg_persist -o -L --prout-type 5 --param-rk=12345678 /dev/sda; LIO-ORG disk1 4.0; Peripheral device type: disk
-
-        Expected:
-            - Done
-            - PVC is successfully created
-            - Done
-            - Done
-            - Done
-        """
-
-    test_persist_command_via_guest_agent_with_multipath.__test__ = False
 
     @pytest.mark.manual
     def test_failover_cluster_validation(self):
@@ -97,22 +59,17 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16872
 
-        Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Validation Test - Happy Path.
+        Test that the cluster passes its storage and full validations with no background failures.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Run the Windows Server Failover Cluster Validation of just the storage section without background failures
-            3. Run the Windows Server Failover Cluster Validation including all sections without background failures
+            1. Run the cluster validation of the storage section only
+            2. Run the cluster validation of all sections
 
         Expected:
-            - Passed
-            - All tests Passed successfully
-            - All tests Passed successfully
+            - Every test in both validation reports passed
         """
 
     test_failover_cluster_validation.__test__ = False
@@ -123,22 +80,19 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16879
 
-        Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Validation Test - Single Active Path Failover.
+        Test that the cluster passes its validations while a single active path of the shared
+        LUNs fails.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Run the Windows Server Failover Cluster Validation of just the storage section with single active path failures
-            3. Run the Windows Server Failover Cluster Validation including all sections with single active path failures
+            1. Run the cluster validation of the storage section only, with single active path
+               failures
+            2. Run the cluster validation of all sections, with single active path failures
 
         Expected:
-            - Passed
-            - All tests Passed successfully
-            - All tests Passed successfully
+            - Every test in both validation reports passed
         """
 
     test_failover_cluster_validation_single_active_path.__test__ = False
@@ -149,22 +103,19 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16880
 
-        Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Validation Test - Multiple Active Path Failover.
+        Test that the cluster passes its validations while multiple active paths of the shared
+        LUNs fail.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Run the Windows Server Failover Cluster Validation of just the storage section with multiple active path failures
-            3. Run the Windows Server Failover Cluster Validation including all sections with multiple active path failures
+            1. Run the cluster validation of the storage section only, with multiple active path
+               failures
+            2. Run the cluster validation of all sections, with multiple active path failures
 
         Expected:
-            - Passed
-            - All tests Passed successfully
-            - All tests Passed successfully
+            - Every test in both validation reports passed
         """
 
     test_failover_cluster_validation_multiple_active_paths.__test__ = False
@@ -175,177 +126,23 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-11970
 
-        Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Validation test with multipath failovers.
+        Test that the cluster passes its validation while the multipath paths of its node fail
+        over every 30 seconds.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
+            - The multipath failover script in /tmp on the worker node hosting the first cluster
+              member VM (copied there through `oc debug node/<node>`)
 
         Steps:
-            1. Run test CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Run "oc debug node/node-name.redhat.com" and copy the multipath script descibed in the details section to the/tmp directory.
-            3. Run the Windows Server Failover Cluster Validation while running multipath failovers every 30 seconds on the same node hosting the VM
+            1. Run the cluster validation while the script fails over the multipath paths of that
+               node every 30 seconds
 
         Expected:
-            - Passed successfully
-            - Passed successfully
-            - All tests passed successfully
+            - Every test in the validation report passed
         """
 
     test_failover_cluster_validation_with_multipath_failovers.__test__ = False
-
-    @pytest.mark.manual
-    def test_failover_cluster_with_node_failovers(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16877
-
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - test with node failovers.
-
-        Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run test case CNV-11969 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Validation Test - Happy Path
-            2. Create the Windows Shared Failover Cluster
-            3. Run a Large Copy Operation while failing failing the Active node of the vm
-            4. Verify access to the second VM and write to the shared disk
-            5. After the first node failed over comes up verify the vm is running and cannot access the shared disk
-            6. Failover the Active node of the second vm currently holding the iscsi reservation
-            7. Verify access to the first VM and write to the shared disk
-
-        Expected:
-            - Passed successfully
-            - Cluster created successfully
-            - The ISCSI Reservsation is failed over to the second VM in the cluster
-            - VM accessed and writable
-            - VM running and cannot access the shared disk
-            - The ISCSI Reservsation is failed over to the first VM in the cluster
-            - VM accessed and writable
-        """
-
-    test_failover_cluster_with_node_failovers.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_failover_all_multipath_paths(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16874
-
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Large Copy - Failover all multipath mappings.
-
-        Preconditions:
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run CNV-11969 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Validation Test - Happy Path with the full list of validations
-            2. Create the WSFC cluster and allocate the shared iscsi/fc persistent reservation disk as per:; https://learn.microsoft.com/en-us/windows-server/failover-clustering/create-failover-cluster?pivots=windows-admin-center; https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/dn505754(v=ws.11)
-            3. Access Disc Manager on VM1 where the WSFC validation was run and which currently reserves the iscsi shared disk and verify the the disk is Reserved and all the right click options are executable(no need to run these now)
-            4. Access This PC on VM1 where the WSFC validation was run and verify the D drive which is associated with the shared disk is displayed -
-            5. Create a new directory and start copying a large file to Drive D:
-            6. Failover the multipath switch on both the Active and failover path on the Openshift Vertualization Worker node hosting VM1
-            7. Write to the shared disk from the second VM
-            8. Restore/unblock the multipath switch on both the paths on VM1
-
-        Expected:
-            - Passed (only minor warnings allowed)
-            - Done cluster created, shared disk allocated
-            - Done
-            - Done
-            - copy operation running
-            - The copy operation is paused; The VM is not rebooted; The second VM now has access to the shared disk
-            - Done
-            - The shared disk is now active on VM1 and no longer on VM2
-        """
-
-    test_large_copy_failover_all_multipath_paths.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_failover_one_multipath_path(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16875
-
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Large Copy - Failover one multipath mapping.
-
-        Preconditions:
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run CNV-11969 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Validation Test - Happy Path with the full list of validations
-            2. Create the WSFC cluster and allocate the shared iscsi/fc persistent reservation disk as per:; https://learn.microsoft.com/en-us/windows-server/failover-clustering/create-failover-cluster?pivots=windows-admin-center; https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/dn505754(v=ws.11)
-            3. Access Disc Manager on VM1 where the WSFC validation was run and which currently reserves the iscsi shared disk and verify the the disk is Reserved and all the right click options are executable(no need to run these now)
-            4. Access This PC on VM1 where the WSFC validation was run and verify the D drive which is associated with the shared disk is displayed -
-            5. Create a new directory and start copying a large file to Drive D:
-            6. Failover the multipath switch on the Active path on the Openshift Vertualization Worker node hosting VM1
-
-        Expected:
-            - Passed (only minor warnings allowed)
-            - Done cluster created, shared disk allocated
-            - Done
-            - Done
-            - copy operation running
-            - The active path is failed over and the copy operation continues uninterupted
-        """
-
-    test_large_copy_failover_one_multipath_path.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_with_multipath_failovers(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16876
-
-        Test that [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Large Copy - test with multipath failovers.
-
-        Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run test CNV-11970 - [Storage][ISCSI Persistent Reservation] Windows Server Failover Cluster - Validation test with multipath failovers
-            2. Create the Windows Server Failover Cluster
-            3. Run a Benchmark test on one of the VMs in the cluster
-            4. Run the same Benchmark test on the same node and run the failover scripts described in the Details section simultaneously
-
-        Expected:
-            - All tests passed successfully
-            - Cluster is created successfully
-            - Runs successfully and result recorded
-            - The Benchmark test runs successfully and result is recorded
-        """
-
-    test_large_copy_with_multipath_failovers.__test__ = False
-
-    @pytest.mark.manual
-    def test_flapping_multipathd_connectivity(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16878
-
-        Test that [Sorage][ISCSI Persistent Reservation] - Flapping mulipathd connectivity.
-
-        Preconditions:
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run the following case failing over all multipathd paths on the node where the vm resides: CNV-12040 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Large Copy - Failover multipath mappings with live migration
-            2. Disconnect all multipathd paths to the shared disk for a short time (3-5 seconds) and restore one of the paths.
-            3. Run in a loop every 20 seconds a momentary(3-5 seconds) disconnection of all multipathd paths
-
-        Expected:
-            - Passed successfully
-            - VM retains the reservation.; VM paused?; VM resumed?; After path is restored the vm
-            - The VM retains the reservation; VM pasued?; VM resumed?; After the path is restored the disk is accessable.; After the path is restored writes to the disk succeed.
-        """
-
-    test_flapping_multipathd_connectivity.__test__ = False
 
     @pytest.mark.manual
     def test_shared_disk_failover_on_vm_stop(self):
@@ -353,34 +150,29 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16873
 
-        Test that [Storage][Validate failover of Shared cluster persistent disk between Windows cluster members by stopping the VM].
+        Test that the shared cluster disk fails over to the second cluster member when its owner
+        is shut down, and that only its owner can access it.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
+            - The first cluster member VM owns the shared cluster disk
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Validate that the shared disk is owned by only one of the cluster member (VM) at a time.
-            3. Validate that the current owner(VM-a) of the shared cluster disk can access and write to the drive (created a directory and a text file)
-            4. Validate that the second cluster member(VM-b) cannot access the shared cluster disk
-            5. Validate failover of the shared cluster disk to the second cluster member(VM-b) when shutting down the current owner(VM-a) of the shared disk
-            6. Validate that the second cluster member (VM-b) is the owner of the shared cluster disk after the failover
-            7. Validate that the second cluster member(VM-b) can now access and write to the drive (created a second directory and text file)
-            8. Validate that after starting the first cluster member (VM-a) again, that it is not the owner of the shared cluster disk.
-            9. Validate that after starting the first cluster member (VM-a) again, it cannot access the shared cluster disk.
+            1. From the first cluster member VM, create a directory and a text file on the shared
+               disk
+            2. From the second cluster member VM, try to access the shared disk
+            3. Shut down the first cluster member VM
+            4. From the second cluster member VM, create a second directory and text file on the
+               shared disk
+            5. Start the first cluster member VM and try to access the shared disk from it
 
         Expected:
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
+            - (step 1) The write succeeds, and only the first cluster member VM owns the disk
+            - (step 2) The second cluster member VM cannot access the shared disk
+            - (step 3) The shared disk fails over to the second cluster member VM, which owns it
+            - (step 4) The write succeeds
+            - (step 5) The first cluster member VM does not own the shared disk and cannot
+              access it
         """
 
     test_shared_disk_failover_on_vm_stop.__test__ = False
@@ -391,43 +183,198 @@ class TestScsiPersistentReservation:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16881
 
-        Test that [Storage][Validate failover of Shared cluster persistent disk between Windows cluster members by Pausing the VM].
+        Test that the shared cluster disk fails over to the second cluster member when its owner
+        is paused, and that only its owner can access it.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
+            - The first cluster member VM owns the shared cluster disk
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Validate that the shared disk is owned by only one of the cluster member (VM) at a time.
-            3. Validate that the current owner(VM-a) of the shared cluster disk can access and write to the drive (created a directory and a text file)
-            4. Validate that the second cluster member(VM-b) cannot access the shared cluster disk
-            5. Validate failover of the shared cluster disk to the second cluster member(VM-b) when Pausing the current owner(VM-a) of the shared disk
-            6. Validate that the second cluster member (VM-b) is the owner of the shared cluster disk after the failover of the reservation key
-            7. Validate that the second cluster member(VM-b) can now access and write to the drive (created a second directory and text file)
-            8. Validate that after Unpausing the first cluster member (VM-a) again, that it is not the owner of the shared cluster disk.
-            9. Validate that after Unpausing the first cluster member (VM-a) again, it cannot access the shared cluster disk.
+            1. From the first cluster member VM, create a directory and a text file on the shared
+               disk
+            2. From the second cluster member VM, try to access the shared disk
+            3. Pause the first cluster member VM
+            4. From the second cluster member VM, create a second directory and text file on the
+               shared disk
+            5. Unpause the first cluster member VM and try to access the shared disk from it
 
         Expected:
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
+            - (step 1) The write succeeds, and only the first cluster member VM owns the disk
+            - (step 2) The second cluster member VM cannot access the shared disk
+            - (step 3) The reservation key fails over and the second cluster member VM owns the
+              shared disk
+            - (step 4) The write succeeds
+            - (step 5) The first cluster member VM does not own the shared disk and cannot
+              access it
         """
 
     test_shared_disk_failover_on_vm_pause.__test__ = False
 
+    @pytest.mark.manual
+    def test_large_copy_failover_all_multipath_paths(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+
+        Test that a large copy to the shared disk pauses and the second cluster member takes the
+        disk over when every multipath path of the owner's node fails over.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the full validation after its VMs
+              live-migrated, with the shared disk allocated to it
+            - The first cluster member VM holds the reservation of the shared disk, shown as
+              drive D:
+
+        Steps:
+            1. In Disk Management on the first cluster member VM, check the shared disk
+            2. In This PC on the first cluster member VM, check drive D:
+            3. Create a directory on drive D: and start copying a large file to it
+            4. Fail over both the active and the failover multipath paths on the worker node
+               hosting the first cluster member VM
+            5. From the second cluster member VM, write to the shared disk
+            6. Restore both multipath paths on that worker node
+
+        Expected:
+            - (step 1) The disk is reserved and its actions are available
+            - (step 2) Drive D: is displayed
+            - (step 4) The copy pauses, the first cluster member VM does not reboot, and the
+              second cluster member VM gets access to the shared disk
+            - (step 5) The write succeeds
+            - (step 6) The shared disk is active on the first cluster member VM again, and no
+              longer on the second
+        """
+
+    test_large_copy_failover_all_multipath_paths.__test__ = False
+
+    @pytest.mark.manual
+    def test_large_copy_failover_one_multipath_path(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16875
+
+        Test that a large copy to the shared disk continues when the active multipath path of the
+        owner's node fails over.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the full validation after its VMs
+              live-migrated, with the shared disk allocated to it
+            - The first cluster member VM holds the reservation of the shared disk, shown as
+              drive D:
+
+        Steps:
+            1. In Disk Management on the first cluster member VM, check the shared disk
+            2. In This PC on the first cluster member VM, check drive D:
+            3. Create a directory on drive D: and start copying a large file to it
+            4. Fail over the active multipath path on the worker node hosting the first cluster
+               member VM
+
+        Expected:
+            - (step 1) The disk is reserved and its actions are available
+            - (step 2) Drive D: is displayed
+            - (step 4) The active path fails over and the copy continues without interruption
+        """
+
+    test_large_copy_failover_one_multipath_path.__test__ = False
+
+    @pytest.mark.manual
+    def test_benchmark_with_multipath_failovers(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16876
+
+        Test that a benchmark on a cluster VM completes while the multipath paths of its node
+        fail over.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the validation with multipath failovers
+            - The multipath failover scripts on the worker node hosting the benchmark VM
+
+        Steps:
+            1. Run a benchmark on one of the cluster VMs and record its result
+            2. Run the same benchmark on the same VM while the failover scripts run on its node,
+               and record its result
+
+        Expected:
+            - The benchmark completes in both runs, and both results are recorded
+        """
+
+    test_benchmark_with_multipath_failovers.__test__ = False
+
+    @pytest.mark.manual
+    def test_failover_cluster_with_node_failovers(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16877
+
+        Test that the iSCSI reservation fails over to the other cluster member each time the
+        worker node hosting the owner fails.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the full validation after its VMs
+              live-migrated
+            - The first cluster member VM holds the reservation of the shared disk
+
+        Steps:
+            1. Start a large copy to the shared disk, and fail the worker node hosting the first
+               cluster member VM
+            2. From the second cluster member VM, write to the shared disk
+            3. When the failed node is back, check the first cluster member VM and its access to
+               the shared disk
+            4. Fail the worker node hosting the second cluster member VM
+            5. From the first cluster member VM, write to the shared disk
+
+        Expected:
+            - (step 1) The iSCSI reservation fails over to the second cluster member VM
+            - (step 2) The write succeeds
+            - (step 3) The first cluster member VM is running and cannot access the shared disk
+            - (step 4) The iSCSI reservation fails over to the first cluster member VM
+            - (step 5) The write succeeds
+        """
+
+    test_failover_cluster_with_node_failovers.__test__ = False
+
+    @pytest.mark.manual
+    def test_flapping_multipathd_connectivity(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16878
+
+        Test that the reservation owner keeps the shared disk through short losses of every
+        multipath path.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the large copy with live migration
+              while every multipath path of the owner's node failed over
+            - The first cluster member VM holds the reservation of the shared disk
+
+        Steps:
+            1. Disconnect every multipathd path to the shared disk for 3 to 5 seconds, then
+               restore one of them
+            2. Every 20 seconds, disconnect every multipathd path to the shared disk for 3 to 5
+               seconds
+
+        Expected:
+            - The first cluster member VM keeps the reservation, and after a path is restored
+              the shared disk is accessible and writes to it succeed
+        """
+
+    test_flapping_multipathd_connectivity.__test__ = False
+
 
 class TestScsiPersistentReservationLiveMigration:
     """
-    Tests for a Windows Server failover cluster on a shared iSCSI LUN with SCSI persistent reservation,
-    with live migration of its VMs.
+    Tests for a Windows Server failover cluster whose VMs share iSCSI LUNs with SCSI persistent
+    reservation, with live migration of its VMs. The first test builds and validates the
+    cluster; the others use it.
+
+    Markers:
+        - incremental
+
+    Preconditions:
+        - persistentReservation feature gate enabled in the HyperConverged CR
+        - Two 70 GiB iSCSI LUNs on the NetApp storage provider, mapped to every worker node
+        - Storage class for the iSCSI LUNs
     """
 
     @pytest.mark.manual
@@ -436,45 +383,28 @@ class TestScsiPersistentReservationLiveMigration:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-10759
 
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN.
+        Test that a Windows Server failover cluster built on the shared iSCSI LUNs passes the
+        cluster validation.
 
         Preconditions:
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - persistentReservation feature gate enabled in the HyperConverged CR
+            - Two 70 GiB iSCSI LUNs mapped to every worker node, with their storage class
 
         Steps:
-            1. Set the FeatureGate to true in hco:; oc edit hco -n openshift-cnv; persistentReservation: true
-            2. Create 2 * 70 GB ISCSI LUNs on the Netapp Storage Provider and Map them both to the Worker nodes of the cluster
-            3. Create a storage class
-            4. Create 3 PVs on the ISCSI LUNs
-            5. Create 3 PVCs using the PV
-            6. Create 3 VMS referencing the same 2 PVC's
-            7. Start all 3 VMs
-            8. Add a NAD to each VM
-            9. Configure static IP Addresses on all NADs on all 3 VMS using a router as the default Gateway. Verify that you have ping between all vms
-            10. Access each VM
-            11. Install Virtio-Win-Guest-Tools from CD-Rom
-            12. Install the Active Directory and Domain Controller on the Management VM (select one of the VMs for this and it will manage the Windows shared cluster)
-            13. Create and Format the Disk in the Disk management tools:
-            14. Install Windows Shared Cluster software on each of the 3 VMs
-            15. Validate the Windows Server Failover cluster
+            1. Create three PVs on the iSCSI LUNs and three PVCs bound to them
+            2. Create and start three Windows VMs that all reference the same two PVCs: a
+               management VM, a first cluster member VM and a second cluster member VM
+            3. Add a network attachment to each VM, with a static IP address and a router as
+               the default gateway
+            4. Install the virtio-win guest tools in each VM from the CD-ROM
+            5. Install Active Directory and the domain controller on the management VM
+            6. Create and format the shared cluster disk in Disk Management
+            7. Install Windows Server Failover Clustering on each VM and create the cluster
+            8. Run the Windows Server failover cluster validation
 
         Expected:
-            - Done
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.xtdkw8yhe56x
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.3fb4pi36wtas
-            - DONE; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.2g3mkz4nc5x9
-            - Done:; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.thlneovcrnr8
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.ndxgb9vnywgb
-            - Done
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.whqvjgrdkfqc
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.mw8niyo7a5rm
-            - Done:; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.9dtdon74uac2
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=kix.wn4ip514nb87
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.abwithkvyb09
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.bq198uu27x7d
-            - Done; See: https://docs.google.com/document/d/1mTBG2KLbSn1BP42eFPbITaeltgjunsynXLT1YhpVzFE/edit#bookmark=id.2c9nbff1tti4
-            - Done; See: https://learn.microsoft.com/en-us/troubleshoot/windows-server/high-availability/validate-hardware-failover-cluster
+            - (step 3) Each VM pings the other two over the network attachment
+            - (step 8) Every test in the cluster validation report passed
         """
 
     test_windows_shared_cluster_setup.__test__ = False
@@ -485,149 +415,32 @@ class TestScsiPersistentReservationLiveMigration:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-11969
 
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Validation Test - Happy Path.
+        Test that the cluster passes its validations after its VMs live-migrate, and that a VM
+        cannot migrate to the node hosting the other cluster member.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Migrate the vm1 to an available node
-            3. Run the Windows Server Failover Cluster Validation of just the storage section without background failures
-            4. Run the Windows Server Failover Cluster Validation including all sections without background failures
-            5. Stop vm1 then start it again
-            6. Migrate the second vm2 in the cluster to an unavailable node hosting vm1
-            7. Migrate the second vm2 to an available node
-            8. Run the Windows Server Failover Cluster Validation including all sections without background failuresAll tests Passed successfully
-            9. Stop vm2 and restart it
-            10. Run multiple iterations of this test
+            1. Live-migrate the first cluster member VM to an available node
+            2. Run the cluster validation of the storage section, then of all sections
+            3. Stop the first cluster member VM and start it again
+            4. Live-migrate the second cluster member VM to the node hosting the first cluster
+               member VM
+            5. Live-migrate the second cluster member VM to an available node
+            6. Run the cluster validation of all sections
+            7. Stop the second cluster member VM and start it again
+            8. Repeat steps 1 to 7 several times
 
         Expected:
-            - Passed
-            - vm migrated
-            - All tests Passed successfully
-            - All tests Passed successfully
-            - vm restarted
-            - Should fail with migrationTargetPodUnschedulable
-            - vm migrated
-            - All tests Passed successfully
-            - vm restarted
-            - wsfc validation passes after each migration
+            - (steps 1, 5) The migration succeeds
+            - (steps 2, 6) Every test in each validation report passed
+            - (steps 3, 7) The VM restarts
+            - (step 4) The migration fails with migrationTargetPodUnschedulable
+            - (step 8) The validation passes after each migration
         """
 
     test_failover_cluster_validation.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_during_live_migration(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-12039
-
-        Test that [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Large Copy with live migration running DURING the copy operation.
-
-        Preconditions:
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run CNV-11969 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Validation Test - Happy Path with the full list of validations
-            2. Create the WSFC cluster and allocate the shared iscsi/fc persistent reservation disk as per:; https://learn.microsoft.com/en-us/windows-server/failover-clustering/create-failover-cluster?pivots=windows-admin-center; https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-server-2012-r2-and-2012/dn505754(v=ws.11)
-            3. Access Disc Manager on VM1 where the WSFC validation was run and which currently reserves the iscsi shared disk and verify the the disk is Reserved and all the right click options are executable(no need to run these now)
-            4. Access This PC on VM1 where the WSFC validation was run and verify the D drive which is associated with the shared disk is displayed -
-            5. Create a new directory and start copying a large file to Drive D:
-            6. Live migrate VM1 to an available node DURING the copy operation
-            7. Verify that that VM1 still has access to the shared iscsi disk
-            8. Restart (vm1) and verify the reservation of the shared disk fails over to (vm2)
-            9. Run several iterations of this test
-
-        Expected:
-            - Passed (only minor warnings allowed)
-            - Done cluster created, shared disk allocated
-            - Done
-            - Done
-            - copy operation running
-            - The copy completes without interruption
-            - Done
-            - (vm2) now holds the reservation of the shared disk
-            - Passed
-        """
-
-    test_large_copy_during_live_migration.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_multipath_failover(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-12040
-
-        [NEGATIVE] Test that [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Large Copy - Failover multipath mappings with live migration.
-
-        Preconditions:
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run CNV-11969 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Validation Test - Happy Path with the full list of validations
-            2. Migrate (vm1) to an available node on the cluster
-            3. Access Disc Manager on (vm1) where the WSFC validation was run and which currently reserves the iscsi shared disk and verify the the disk is Reserved and all the right click options are executable(no need to run these now)
-            4. Access This PC on (vm1) where the WSFC validation was run and verify the D drive which is associated with the shared disk is displayed -
-            5. Create a new directory and start copying a large file to Drive D:
-            6. Failover the multipath switch on the Active path on the Openshift Vertualization Worker node hosting (vm1)
-            7. Write to the shared disk from (vm1)
-            8. Restore/unblock the multipath switch on both the paths on VM1
-            9. Stop (vm1) and verify that (vm2) now holds the reservation
-            10. Run several iterations of the test each time
-
-        Expected:
-            - Passed (only minor warnings allowed)
-            - (vm1) migrated
-            - Done
-            - Done
-            - copy operation running
-            - The copy operation continues; The VM is not rebooted; (vm1)retains access to the shared disk
-            - Done
-            - The shared disk is still active on VM1
-            - (vm2) now holds the reservation
-            - The copy operation runs without interuption and the vm owning the reservation retains the shared iscsi disk after each live migration
-        """
-
-    test_large_copy_multipath_failover.__test__ = False
-
-    @pytest.mark.manual
-    def test_flapping_multipathd_connectivity(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-15264
-
-        [NEGATIVE] Test that [Sorage][ISCSI Persistent Reservation] Live Migration - - Flapping mulipathd connectivity and live migration.
-
-        Preconditions:
-            - The storage and virtual machine resources named by the source steps are available and ready
-
-        Steps:
-            1. Run the following case failing over all multipathd paths on the node where the vm resides: CNV-12040 - [Storage][ISCSI Persistent Reservation] Live Migration - Windows Server Failover Cluster - Large Copy - Failover multipath mappings with live migration
-            2. Migrate (vm1) to an available node
-            3. Disconnect all multipathd path to the shared disk for a short time (3-5 seconds) and then restore the path
-            4. Run in a loop of 5 where every 20 seconds a momentary(3-5 seconds) disconnection of all multipathd path
-            5. Stop and then start (vm1) and verify that (vm2) now holds the reservation of the shared disk.
-            6. Live migrate (vm2) to an unavailable node hosting (vm1)
-            7. Live migrate (vm2) to an available node and verify it still holds the reservation
-            8. Run several iterations of this test
-
-        Expected:
-            - Passed successfully
-            - Done
-            - VM retains the reservation.
-            - The VM retains the reservation
-            - (vm2) now holds the reservation
-            - Should fail with migrationTargetPodUnschedulable
-            - (vm2) holds the reservation
-            - VM retains the reservation of the shared disk throughout muiltipathd flapping and after live migration
-        """
-
-    test_flapping_multipathd_connectivity.__test__ = False
 
     @pytest.mark.manual
     def test_shared_disk_failover_on_vm_stop(self):
@@ -635,44 +448,38 @@ class TestScsiPersistentReservationLiveMigration:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-11984
 
-        Test that [Storage]Live Migration - Validate failover of Shared cluster persistent disk between Windows cluster members by stopping the VM with live migration before and after.
+        Test that the shared cluster disk fails over to the second cluster member when its
+        migrated owner is shut down, and stays with the new owner when the former owner
+        migrates back.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
+            - The first cluster member VM owns the shared cluster disk
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Migrate the vm1 holding the reservation to another node
-            3. Validate that the shared disk is owned by only one of the cluster member vm1
-            4. Validate that the current owner(vm1) of the shared cluster disk can access and write to the drive (created a directory and a text file)
-            5. Validate that the second cluster member(vm2) cannot access the shared cluster disk
-            6. Validate failover of the shared cluster disk to the second cluster member(vm2) when shutting down the current owner(vm1 of the shared disk
-            7. Validate that the second cluster member (vm2) is the owner of the shared cluster disk after the failover
-            8. Validate that the second cluster member(vm2) can now access and write to the drive (created a second directory and text file)
-            9. Validate that after starting the first cluster member (VM-a) again, that it is not the owner of the shared cluster disk.
-            10. Validate that after starting the first cluster member (vm1) again, it cannot access the shared cluster disk.
-            11. Migrate the restarted vm1 back to the previous node
-            12. Validate that after the migration that the cluster member (vm2) is still the owner of the shared cluster disk.
-            13. Validate after the migration that cluster member (vm2) cannot access the shared cluster disk
-            14. Stop and start both vms and re-run several iterations of the test
+            1. Live-migrate the first cluster member VM to another node
+            2. From the first cluster member VM, create a directory and a text file on the shared
+               disk
+            3. From the second cluster member VM, try to access the shared disk
+            4. Shut down the first cluster member VM
+            5. From the second cluster member VM, create a second directory and text file on the
+               shared disk
+            6. Start the first cluster member VM and try to access the shared disk from it
+            7. Live-migrate the first cluster member VM back to its previous node
+            8. Check the shared disk's owner, and try to access the shared disk from the first
+               cluster member VM
+            9. Stop and start both cluster member VMs, and repeat steps 1 to 8 several times
 
         Expected:
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
+            - (step 2) The write succeeds, and only the first cluster member VM owns the disk
+            - (step 3) The second cluster member VM cannot access the shared disk
+            - (step 4) The shared disk fails over to the second cluster member VM, which owns it
+            - (step 5) The write succeeds
+            - (step 6) The first cluster member VM does not own the shared disk and cannot
+              access it
+            - (step 8) The second cluster member VM still owns the shared disk, and the first
+              cluster member VM cannot access it
+            - (step 9) Every iteration gives the same results
         """
 
     test_shared_disk_failover_on_vm_stop.__test__ = False
@@ -683,45 +490,150 @@ class TestScsiPersistentReservationLiveMigration:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-15971
 
-        [NEGATIVE] Test that [Storage] Live Migration - Validate failover of Shared cluster persistent disk between Windows cluster members by Pausing the VM.
+        Test that the shared cluster disk fails over to the second cluster member when its
+        migrated owner is paused, and stays with the new owner after it live-migrates.
 
         Preconditions:
-            - The prerequisite test case named in the source steps has completed
-            - A Windows-capable OpenShift Virtualization environment is available
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Validated Windows Server failover cluster from this class's setup test
+            - The first cluster member VM owns the shared cluster disk
 
         Steps:
-            1. Perform Test Case CNV-10759 - [Storage][ISCSI Persistent Reservation] Set up and validate a Windows Shared Cluster using an ISCSI Persitent LUN
-            2. Live migrate (vm1) to an available node on the cluster
-            3. Validate that the shared disk is owned by (vm1)
-            4. Validate that the current owner(VM-a) of the shared cluster disk can access and write to the drive (created a directory and a text file)
-            5. Validate that the second cluster member(vm2) cannot access the shared cluster disk
-            6. Validate failover of the shared cluster disk to the second cluster member(vm2) when Pausing the current owner(vm1) of the shared disk
-            7. Validate that the second cluster member (VM-b) is the owner of the shared cluster disk after the failover of the reservation key
-            8. Validate that the second cluster member(vm2) can now access and write to the drive (created a second directory and text file)
-            9. Validate that after Unpausing the first cluster member (vm1) again, that it is not the owner of the shared cluster disk.
-            10. Also validate that after Unpausing the first cluster member (vm1) again, it cannot access the shared cluster disk.
-            11. Migrate (vm2) to an available node
-            12. Verify that (vm2) holds the reservation
-            13. Restart both vms and run several iterations of the test
+            1. Live-migrate the first cluster member VM to an available node
+            2. From the first cluster member VM, create a directory and a text file on the shared
+               disk
+            3. From the second cluster member VM, try to access the shared disk
+            4. Pause the first cluster member VM
+            5. From the second cluster member VM, create a second directory and text file on the
+               shared disk
+            6. Unpause the first cluster member VM and try to access the shared disk from it
+            7. Live-migrate the second cluster member VM to an available node
+            8. Restart both cluster member VMs, and repeat steps 1 to 7 several times
 
         Expected:
-            - Passed
-            - Done
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - Passed
-            - The vm fails over the reservation when paused and keeps the reservation after live migration
+            - (step 2) The write succeeds, and only the first cluster member VM owns the disk
+            - (step 3) The second cluster member VM cannot access the shared disk
+            - (step 4) The reservation key fails over and the second cluster member VM owns the
+              shared disk
+            - (step 5) The write succeeds
+            - (step 6) The first cluster member VM does not own the shared disk and cannot
+              access it
+            - (step 7) The second cluster member VM still holds the reservation
+            - (step 8) The reservation fails over on every pause and stays with its owner after
+              every live migration
         """
 
     test_shared_disk_failover_on_vm_pause.__test__ = False
+
+    @pytest.mark.manual
+    def test_large_copy_during_live_migration(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-12039
+
+        Test that a large copy to the shared disk completes while its owner live-migrates.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the full validation after live
+              migrations, with the shared disk allocated to it
+            - The first cluster member VM holds the reservation of the shared disk, shown as
+              drive D:
+
+        Steps:
+            1. In Disk Management on the first cluster member VM, check the shared disk
+            2. In This PC on the first cluster member VM, check drive D:
+            3. Create a directory on drive D: and start copying a large file to it
+            4. During the copy, live-migrate the first cluster member VM to an available node
+            5. From the first cluster member VM, access the shared disk
+            6. Restart the first cluster member VM
+            7. Repeat steps 1 to 6 several times
+
+        Expected:
+            - (step 1) The disk is reserved and its actions are available
+            - (step 2) Drive D: is displayed
+            - (step 4) The copy completes without interruption
+            - (step 5) The first cluster member VM still has access to the shared disk
+            - (step 6) The reservation fails over to the second cluster member VM
+            - (step 7) Every iteration gives the same results
+        """
+
+    test_large_copy_during_live_migration.__test__ = False
+
+    @pytest.mark.manual
+    def test_large_copy_multipath_failover(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-12040
+
+        Test that a large copy to the shared disk continues, and the migrated owner keeps the
+        disk, when the active multipath path of its node fails over.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the full validation after live
+              migrations
+            - The first cluster member VM holds the reservation of the shared disk, shown as
+              drive D:
+
+        Steps:
+            1. Live-migrate the first cluster member VM to an available node
+            2. In Disk Management on the first cluster member VM, check the shared disk
+            3. In This PC on the first cluster member VM, check drive D:
+            4. Create a directory on drive D: and start copying a large file to it
+            5. Fail over the active multipath path on the worker node hosting the first cluster
+               member VM
+            6. From the first cluster member VM, write to the shared disk
+            7. Restore both multipath paths on that worker node
+            8. Stop the first cluster member VM
+            9. Repeat steps 1 to 8 several times
+
+        Expected:
+            - (step 2) The disk is reserved and its actions are available
+            - (step 3) Drive D: is displayed
+            - (step 5) The copy continues, the first cluster member VM does not reboot and keeps
+              access to the shared disk
+            - (step 6) The write succeeds
+            - (step 7) The shared disk is still active on the first cluster member VM
+            - (step 8) The second cluster member VM holds the reservation
+            - (step 9) In every iteration the copy runs without interruption and the reservation
+              owner keeps the shared disk after the live migration
+        """
+
+    test_large_copy_multipath_failover.__test__ = False
+
+    @pytest.mark.manual
+    def test_flapping_multipathd_connectivity(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-15264
+
+        Test that the reservation owner keeps the shared disk through short losses of every
+        multipath path, and after live migrations.
+
+        Preconditions:
+            - Windows Server failover cluster that passed the large copy with live migration
+              while every multipath path of the owner's node failed over
+            - The first cluster member VM holds the reservation of the shared disk
+
+        Steps:
+            1. Live-migrate the first cluster member VM to an available node
+            2. Disconnect every multipathd path to the shared disk for 3 to 5 seconds, then
+               restore them
+            3. Five times, every 20 seconds, disconnect every multipathd path for 3 to 5 seconds
+            4. Stop and start the first cluster member VM
+            5. Live-migrate the second cluster member VM to the node hosting the first cluster
+               member VM
+            6. Live-migrate the second cluster member VM to an available node
+            7. Repeat steps 1 to 6 several times
+
+        Expected:
+            - (steps 2, 3) The first cluster member VM keeps the reservation
+            - (step 4) The second cluster member VM holds the reservation
+            - (step 5) The migration fails with migrationTargetPodUnschedulable
+            - (step 6) The migration succeeds and the second cluster member VM still holds the
+              reservation
+            - (step 7) The reservation owner keeps the shared disk throughout every iteration
+        """
+
+    test_flapping_multipathd_connectivity.__test__ = False
 
     @pytest.mark.manual
     def test_vm_holding_disk_reservation(self):
@@ -729,22 +641,63 @@ class TestScsiPersistentReservationLiveMigration:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16882
 
-        Test that [Storage] Live Migration - Validate Live Migration of VM holding the reservation of the S3PR disk.
+        Test that a cluster member keeps the reservation of the shared disk across live
+        migrations between two nodes.
 
         Preconditions:
-            - The storage and virtual machine resources named by the source steps are available and ready
+            - Windows Server failover cluster of two Windows cluster member VMs: the first on
+              node A, holding the reservation of the shared disk, and the second on node B
+            - A few files copied to the shared disk
 
         Steps:
-            1. On a WSFC with 2 windows vm cluster members vm1 hosted on node1 and vm2 hosted on node2; Vm1 holds the current reservation. Copy a few files to the s3pr disk
-            2. Migrate vm1 from node-a to node-b and verfify that the vm still holds the reservation to the s3pr disk by writing new files to the disk
-            3. Migrate vm1 back to node-a and verfify that the vm still holds the reservation to the s3pr disk by writing new files to the disk
-            4. Migrate back and forth between node-a and node-3 multiple times.; Verify each migration succeeds, that the vm retains the s3pr reservation and that files can be written to the s3pr disk
+            1. Live-migrate the first cluster member VM from node A to node B, then write new
+               files to the shared disk from it
+            2. Live-migrate it back to node A, then write new files to the shared disk from it
+            3. Live-migrate it between node A and node B several more times, writing new files
+               after each migration
 
         Expected:
-            - Done
-            - Migration is successful.; vm1 retains the reservation; new files written to s3pr disk
-            - Migration is successful.; vm1 retains the reservation; new files written to s3pr disk
-            - each migration succeeds, that the vm retains the s3pr reservation and that files can be written to the s3pr disk
+            - Every migration succeeds, the first cluster member VM keeps the reservation, and
+              every write to the shared disk succeeds
         """
 
     test_vm_holding_disk_reservation.__test__ = False
+
+
+@pytest.mark.manual
+def test_reservation_commands_from_guest_on_multipath_lun():
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+    Polarion: CNV-11761
+
+    Test that a guest can register, reserve and release a persistent reservation on a SCSI LUN
+    backed by a multipath device on its node.
+
+    Preconditions:
+        - On the worker node: device-mapper-multipath enabled, and a 1 GiB LIO file-backed LUN
+          exported through two tcm_loop loopback targets, so that multipath shows one device
+          (dm-0) with two active paths
+        - PV in Block mode, ReadWriteOnce, 1Gi, in the local storage class, on /dev/dm-0 of that
+          node
+        - PVC in Block mode, ReadWriteOnce, 1Gi, bound to that PV
+        - Running Fedora VM on that node, with the PVC attached as a SCSI LUN with reservation
+          enabled (/dev/sda in the guest)
+
+    Steps:
+        1. In the guest, list the registered keys: `sg_persist -i -k /dev/sda`
+        2. Register key 0x12345678: `sg_persist -o -G --param-sark=12345678 /dev/sda`
+        3. List the registered keys again
+        4. Reserve with that key, type 5: `sg_persist -o -R --prout-type 5 --param-rk=12345678 /dev/sda`
+        5. Read the reservation: `sg_persist -i -r /dev/sda`
+        6. Release the reservation: `sg_persist -o -L --prout-type 5 --param-rk=12345678 /dev/sda`
+
+    Expected:
+        - (step 1) No reservation key is registered (PR generation 0x0)
+        - (step 3) One key is registered, 0x12345678 (PR generation 0x1)
+        - (step 5) Key 0x12345678 holds a Write Exclusive, registrants only reservation with
+          LU_SCOPE
+        - (step 6) The release succeeds
+    """
+
+
+test_reservation_commands_from_guest_on_multipath_lun.__test__ = False

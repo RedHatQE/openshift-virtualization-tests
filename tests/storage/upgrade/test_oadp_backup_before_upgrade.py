@@ -13,21 +13,19 @@ def test_backup_before_upgrade():
     Jira: https://redhat.atlassian.net/browse/CNV-27515  # <skip-jira-utils-check>
     Polarion: CNV-10830
 
-    Test that Backup before upgrade.
+    Test that an OADP backup of a namespace holding a running VM completes before the cluster
+    upgrade.
 
     Preconditions:
-        - The storage and virtual machine resources named by the source steps are available and ready
+        - OADP installed, with a backup storage location
+        - Namespace for the test
+        - Running VM in that namespace, with a file written in its guest
 
     Steps:
-        1. Create namespace; oc new-project <test-oadp>
-        2. Create a VM in namespace
-        3. Write a file on VM
-        4. Create backup to NS
+        1. Create a backup of the namespace
 
     Expected:
-        - Namespace created successfully
-        - VM created successfully and running
-        - Backup completed
+        - The backup completes
     """
 
 

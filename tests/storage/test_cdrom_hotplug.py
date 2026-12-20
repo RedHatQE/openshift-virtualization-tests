@@ -13,30 +13,25 @@ def test_boot_from_hotplugged_cdrom_and_swap_cdrom():
     Jira: https://redhat.atlassian.net/browse/CNV-7383  # <skip-jira-utils-check>
     Polarion: CNV-12359
 
-    Test that Should be able to boot from the hotplug cd-rom disk and swap it reboot from another cd-rom.
+    Test that a VM boots from a hotplugged CD-ROM disk, and from another one after the first is
+    swapped out.
 
     Preconditions:
-        - The storage and virtual machine resources named by the source steps are available and ready
+        - Running VM with an empty CD-ROM drive
+        - Two CD-ROM DataVolumes with different bootable ISO images: the first and the second
+          boot ISO
 
     Steps:
-        1. Create a VM with empty cd-rom
-        2. Create 2 cd-rom volume with different iso image; dv1,; dv2
-        3. Hotplug the CD-ROM volume dv1 by update the VM spec
-        4. Make the CD-ROM disk is bootable
-        5. Reboot the VM and verify the VM can boot from a hotplugged CD-ROM disk dv1
-        6. Swap the dv1 from the disk
-        7. Hotplug the CD-ROM volume dv2 by update the VM spec
-        8. Reboot the VM and verify the VM can boot from a hotplugged CD-ROM disk dv2
+        1. Hotplug the first boot ISO to the CD-ROM drive by updating the VM spec
+        2. Make the CD-ROM disk bootable
+        3. Reboot the VM
+        4. Swap the first boot ISO out of the CD-ROM drive
+        5. Hotplug the second boot ISO to the CD-ROM drive by updating the VM spec
+        6. Reboot the VM
 
     Expected:
-        - Succeeded
-        - Succeeded
-        - Succeeded
-        - Succeeded
-        - Succeeded
-        - Succeeded
-        - Succeeded
-        - Succeeded
+        - (step 3) The VM boots from the first boot ISO
+        - (step 6) The VM boots from the second boot ISO
     """
 
 
