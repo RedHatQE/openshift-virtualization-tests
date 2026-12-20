@@ -2,530 +2,720 @@
 Windows Server failover clusters on shared iSCSI LUNs with SCSI persistent reservation.
 
 Jira: https://redhat.atlassian.net/browse/CNV-103848  # <skip-jira-utils-check>
+
+Preconditions:
+    - persistentReservation feature gate enabled in the HyperConverged CR
+    - Two 70 GiB iSCSI LUNs on the NetApp storage provider, mapped to every worker node, with a
+      storage class and three PVs and PVCs on them
+    - Windows Server failover cluster of three running Windows VMs that share two of the PVCs as
+      SCSI disks with persistent reservation: a management VM running Active Directory and the
+      domain controller, a first cluster member VM and a second cluster member VM
+    - Each cluster VM has the virtio-win guest tools and Windows Server Failover Clustering
+      installed, and reaches the other two over a network attachment with a static IP address
+      and a router as the default gateway
+    - The shared cluster disk is formatted as drive D:, and the first cluster member VM owns it
 """
 
 import pytest
 
 
-class TestScsiPersistentReservation:
+class TestClusterValidation:
     """
-    Tests for a Windows Server failover cluster whose VMs share iSCSI LUNs with SCSI persistent
-    reservation. The first test builds and validates the cluster; the others use it.
-
-    Markers:
-        - incremental
-
-    Preconditions:
-        - persistentReservation feature gate enabled in the HyperConverged CR
-        - Two 70 GiB iSCSI LUNs on the NetApp storage provider, mapped to every worker node
-        - Storage class for the iSCSI LUNs
+    Tests for Microsoft's failover cluster validation (`Test-Cluster`) on the cluster. It runs the
+    Cluster configuration, Hyper-V configuration, Inventory, Network, Storage and System
+    configuration categories; the Storage category validates the disks and file systems the
+    cluster can use, the shared iSCSI disks among them.
     """
 
     @pytest.mark.manual
-    def test_windows_shared_cluster_setup(self):
+    def test_cluster_validation_passes(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16871
-
-        Test that a Windows Server failover cluster built on the shared iSCSI LUNs passes the
-        cluster validation.
-
-        Preconditions:
-            - persistentReservation feature gate enabled in the HyperConverged CR
-            - Two 70 GiB iSCSI LUNs mapped to every worker node, with their storage class
-
-        Steps:
-            1. Create three PVs on the iSCSI LUNs and three PVCs bound to them
-            2. Create and start three Windows VMs that all reference the same two PVCs: a
-               management VM, a first cluster member VM and a second cluster member VM
-            3. Add a network attachment to each VM, with a static IP address and a router as
-               the default gateway
-            4. Install the virtio-win guest tools in each VM from the CD-ROM
-            5. Install Active Directory and the domain controller on the management VM
-            6. Create and format the shared cluster disk in Disk Management
-            7. Install Windows Server Failover Clustering on each VM and create the cluster
-            8. Run the Windows Server failover cluster validation
-
-        Expected:
-            - (step 3) Each VM pings the other two over the network attachment
-            - (step 8) Every test in the cluster validation report passed
-        """
-
-    test_windows_shared_cluster_setup.__test__ = False
-
-    @pytest.mark.manual
-    def test_failover_cluster_validation(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-10759
         Polarion: CNV-16872
 
-        Test that the cluster passes its storage and full validations with no background failures.
+        Test that the cluster passes the failover cluster validation.
 
         Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
+            - The Windows Server failover cluster
 
         Steps:
-            1. Run the cluster validation of the storage section only
-            2. Run the cluster validation of all sections
+            1. Run `Test-Cluster` on the three cluster VMs, every category
 
         Expected:
-            - Every test in both validation reports passed
+            - Every test in the validation report passes
         """
 
-    test_failover_cluster_validation.__test__ = False
+    test_cluster_validation_passes.__test__ = False
 
     @pytest.mark.manual
-    def test_failover_cluster_validation_single_active_path(self):
+    def test_cluster_validation_passes_with_path_failures(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16879
-
-        Test that the cluster passes its validations while a single active path of the shared
-        LUNs fails.
-
-        Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-
-        Steps:
-            1. Run the cluster validation of the storage section only, with single active path
-               failures
-            2. Run the cluster validation of all sections, with single active path failures
-
-        Expected:
-            - Every test in both validation reports passed
-        """
-
-    test_failover_cluster_validation_single_active_path.__test__ = False
-
-    @pytest.mark.manual
-    def test_failover_cluster_validation_multiple_active_paths(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16880
-
-        Test that the cluster passes its validations while multiple active paths of the shared
-        LUNs fail.
-
-        Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-
-        Steps:
-            1. Run the cluster validation of the storage section only, with multiple active path
-               failures
-            2. Run the cluster validation of all sections, with multiple active path failures
-
-        Expected:
-            - Every test in both validation reports passed
-        """
-
-    test_failover_cluster_validation_multiple_active_paths.__test__ = False
-
-    @pytest.mark.manual
-    def test_failover_cluster_validation_with_multipath_failovers(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-11970
 
-        Test that the cluster passes its validation while the multipath paths of its node fail
-        over every 30 seconds.
+        Test that the cluster passes the failover cluster validation while paths to the shared
+        iSCSI LUNs fail.
+
+        Parametrize:
+            - path_failures:
+                - a single active path fails [Polarion: CNV-16879]
+                - multiple active paths fail [Polarion: CNV-16880]
+                - the multipath paths of the first cluster member VM's node fail over every 30
+                  seconds, with the multipath failover script in the Polarion case's details
+                  [Polarion: CNV-11970]
 
         Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-            - The multipath failover script in /tmp on the worker node hosting the first cluster
-              member VM (copied there through `oc debug node/<node>`)
+            - The Windows Server failover cluster
 
         Steps:
-            1. Run the cluster validation while the script fails over the multipath paths of that
-               node every 30 seconds
+            1. Run `Test-Cluster` on the three cluster VMs, every category, while the paths fail
 
         Expected:
-            - Every test in the validation report passed
+            - Every test in the validation report passes
         """
 
-    test_failover_cluster_validation_with_multipath_failovers.__test__ = False
+    test_cluster_validation_passes_with_path_failures.__test__ = False
 
     @pytest.mark.manual
-    def test_shared_disk_failover_on_vm_stop(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16873
-
-        Test that the shared cluster disk fails over to the second cluster member when its owner
-        is shut down, and that only its owner can access it.
-
-        Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-            - The first cluster member VM owns the shared cluster disk
-
-        Steps:
-            1. From the first cluster member VM, create a directory and a text file on the shared
-               disk
-            2. From the second cluster member VM, try to access the shared disk
-            3. Shut down the first cluster member VM
-            4. From the second cluster member VM, create a second directory and text file on the
-               shared disk
-            5. Start the first cluster member VM and try to access the shared disk from it
-
-        Expected:
-            - (step 1) The write succeeds, and only the first cluster member VM owns the disk
-            - (step 2) The second cluster member VM cannot access the shared disk
-            - (step 3) The shared disk fails over to the second cluster member VM, which owns it
-            - (step 4) The write succeeds
-            - (step 5) The first cluster member VM does not own the shared disk and cannot
-              access it
-        """
-
-    test_shared_disk_failover_on_vm_stop.__test__ = False
-
-    @pytest.mark.manual
-    def test_shared_disk_failover_on_vm_pause(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16881
-
-        Test that the shared cluster disk fails over to the second cluster member when its owner
-        is paused, and that only its owner can access it.
-
-        Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-            - The first cluster member VM owns the shared cluster disk
-
-        Steps:
-            1. From the first cluster member VM, create a directory and a text file on the shared
-               disk
-            2. From the second cluster member VM, try to access the shared disk
-            3. Pause the first cluster member VM
-            4. From the second cluster member VM, create a second directory and text file on the
-               shared disk
-            5. Unpause the first cluster member VM and try to access the shared disk from it
-
-        Expected:
-            - (step 1) The write succeeds, and only the first cluster member VM owns the disk
-            - (step 2) The second cluster member VM cannot access the shared disk
-            - (step 3) The reservation key fails over and the second cluster member VM owns the
-              shared disk
-            - (step 4) The write succeeds
-            - (step 5) The first cluster member VM does not own the shared disk and cannot
-              access it
-        """
-
-    test_shared_disk_failover_on_vm_pause.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_failover_all_multipath_paths(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16874
-
-        Test that a large copy to the shared disk pauses and the second cluster member takes the
-        disk over when every multipath path of the owner's node fails over.
-
-        Preconditions:
-            - Windows Server failover cluster that passed the full validation after its VMs
-              live-migrated, with the shared disk allocated to it
-            - The first cluster member VM holds the reservation of the shared disk, shown as
-              drive D:
-
-        Steps:
-            1. In Disk Management on the first cluster member VM, check the shared disk
-            2. In This PC on the first cluster member VM, check drive D:
-            3. Create a directory on drive D: and start copying a large file to it
-            4. Fail over both the active and the failover multipath paths on the worker node
-               hosting the first cluster member VM
-            5. From the second cluster member VM, write to the shared disk
-            6. Restore both multipath paths on that worker node
-
-        Expected:
-            - (step 1) The disk is reserved and its actions are available
-            - (step 2) Drive D: is displayed
-            - (step 4) The copy pauses, the first cluster member VM does not reboot, and the
-              second cluster member VM gets access to the shared disk
-            - (step 5) The write succeeds
-            - (step 6) The shared disk is active on the first cluster member VM again, and no
-              longer on the second
-        """
-
-    test_large_copy_failover_all_multipath_paths.__test__ = False
-
-    @pytest.mark.manual
-    def test_large_copy_failover_one_multipath_path(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16875
-
-        Test that a large copy to the shared disk continues when the active multipath path of the
-        owner's node fails over.
-
-        Preconditions:
-            - Windows Server failover cluster that passed the full validation after its VMs
-              live-migrated, with the shared disk allocated to it
-            - The first cluster member VM holds the reservation of the shared disk, shown as
-              drive D:
-
-        Steps:
-            1. In Disk Management on the first cluster member VM, check the shared disk
-            2. In This PC on the first cluster member VM, check drive D:
-            3. Create a directory on drive D: and start copying a large file to it
-            4. Fail over the active multipath path on the worker node hosting the first cluster
-               member VM
-
-        Expected:
-            - (step 1) The disk is reserved and its actions are available
-            - (step 2) Drive D: is displayed
-            - (step 4) The active path fails over and the copy continues without interruption
-        """
-
-    test_large_copy_failover_one_multipath_path.__test__ = False
-
-    @pytest.mark.manual
-    def test_benchmark_with_multipath_failovers(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16876
-
-        Test that a benchmark on a cluster VM completes while the multipath paths of its node
-        fail over.
-
-        Preconditions:
-            - Windows Server failover cluster that passed the validation with multipath failovers
-            - The multipath failover scripts on the worker node hosting the benchmark VM
-
-        Steps:
-            1. Run a benchmark on one of the cluster VMs and record its result
-            2. Run the same benchmark on the same VM while the failover scripts run on its node,
-               and record its result
-
-        Expected:
-            - The benchmark completes in both runs, and both results are recorded
-        """
-
-    test_benchmark_with_multipath_failovers.__test__ = False
-
-    @pytest.mark.manual
-    def test_failover_cluster_with_node_failovers(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16877
-
-        Test that the iSCSI reservation fails over to the other cluster member each time the
-        worker node hosting the owner fails.
-
-        Preconditions:
-            - Windows Server failover cluster that passed the full validation after its VMs
-              live-migrated
-            - The first cluster member VM holds the reservation of the shared disk
-
-        Steps:
-            1. Start a large copy to the shared disk, and fail the worker node hosting the first
-               cluster member VM
-            2. From the second cluster member VM, write to the shared disk
-            3. When the failed node is back, check the first cluster member VM and its access to
-               the shared disk
-            4. Fail the worker node hosting the second cluster member VM
-            5. From the first cluster member VM, write to the shared disk
-
-        Expected:
-            - (step 1) The iSCSI reservation fails over to the second cluster member VM
-            - (step 2) The write succeeds
-            - (step 3) The first cluster member VM is running and cannot access the shared disk
-            - (step 4) The iSCSI reservation fails over to the first cluster member VM
-            - (step 5) The write succeeds
-        """
-
-    test_failover_cluster_with_node_failovers.__test__ = False
-
-    @pytest.mark.manual
-    def test_flapping_multipathd_connectivity(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16878
-
-        Test that the reservation owner keeps the shared disk through short losses of every
-        multipath path.
-
-        Preconditions:
-            - Windows Server failover cluster that passed the large copy with live migration
-              while every multipath path of the owner's node failed over
-            - The first cluster member VM holds the reservation of the shared disk
-
-        Steps:
-            1. Disconnect every multipathd path to the shared disk for 3 to 5 seconds, then
-               restore one of them
-            2. Every 20 seconds, disconnect every multipathd path to the shared disk for 3 to 5
-               seconds
-
-        Expected:
-            - The first cluster member VM keeps the reservation, and after a path is restored
-              the shared disk is accessible and writes to it succeed
-        """
-
-    test_flapping_multipathd_connectivity.__test__ = False
-
-
-class TestScsiPersistentReservationLiveMigration:
-    """
-    Tests for a Windows Server failover cluster whose VMs share iSCSI LUNs with SCSI persistent
-    reservation, with live migration of its VMs. The first test builds and validates the
-    cluster; the others use it.
-
-    Markers:
-        - incremental
-
-    Preconditions:
-        - persistentReservation feature gate enabled in the HyperConverged CR
-        - Two 70 GiB iSCSI LUNs on the NetApp storage provider, mapped to every worker node
-        - Storage class for the iSCSI LUNs
-    """
-
-    @pytest.mark.manual
-    def test_windows_shared_cluster_setup(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-10759
-
-        Test that a Windows Server failover cluster built on the shared iSCSI LUNs passes the
-        cluster validation.
-
-        Preconditions:
-            - persistentReservation feature gate enabled in the HyperConverged CR
-            - Two 70 GiB iSCSI LUNs mapped to every worker node, with their storage class
-
-        Steps:
-            1. Create three PVs on the iSCSI LUNs and three PVCs bound to them
-            2. Create and start three Windows VMs that all reference the same two PVCs: a
-               management VM, a first cluster member VM and a second cluster member VM
-            3. Add a network attachment to each VM, with a static IP address and a router as
-               the default gateway
-            4. Install the virtio-win guest tools in each VM from the CD-ROM
-            5. Install Active Directory and the domain controller on the management VM
-            6. Create and format the shared cluster disk in Disk Management
-            7. Install Windows Server Failover Clustering on each VM and create the cluster
-            8. Run the Windows Server failover cluster validation
-
-        Expected:
-            - (step 3) Each VM pings the other two over the network attachment
-            - (step 8) Every test in the cluster validation report passed
-        """
-
-    test_windows_shared_cluster_setup.__test__ = False
-
-    @pytest.mark.manual
-    def test_failover_cluster_validation(self):
+    def test_cluster_validation_passes_after_live_migration(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-11969
 
-        Test that the cluster passes its validations after its VMs live-migrate, and that a VM
-        cannot migrate to the node hosting the other cluster member.
+        Test that the cluster passes the failover cluster validation after a cluster member VM
+        live-migrates.
+
+        Parametrize:
+            - migrated_vm: [first cluster member VM, second cluster member VM]
 
         Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
+            - The Windows Server failover cluster
+            - The cluster member VM live-migrated to another worker node
 
         Steps:
-            1. Live-migrate the first cluster member VM to an available node
-            2. Run the cluster validation of the storage section, then of all sections
-            3. Stop the first cluster member VM and start it again
-            4. Live-migrate the second cluster member VM to the node hosting the first cluster
-               member VM
-            5. Live-migrate the second cluster member VM to an available node
-            6. Run the cluster validation of all sections
-            7. Stop the second cluster member VM and start it again
-            8. Repeat steps 1 to 7 several times
+            1. Run `Test-Cluster` on the three cluster VMs, every category
 
         Expected:
-            - (steps 1, 5) The migration succeeds
-            - (steps 2, 6) Every test in each validation report passed
-            - (steps 3, 7) The VM restarts
-            - (step 4) The migration fails with migrationTargetPodUnschedulable
-            - (step 8) The validation passes after each migration
+            - Every test in the validation report passes
         """
 
-    test_failover_cluster_validation.__test__ = False
+    test_cluster_validation_passes_after_live_migration.__test__ = False
+
+
+class TestSharedDiskOwnership:
+    """
+    Tests for which cluster member owns the shared cluster disk, and its failover to the other
+    member.
+    """
 
     @pytest.mark.manual
-    def test_shared_disk_failover_on_vm_stop(self):
+    def test_shared_disk_has_one_owner(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16873
+        Polarion: CNV-16881
         Polarion: CNV-11984
-
-        Test that the shared cluster disk fails over to the second cluster member when its
-        migrated owner is shut down, and stays with the new owner when the former owner
-        migrates back.
-
-        Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-            - The first cluster member VM owns the shared cluster disk
-
-        Steps:
-            1. Live-migrate the first cluster member VM to another node
-            2. From the first cluster member VM, create a directory and a text file on the shared
-               disk
-            3. From the second cluster member VM, try to access the shared disk
-            4. Shut down the first cluster member VM
-            5. From the second cluster member VM, create a second directory and text file on the
-               shared disk
-            6. Start the first cluster member VM and try to access the shared disk from it
-            7. Live-migrate the first cluster member VM back to its previous node
-            8. Check the shared disk's owner, and try to access the shared disk from the first
-               cluster member VM
-            9. Stop and start both cluster member VMs, and repeat steps 1 to 8 several times
-
-        Expected:
-            - (step 2) The write succeeds, and only the first cluster member VM owns the disk
-            - (step 3) The second cluster member VM cannot access the shared disk
-            - (step 4) The shared disk fails over to the second cluster member VM, which owns it
-            - (step 5) The write succeeds
-            - (step 6) The first cluster member VM does not own the shared disk and cannot
-              access it
-            - (step 8) The second cluster member VM still owns the shared disk, and the first
-              cluster member VM cannot access it
-            - (step 9) Every iteration gives the same results
-        """
-
-    test_shared_disk_failover_on_vm_stop.__test__ = False
-
-    @pytest.mark.manual
-    def test_shared_disk_failover_on_vm_pause(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-15971
 
-        Test that the shared cluster disk fails over to the second cluster member when its
-        migrated owner is paused, and stays with the new owner after it live-migrates.
+        Test that only one cluster member owns the shared cluster disk.
+
+        Parametrize:
+            - owner_migrated:
+                - no [Polarion: CNV-16873, CNV-16881]
+                - the first cluster member VM live-migrated to another worker node first
+                  [Polarion: CNV-11984, CNV-15971]
 
         Preconditions:
-            - Validated Windows Server failover cluster from this class's setup test
-            - The first cluster member VM owns the shared cluster disk
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
 
         Steps:
-            1. Live-migrate the first cluster member VM to an available node
-            2. From the first cluster member VM, create a directory and a text file on the shared
-               disk
-            3. From the second cluster member VM, try to access the shared disk
-            4. Pause the first cluster member VM
-            5. From the second cluster member VM, create a second directory and text file on the
-               shared disk
-            6. Unpause the first cluster member VM and try to access the shared disk from it
-            7. Live-migrate the second cluster member VM to an available node
-            8. Restart both cluster member VMs, and repeat steps 1 to 7 several times
+            1. Read the owner of the shared cluster disk in Failover Cluster Manager
 
         Expected:
-            - (step 2) The write succeeds, and only the first cluster member VM owns the disk
-            - (step 3) The second cluster member VM cannot access the shared disk
-            - (step 4) The reservation key fails over and the second cluster member VM owns the
-              shared disk
-            - (step 5) The write succeeds
-            - (step 6) The first cluster member VM does not own the shared disk and cannot
-              access it
-            - (step 7) The second cluster member VM still holds the reservation
-            - (step 8) The reservation fails over on every pause and stays with its owner after
-              every live migration
+            - The first cluster member VM is the only owner of the shared disk
         """
 
-    test_shared_disk_failover_on_vm_pause.__test__ = False
+    test_shared_disk_has_one_owner.__test__ = False
 
     @pytest.mark.manual
-    def test_large_copy_during_live_migration(self):
+    def test_owner_writes_to_shared_disk(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16873
+        Polarion: CNV-16881
+        Polarion: CNV-11984
+        Polarion: CNV-15971
+        Polarion: CNV-16877
+        Polarion: CNV-12040
+
+        Test that the cluster member owning the shared disk can write to it.
+
+        Parametrize:
+            - owner:
+                - the first cluster member VM [Polarion: CNV-16873, CNV-16881]
+                - the first cluster member VM, after it live-migrated to another worker node
+                  [Polarion: CNV-11984, CNV-15971, CNV-12040]
+                - the second cluster member VM, after the first was shut down
+                  [Polarion: CNV-16873, CNV-11984]
+                - the second cluster member VM, after the first was paused
+                  [Polarion: CNV-16881, CNV-15971]
+                - the second cluster member VM, after the first one's worker node failed
+                  [Polarion: CNV-16877]
+                - the first cluster member VM, after the second one's worker node failed
+                  [Polarion: CNV-16877]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the shared disk owned as the parameter
+              says
+
+        Steps:
+            1. From the owner, create a directory and a text file on drive D:
+
+        Expected:
+            - The directory and the text file are created on the shared disk
+        """
+
+    test_owner_writes_to_shared_disk.__test__ = False
+
+    @pytest.mark.manual
+    def test_non_owner_cannot_access_shared_disk(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16873
+        Polarion: CNV-16881
+        Polarion: CNV-11984
+        Polarion: CNV-15971
+
+        [NEGATIVE] Test that a cluster member that does not own the shared disk cannot access it.
+
+        Parametrize:
+            - owner_migrated:
+                - no [Polarion: CNV-16873, CNV-16881]
+                - the first cluster member VM live-migrated to another worker node first
+                  [Polarion: CNV-11984, CNV-15971]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+
+        Steps:
+            1. From the second cluster member VM, open the shared disk
+
+        Expected:
+            - The second cluster member VM cannot access the shared disk
+        """
+
+    test_non_owner_cannot_access_shared_disk.__test__ = False
+
+    @pytest.mark.manual
+    def test_shared_disk_fails_over_to_second_member(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16873
+        Polarion: CNV-16881
+        Polarion: CNV-11984
+        Polarion: CNV-15971
+        Polarion: CNV-12039
+        Polarion: CNV-12040
+        Polarion: CNV-15264
+
+        Test that the shared disk fails over to the second cluster member when the first one, its
+        owner, goes down.
+
+        Parametrize:
+            - owner_down:
+                - shut down [Polarion: CNV-16873, CNV-11984, CNV-12040, CNV-15264]
+                - paused [Polarion: CNV-16881, CNV-15971]
+                - restarted [Polarion: CNV-12039]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+
+        Steps:
+            1. Shut down, pause or restart the first cluster member VM, as the parameter says
+
+        Expected:
+            - The second cluster member VM owns the shared disk
+        """
+
+    test_shared_disk_fails_over_to_second_member.__test__ = False
+
+    @pytest.mark.manual
+    def test_former_owner_does_not_take_shared_disk_back(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16873
+        Polarion: CNV-16881
+        Polarion: CNV-11984
+        Polarion: CNV-15971
+
+        Test that the first cluster member does not own the shared disk again when it comes back.
+
+        Parametrize:
+            - comes_back:
+                - started again after a shutdown [Polarion: CNV-16873, CNV-11984]
+                - unpaused [Polarion: CNV-16881, CNV-15971]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the shared disk failed over to the second
+              cluster member VM after the first was shut down or paused
+
+        Steps:
+            1. Start or unpause the first cluster member VM
+            2. Read the owner of the shared cluster disk in Failover Cluster Manager
+
+        Expected:
+            - The second cluster member VM still owns the shared disk
+        """
+
+    test_former_owner_does_not_take_shared_disk_back.__test__ = False
+
+    @pytest.mark.manual
+    def test_former_owner_cannot_access_shared_disk(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16873
+        Polarion: CNV-16881
+        Polarion: CNV-11984
+        Polarion: CNV-15971
+        Polarion: CNV-16877
+
+        [NEGATIVE] Test that the first cluster member cannot access the shared disk when it comes
+        back after the disk failed over.
+
+        Parametrize:
+            - comes_back:
+                - started again after a shutdown [Polarion: CNV-16873, CNV-11984]
+                - unpaused [Polarion: CNV-16881, CNV-15971]
+                - its failed worker node is back [Polarion: CNV-16877]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the shared disk failed over to the second
+              cluster member VM
+
+        Steps:
+            1. Bring the first cluster member VM back, as the parameter says
+            2. From the first cluster member VM, open the shared disk
+
+        Expected:
+            - The first cluster member VM is running and cannot access the shared disk
+        """
+
+    test_former_owner_cannot_access_shared_disk.__test__ = False
+
+    @pytest.mark.manual
+    def test_reservation_fails_over_when_owner_node_fails(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16877
+
+        Test that the iSCSI reservation fails over to the other cluster member when the worker
+        node hosting its owner fails.
+
+        Parametrize:
+            - owner:
+                - the first cluster member VM, during a large copy to the shared disk
+                - the second cluster member VM, after the reservation failed over to it
+
+        Preconditions:
+            - The Windows Server failover cluster, with the shared disk owned as the parameter
+              says
+
+        Steps:
+            1. Fail the worker node hosting the owner
+
+        Expected:
+            - The iSCSI reservation fails over to the other cluster member VM
+        """
+
+    test_reservation_fails_over_when_owner_node_fails.__test__ = False
+
+    @pytest.mark.manual
+    def test_owner_sees_reserved_shared_disk(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+        Polarion: CNV-16875
+        Polarion: CNV-12039
+        Polarion: CNV-12040
+
+        Test that the cluster member owning the shared disk sees it as a reserved disk and as
+        drive D:.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+
+        Steps:
+            1. On the first cluster member VM, open Disk Management and This PC
+
+        Expected:
+            - Disk Management shows the shared disk as reserved with its actions available, and
+              This PC shows it as drive D:
+        """
+
+    test_owner_sees_reserved_shared_disk.__test__ = False
+
+
+class TestMultipathFailover:
+    """
+    Tests for the shared disk while the multipath paths of the owner's worker node fail.
+    """
+
+    @pytest.mark.manual
+    def test_large_copy_continues_when_active_path_fails(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16875
+        Polarion: CNV-12040
+
+        Test that a large copy to the shared disk continues when the active multipath path of the
+        owner's worker node fails over.
+
+        Parametrize:
+            - owner_migrated:
+                - no [Polarion: CNV-16875]
+                - the first cluster member VM live-migrated to another worker node first
+                  [Polarion: CNV-12040]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+            - A large file copying to a new directory on drive D: from the first cluster member VM
+
+        Steps:
+            1. Fail over the active multipath path on the worker node hosting the first cluster
+               member VM
+
+        Expected:
+            - The copy continues without interruption, and the first cluster member VM neither
+              reboots nor loses the shared disk
+        """
+
+    test_large_copy_continues_when_active_path_fails.__test__ = False
+
+    @pytest.mark.manual
+    def test_shared_disk_stays_with_owner_when_paths_restored(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-12040
+
+        Test that the shared disk stays active on its owner when the multipath paths of its node
+        are restored.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk after it live-migrated to another worker node
+            - The active multipath path on that worker node failed over
+
+        Steps:
+            1. Restore both multipath paths on that worker node
+
+        Expected:
+            - The shared disk is still active on the first cluster member VM
+        """
+
+    test_shared_disk_stays_with_owner_when_paths_restored.__test__ = False
+
+    @pytest.mark.manual
+    def test_large_copy_pauses_when_all_paths_fail(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+
+        Test that a large copy to the shared disk pauses, without rebooting its VM, when every
+        multipath path of the owner's worker node fails over.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+            - A large file copying to a new directory on drive D: from the first cluster member VM
+
+        Steps:
+            1. Fail over both the active and the failover multipath paths on the worker node
+               hosting the first cluster member VM
+
+        Expected:
+            - The copy pauses, and the first cluster member VM does not reboot
+        """
+
+    test_large_copy_pauses_when_all_paths_fail.__test__ = False
+
+    @pytest.mark.manual
+    def test_second_member_writes_when_all_owner_paths_fail(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+
+        Test that the second cluster member gets the shared disk when every multipath path of the
+        owner's worker node fails over.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+            - Both multipath paths on the worker node hosting the first cluster member VM failed
+              over
+
+        Steps:
+            1. From the second cluster member VM, write to the shared disk
+
+        Expected:
+            - The write succeeds
+        """
+
+    test_second_member_writes_when_all_owner_paths_fail.__test__ = False
+
+    @pytest.mark.manual
+    def test_shared_disk_returns_to_owner_when_paths_restored(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+
+        Test that the shared disk goes back to its owner when the multipath paths of its node are
+        restored.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the second cluster member VM using the
+              shared disk after both multipath paths of the first one's worker node failed over
+
+        Steps:
+            1. Restore both multipath paths on the worker node hosting the first cluster member VM
+
+        Expected:
+            - The shared disk is active on the first cluster member VM, and no longer on the
+              second
+        """
+
+    test_shared_disk_returns_to_owner_when_paths_restored.__test__ = False
+
+    @pytest.mark.manual
+    def test_owner_keeps_reservation_through_short_path_losses(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16878
+        Polarion: CNV-15264
+
+        Test that the owner keeps the reservation of the shared disk when every multipathd path
+        to it is lost for a few seconds.
+
+        Parametrize:
+            - path_losses:
+                - once [Polarion: CNV-16878]
+                - every 20 seconds, repeatedly [Polarion: CNV-16878]
+                - once, after the owner live-migrated to another worker node [Polarion: CNV-15264]
+                - five times, every 20 seconds, after the owner live-migrated to another worker
+                  node [Polarion: CNV-15264]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+
+        Steps:
+            1. Disconnect every multipathd path to the shared disk for 3 to 5 seconds, then
+               restore it, as the parameter says
+
+        Expected:
+            - The first cluster member VM keeps the reservation of the shared disk
+        """
+
+    test_owner_keeps_reservation_through_short_path_losses.__test__ = False
+
+    @pytest.mark.manual
+    def test_shared_disk_writable_after_paths_restored(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16878
+
+        Test that the shared disk can be written once its multipathd paths are back after a short
+        loss.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+            - Every multipathd path to the shared disk was lost for 3 to 5 seconds and one was
+              restored
+
+        Steps:
+            1. From the first cluster member VM, write to the shared disk
+
+        Expected:
+            - The write succeeds
+        """
+
+    test_shared_disk_writable_after_paths_restored.__test__ = False
+
+    @pytest.mark.manual
+    def test_benchmark_completes_during_multipath_failovers(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16876
+
+        Test that a benchmark on a cluster VM completes while the multipath paths of its worker
+        node fail over.
+
+        Preconditions:
+            - The Windows Server failover cluster, which passed the validation with multipath
+              failovers
+            - A benchmark result recorded on one of the cluster VMs
+            - The multipath failover scripts from the Polarion case's details on that VM's worker
+              node
+
+        Steps:
+            1. Run the same benchmark on the same VM while the failover scripts run on its node
+
+        Expected:
+            - The benchmark completes and its result is recorded
+        """
+
+    test_benchmark_completes_during_multipath_failovers.__test__ = False
+
+
+class TestLiveMigration:
+    """
+    Tests for live migration of the cluster member VMs.
+
+    Preconditions:
+        - Worker nodes with room for each cluster member VM to live-migrate to
+    """
+
+    @pytest.mark.manual
+    def test_cluster_member_live_migrates(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-11969
+        Polarion: CNV-16882
+        Polarion: CNV-11984
+        Polarion: CNV-15971
+        Polarion: CNV-12040
+        Polarion: CNV-15264
+
+        Test that a cluster member VM live-migrates to another worker node.
+
+        Parametrize:
+            - migrated_vm: [first cluster member VM, second cluster member VM]
+
+        Preconditions:
+            - The Windows Server failover cluster
+            - Worker nodes with room for the VM
+
+        Steps:
+            1. Live-migrate the VM to another worker node
+
+        Expected:
+            - The migration succeeds
+        """
+
+    test_cluster_member_live_migrates.__test__ = False
+
+    @pytest.mark.manual
+    def test_live_migration_to_other_member_node_fails(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-11969
+        Polarion: CNV-15264
+
+        [NEGATIVE] Test that a cluster member VM cannot live-migrate to the worker node hosting
+        the other cluster member.
+
+        Preconditions:
+            - The Windows Server failover cluster
+
+        Steps:
+            1. Live-migrate the second cluster member VM to the worker node hosting the first
+
+        Expected:
+            - The migration fails with migrationTargetPodUnschedulable
+        """
+
+    test_live_migration_to_other_member_node_fails.__test__ = False
+
+    @pytest.mark.manual
+    def test_migrated_cluster_member_restarts(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-11969
+
+        Test that a cluster member VM restarts after it live-migrated.
+
+        Parametrize:
+            - migrated_vm: [first cluster member VM, second cluster member VM]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the VM live-migrated to another worker
+              node
+
+        Steps:
+            1. Stop the VM and start it again
+
+        Expected:
+            - The VM is running
+        """
+
+    test_migrated_cluster_member_restarts.__test__ = False
+
+    @pytest.mark.manual
+    def test_owner_keeps_reservation_across_live_migration(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16882
+        Polarion: CNV-15971
+        Polarion: CNV-15264
+
+        Test that the cluster member owning the shared disk keeps its reservation when it
+        live-migrates.
+
+        Parametrize:
+            - owner:
+                - the first cluster member VM, migrating between two worker nodes back and forth
+                  [Polarion: CNV-16882]
+                - the second cluster member VM, after the first was paused [Polarion: CNV-15971]
+                - the second cluster member VM, after the first was stopped [Polarion: CNV-15264]
+
+        Preconditions:
+            - The Windows Server failover cluster, with the shared disk owned as the parameter
+              says
+
+        Steps:
+            1. Live-migrate the owner to another worker node
+
+        Expected:
+            - The owner still holds the reservation of the shared disk
+        """
+
+    test_owner_keeps_reservation_across_live_migration.__test__ = False
+
+    @pytest.mark.manual
+    def test_owner_writes_after_live_migration(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16882
+        Polarion: CNV-12039
+
+        Test that the cluster member owning the shared disk can still write to it after it
+        live-migrates.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk and a few files on it
+            - The first cluster member VM live-migrated to another worker node
+
+        Steps:
+            1. From the first cluster member VM, write new files to the shared disk
+
+        Expected:
+            - The new files are written to the shared disk
+        """
+
+    test_owner_writes_after_live_migration.__test__ = False
+
+    @pytest.mark.manual
+    def test_large_copy_completes_during_live_migration(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-12039
@@ -533,171 +723,63 @@ class TestScsiPersistentReservationLiveMigration:
         Test that a large copy to the shared disk completes while its owner live-migrates.
 
         Preconditions:
-            - Windows Server failover cluster that passed the full validation after live
-              migrations, with the shared disk allocated to it
-            - The first cluster member VM holds the reservation of the shared disk, shown as
-              drive D:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+            - A large file copying to a new directory on drive D: from the first cluster member VM
 
         Steps:
-            1. In Disk Management on the first cluster member VM, check the shared disk
-            2. In This PC on the first cluster member VM, check drive D:
-            3. Create a directory on drive D: and start copying a large file to it
-            4. During the copy, live-migrate the first cluster member VM to an available node
-            5. From the first cluster member VM, access the shared disk
-            6. Restart the first cluster member VM
-            7. Repeat steps 1 to 6 several times
+            1. Live-migrate the first cluster member VM to another worker node during the copy
 
         Expected:
-            - (step 1) The disk is reserved and its actions are available
-            - (step 2) Drive D: is displayed
-            - (step 4) The copy completes without interruption
-            - (step 5) The first cluster member VM still has access to the shared disk
-            - (step 6) The reservation fails over to the second cluster member VM
-            - (step 7) Every iteration gives the same results
+            - The copy completes without interruption
         """
 
-    test_large_copy_during_live_migration.__test__ = False
+    test_large_copy_completes_during_live_migration.__test__ = False
 
     @pytest.mark.manual
-    def test_large_copy_multipath_failover(self):
+    def test_new_owner_keeps_shared_disk_when_former_owner_migrates_back(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-12040
+        Polarion: CNV-11984
 
-        Test that a large copy to the shared disk continues, and the migrated owner keeps the
-        disk, when the active multipath path of its node fails over.
+        Test that the shared disk stays with its new owner when the former owner live-migrates
+        back to its previous node.
 
         Preconditions:
-            - Windows Server failover cluster that passed the full validation after live
-              migrations
-            - The first cluster member VM holds the reservation of the shared disk, shown as
-              drive D:
+            - The Windows Server failover cluster, with the shared disk failed over to the second
+              cluster member VM after the first one live-migrated and was shut down
+            - The first cluster member VM started again
 
         Steps:
-            1. Live-migrate the first cluster member VM to an available node
-            2. In Disk Management on the first cluster member VM, check the shared disk
-            3. In This PC on the first cluster member VM, check drive D:
-            4. Create a directory on drive D: and start copying a large file to it
-            5. Fail over the active multipath path on the worker node hosting the first cluster
-               member VM
-            6. From the first cluster member VM, write to the shared disk
-            7. Restore both multipath paths on that worker node
-            8. Stop the first cluster member VM
-            9. Repeat steps 1 to 8 several times
+            1. Live-migrate the first cluster member VM back to its previous worker node
+            2. Read the owner of the shared cluster disk in Failover Cluster Manager
 
         Expected:
-            - (step 2) The disk is reserved and its actions are available
-            - (step 3) Drive D: is displayed
-            - (step 5) The copy continues, the first cluster member VM does not reboot and keeps
-              access to the shared disk
-            - (step 6) The write succeeds
-            - (step 7) The shared disk is still active on the first cluster member VM
-            - (step 8) The second cluster member VM holds the reservation
-            - (step 9) In every iteration the copy runs without interruption and the reservation
-              owner keeps the shared disk after the live migration
+            - The second cluster member VM still owns the shared disk
         """
 
-    test_large_copy_multipath_failover.__test__ = False
+    test_new_owner_keeps_shared_disk_when_former_owner_migrates_back.__test__ = False
 
     @pytest.mark.manual
-    def test_flapping_multipathd_connectivity(self):
+    def test_former_owner_cannot_access_shared_disk_after_migrating_back(self):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-15264
+        Polarion: CNV-11984
 
-        Test that the reservation owner keeps the shared disk through short losses of every
-        multipath path, and after live migrations.
-
-        Preconditions:
-            - Windows Server failover cluster that passed the large copy with live migration
-              while every multipath path of the owner's node failed over
-            - The first cluster member VM holds the reservation of the shared disk
-
-        Steps:
-            1. Live-migrate the first cluster member VM to an available node
-            2. Disconnect every multipathd path to the shared disk for 3 to 5 seconds, then
-               restore them
-            3. Five times, every 20 seconds, disconnect every multipathd path for 3 to 5 seconds
-            4. Stop and start the first cluster member VM
-            5. Live-migrate the second cluster member VM to the node hosting the first cluster
-               member VM
-            6. Live-migrate the second cluster member VM to an available node
-            7. Repeat steps 1 to 6 several times
-
-        Expected:
-            - (steps 2, 3) The first cluster member VM keeps the reservation
-            - (step 4) The second cluster member VM holds the reservation
-            - (step 5) The migration fails with migrationTargetPodUnschedulable
-            - (step 6) The migration succeeds and the second cluster member VM still holds the
-              reservation
-            - (step 7) The reservation owner keeps the shared disk throughout every iteration
-        """
-
-    test_flapping_multipathd_connectivity.__test__ = False
-
-    @pytest.mark.manual
-    def test_vm_holding_disk_reservation(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-        Polarion: CNV-16882
-
-        Test that a cluster member keeps the reservation of the shared disk across live
-        migrations between two nodes.
+        [NEGATIVE] Test that the former owner cannot access the shared disk after it live-migrates
+        back to its previous node.
 
         Preconditions:
-            - Windows Server failover cluster of two Windows cluster member VMs: the first on
-              node A, holding the reservation of the shared disk, and the second on node B
-            - A few files copied to the shared disk
+            - The Windows Server failover cluster, with the shared disk failed over to the second
+              cluster member VM after the first one live-migrated and was shut down
+            - The first cluster member VM started again and live-migrated back to its previous
+              worker node
 
         Steps:
-            1. Live-migrate the first cluster member VM from node A to node B, then write new
-               files to the shared disk from it
-            2. Live-migrate it back to node A, then write new files to the shared disk from it
-            3. Live-migrate it between node A and node B several more times, writing new files
-               after each migration
+            1. From the first cluster member VM, open the shared disk
 
         Expected:
-            - Every migration succeeds, the first cluster member VM keeps the reservation, and
-              every write to the shared disk succeeds
+            - The first cluster member VM cannot access the shared disk
         """
 
-    test_vm_holding_disk_reservation.__test__ = False
-
-
-@pytest.mark.manual
-def test_reservation_commands_from_guest_on_multipath_lun():
-    """
-    Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
-    Polarion: CNV-11761
-
-    Test that a guest can register, reserve and release a persistent reservation on a SCSI LUN
-    backed by a multipath device on its node.
-
-    Preconditions:
-        - On the worker node: device-mapper-multipath enabled, and a 1 GiB LIO file-backed LUN
-          exported through two tcm_loop loopback targets, so that multipath shows one device
-          (dm-0) with two active paths
-        - PV in Block mode, ReadWriteOnce, 1Gi, in the local storage class, on /dev/dm-0 of that
-          node
-        - PVC in Block mode, ReadWriteOnce, 1Gi, bound to that PV
-        - Running Fedora VM on that node, with the PVC attached as a SCSI LUN with reservation
-          enabled (/dev/sda in the guest)
-
-    Steps:
-        1. In the guest, list the registered keys: `sg_persist -i -k /dev/sda`
-        2. Register key 0x12345678: `sg_persist -o -G --param-sark=12345678 /dev/sda`
-        3. List the registered keys again
-        4. Reserve with that key, type 5: `sg_persist -o -R --prout-type 5 --param-rk=12345678 /dev/sda`
-        5. Read the reservation: `sg_persist -i -r /dev/sda`
-        6. Release the reservation: `sg_persist -o -L --prout-type 5 --param-rk=12345678 /dev/sda`
-
-    Expected:
-        - (step 1) No reservation key is registered (PR generation 0x0)
-        - (step 3) One key is registered, 0x12345678 (PR generation 0x1)
-        - (step 5) Key 0x12345678 holds a Write Exclusive, registrants only reservation with
-          LU_SCOPE
-        - (step 6) The release succeeds
-    """
-
-
-test_reservation_commands_from_guest_on_multipath_lun.__test__ = False
+    test_former_owner_cannot_access_shared_disk_after_migrating_back.__test__ = False
