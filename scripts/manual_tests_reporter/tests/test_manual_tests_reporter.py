@@ -16,6 +16,7 @@ from yaml import YAMLError
 from scripts.manual_tests_reporter.cluster_info import ClusterAttributes
 from scripts.manual_tests_reporter.manual_tests_reporter import (
     _display_test_detail,
+    _load_cluster_tags,
     _prepare_junit_output_path,
     _run_interactive_mode,
     _write_junit_with_retry,
@@ -29,6 +30,32 @@ from scripts.manual_tests_reporter.tests.utils import (
 )
 
 REPORTER_MODULE = "scripts.manual_tests_reporter.manual_tests_reporter"
+
+
+class TestLoadClusterTags:
+    @pytest.mark.parametrize("include_hco_bundle_version", [True, False])
+    def test_forwards_include_hco_bundle_version_to_cluster_info(
+        self,
+        include_hco_bundle_version: bool,
+    ) -> None:
+        """Verify _load_cluster_tags forwards include_hco_bundle_version to get_cluster_attributes."""
+        cluster_attrs = ClusterAttributes(
+            cnv_version="4.20.2",
+            hco_bundle_version="v4.20.2.rhel9-72" if include_hco_bundle_version else None,
+        )
+        with patch(
+            target="scripts.manual_tests_reporter.cluster_info.get_cluster_attributes",
+            return_value=cluster_attrs,
+        ) as get_attrs_mock:
+            tags = _load_cluster_tags(include_hco_bundle_version=include_hco_bundle_version)
+
+        get_attrs_mock.assert_called_once_with(include_hco_bundle_version=include_hco_bundle_version)
+        expected_tags = (
+            {"cnv_version": "4.20.2", "hco_bundle_version": "v4.20.2.rhel9-72"}
+            if include_hco_bundle_version
+            else {"cnv_version": "4.20.2"}
+        )
+        assert tags == expected_tags, f"Expected tags {expected_tags!r}, got {tags!r}"
 
 
 class TestPrepareJunitOutputPath:
@@ -225,7 +252,7 @@ class TestRunInteractiveMode:
 
         with (
             patch(target=f"{REPORTER_MODULE}.click.prompt", side_effect=prompt_responses),
-            patch(target=f"{REPORTER_MODULE}.time.monotonic", side_effect=monotonic_values),
+            patch(target=f"{REPORTER_MODULE}.monotonic", side_effect=monotonic_values),
         ):
             results = _run_interactive_mode(tests=tests, arch="amd64")
 
@@ -285,7 +312,7 @@ class TestMainCli:
         output_path = tmp_path / "out" / "report.xml"
         runner = CliRunner()
 
-        with patch(target=f"{REPORTER_MODULE}.time.monotonic", side_effect=[100.0, 112.346, 200.0, 242.5]):
+        with patch(target=f"{REPORTER_MODULE}.monotonic", side_effect=[100.0, 112.346, 200.0, 242.5]):
             result = runner.invoke(
                 cli=main,
                 args=["--tests-dir", str(tests_dir), output_flag, str(output_path)],
@@ -510,6 +537,69 @@ class TestMainCli:
         )
         assert props["dd_tags[job_display_name]"] == expected_job_name, (
             f"Expected job_display_name={expected_job_name!r}, got {props!r}"
+        )
+
+    @pytest.mark.parametrize(
+        ("cli_bundle_arg", "cluster_tags", "expected_include_bundle", "expected_bundle_tag"),
+        [
+            pytest.param(
+                None,
+                {"cnv_version": "4.20.2", "hco_bundle_version": "v4.19.1.rhel9-10"},
+                True,
+                "v4.19.1.rhel9-10",
+                id="omitted-queries-cluster",
+            ),
+            pytest.param(
+                "v4.20.2.rhel9-72",
+                {"cnv_version": "4.20.2"},
+                False,
+                "v4.20.2.rhel9-72",
+                id="explicit-skips-cluster-lookup",
+            ),
+            pytest.param(
+                "   ",
+                {"cnv_version": "4.20.2", "hco_bundle_version": "v4.19.1.rhel9-10"},
+                True,
+                "v4.19.1.rhel9-10",
+                id="whitespace-still-queries-cluster",
+            ),
+        ],
+    )
+    def test_from_cluster_hco_bundle_version_lookup_control(
+        self,
+        tmp_path: Path,
+        cli_bundle_arg: str | None,
+        cluster_tags: dict[str, str],
+        expected_include_bundle: bool,
+        expected_bundle_tag: str,
+    ) -> None:
+        """Verify --hco-bundle-version controls whether --from-cluster queries HCO bundle via pod-exec."""
+        tests_dir = write_manual_tests_dir(tmp_path=tmp_path, test_count=1)
+        output_path = tmp_path / "bundle_control.xml"
+        runner = CliRunner()
+        args = [
+            "--tests-dir",
+            str(tests_dir),
+            "--output",
+            str(output_path),
+            "--from-cluster",
+        ]
+        if cli_bundle_arg is not None:
+            args.extend(["--hco-bundle-version", cli_bundle_arg])
+
+        with patch(
+            target=f"{REPORTER_MODULE}._load_cluster_tags",
+            return_value=cluster_tags,
+        ) as load_tags_mock:
+            result = runner.invoke(cli=main, args=args, input="\np\n")
+
+        assert result.exit_code == 0, f"Expected exit code 0, got {result.exit_code}:\n{result.output}"
+        load_tags_mock.assert_called_once_with(include_hco_bundle_version=expected_include_bundle)
+        suite = ElementTree.parse(source=output_path).getroot().find("testsuite")
+        assert suite is not None, "Expected <testsuite> element"
+        props = read_element_properties(parent=suite)
+        assert props["dd_tags[hco_bundle_version]"] == expected_bundle_tag, (
+            f"Expected dd_tags[hco_bundle_version]={expected_bundle_tag!r}, got {props!r}"
         )
 
     @pytest.mark.parametrize(

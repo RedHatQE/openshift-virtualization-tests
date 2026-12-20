@@ -12,9 +12,9 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-import time
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 
 import click
 from kubernetes.client.exceptions import ApiException
@@ -75,12 +75,16 @@ _DEFECT_TYPES: dict[str, str] = {str(index): label for index, label in enumerate
 _DEFAULT_DEFECT_CHOICE = str(DEFECT_LABELS.index("To Investigate") + 1)
 
 
-def _load_cluster_tags() -> dict[str, str]:
+def _load_cluster_tags(include_hco_bundle_version: bool = True) -> dict[str, str]:
     """Lazily load cluster_info and query optional suite-level cluster tags.
 
     The ``cluster_info`` module transitively pulls the ``utilities.*`` chain,
     which resolves cluster architecture at import time. Loading it dynamically
     keeps non-``--from-cluster`` runs completely offline.
+
+    Args:
+        include_hco_bundle_version: Whether to resolve ``hco_bundle_version``
+            from the cluster via InstallPlan and ``machine-config-daemon``.
 
     Returns:
         Dictionary of suite-level cluster tags derived from the cluster.
@@ -102,7 +106,7 @@ def _load_cluster_tags() -> dict[str, str]:
             f"--from-cluster requires cluster access, but the cluster modules failed to load: {exc}\n"
             "Provide a kubeconfig."
         ) from exc
-    raw_cluster = cluster_info.get_cluster_attributes()
+    raw_cluster = cluster_info.get_cluster_attributes(include_hco_bundle_version=include_hco_bundle_version)
     return cluster_info.cluster_attributes_to_tags(cluster_attrs=raw_cluster)
 
 
@@ -275,7 +279,7 @@ def _run_interactive_mode(tests: list[ManualTestDetail], arch: str | None = None
                 arch=arch,
             )
             _display_test_detail(test=test, index=index, total=total)
-            start_time = time.monotonic()
+            start_time = monotonic()
 
             while True:
                 choice = (
@@ -289,7 +293,7 @@ def _run_interactive_mode(tests: list[ManualTestDetail], arch: str | None = None
                 )
 
                 if choice == "p":
-                    duration_seconds = round(number=max(0.0, time.monotonic() - start_time), ndigits=2)
+                    duration_seconds = round(number=max(0.0, monotonic() - start_time), ndigits=2)
                     results.append(
                         ManualTestResult(
                             test=test.node_id,
@@ -316,7 +320,7 @@ def _run_interactive_mode(tests: list[ManualTestDetail], arch: str | None = None
                         click.echo(message=f"Invalid choice '{defect_choice}'. Use 1-{len(_DEFECT_TYPES)}.")
                     issue_type_label = _DEFECT_TYPES[defect_choice]
                     comment = click.prompt(text="Comment (optional)", default="", show_default=False)
-                    duration_seconds = round(number=max(0.0, time.monotonic() - start_time), ndigits=2)
+                    duration_seconds = round(number=max(0.0, monotonic() - start_time), ndigits=2)
                     results.append(
                         ManualTestResult(
                             test=test.node_id,
@@ -330,7 +334,7 @@ def _run_interactive_mode(tests: list[ManualTestDetail], arch: str | None = None
                     )
                     break
                 elif choice == "s":
-                    duration_seconds = round(number=max(0.0, time.monotonic() - start_time), ndigits=2)
+                    duration_seconds = round(number=max(0.0, monotonic() - start_time), ndigits=2)
                     results.append(
                         ManualTestResult(
                             test=test.node_id,
@@ -556,8 +560,9 @@ def main(
             )
 
     raw_suite_tags: dict[str, str] = {}
+    hco_bundle_override = hco_bundle_version.strip() if hco_bundle_version is not None else ""
     if from_cluster:
-        cluster_tags = _load_cluster_tags()
+        cluster_tags = _load_cluster_tags(include_hco_bundle_version=not hco_bundle_override)
         raw_suite_tags.update(cluster_tags)
         click.echo(message=f"Loaded {len(cluster_tags)} cluster tags from connected cluster.")
 
@@ -585,7 +590,6 @@ def main(
 
     cnv_version_override = cnv_version.strip() if cnv_version is not None else ""
     cnv_xy_override = cnv_xy_version.strip() if cnv_xy_version is not None else ""
-    hco_bundle_override = hco_bundle_version.strip() if hco_bundle_version is not None else ""
     if cnv_version_override and not cnv_xy_override:
         derived_xy = derive_cnv_xy_version(cnv_version=cnv_version_override)
         if derived_xy is not None:

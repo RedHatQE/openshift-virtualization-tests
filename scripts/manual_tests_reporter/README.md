@@ -65,7 +65,7 @@ uv run python -m scripts.manual_tests_reporter.manual_tests_reporter \
 | `--from-cluster` | Auto-fill the 13 cluster-derived suite tags listed below from the connected cluster. Requires a kubeconfig; other modes work without one. |
 | `--cnv-version` | Override the full `cnv_version` suite tag (e.g. `4.20.2`); also derives `cnv_xy_version` when `--cnv-xy-version` is not given. |
 | `--cnv-xy-version` | Override the `cnv_xy_version` suite tag (e.g. `4.20`). |
-| `--hco-bundle-version` | Override the `hco_bundle_version` suite tag (e.g. `v5.1.0.rhel9-72`); also derives `cnv_xy_version` when it is not set otherwise. |
+| `--hco-bundle-version` | Override the `hco_bundle_version` suite tag (e.g. `v5.1.0.rhel9-72`); also derives `cnv_xy_version` when it is not set otherwise. With `--from-cluster`, passing this flag skips the cluster-side InstallPlan/`machine-config-daemon` pod-exec lookup for this tag. |
 | `--ocp-version` | Override the `ocp_version` suite tag (e.g. `4.20.5`). |
 | `--cnv-channel` | Override the `cnv_channel` suite tag (e.g. `stable`, `candidate`, `nightly`). |
 | `--iib-image` | Override the `iib_image` suite tag (the IIB catalog image). |

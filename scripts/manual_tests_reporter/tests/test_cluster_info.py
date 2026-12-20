@@ -15,6 +15,7 @@ from websocket import WebSocketException
 from yaml import YAMLError
 
 from scripts.manual_tests_reporter.cluster_info import (
+    _POD_EXEC_TIMEOUT_SECONDS,
     ClusterAttributes,
     _derive_ip_stack,
     _extract_domain_from_api_url,
@@ -376,6 +377,13 @@ class TestGetHcoBundleVersion:
             )
 
         assert actual == expected, f"Expected bundle version {expected!r}, got {actual!r}"
+        if expected is not None:
+            daemon_pod = next(pod for pod in pods if pod.instance.status.phase == "Running")
+            daemon_pod.execute.assert_called_once()
+            assert daemon_pod.execute.call_args.kwargs["timeout"] == _POD_EXEC_TIMEOUT_SECONDS == 30, (
+                f"Expected pod execute timeout={_POD_EXEC_TIMEOUT_SECONDS} (30), "
+                f"got {daemon_pod.execute.call_args.kwargs!r}"
+            )
 
     @pytest.mark.parametrize(
         ("install_plan_exc", "exec_exc"),
@@ -503,6 +511,49 @@ class TestGetClusterAttributes:
             ip_stack="dual",
             arch="amd64",
         ), f"Unexpected cluster attributes: {attrs!r}"
+
+    def test_skips_hco_bundle_version_lookup_when_disabled(self) -> None:
+        """Verify include_hco_bundle_version=False skips InstallPlan/Pod queries while keeping other attributes."""
+        hco_mock = MagicMock()
+        hco_mock.exists = True
+        hco_mock.instance.status.versions = [SimpleNamespace(version="4.20.2")]
+
+        subscription = make_subscription(
+            name="kubevirt-hyperconverged",
+            channel="stable",
+            source="iib-catalog",
+            source_namespace="openshift-marketplace",
+            installed_csv="kubevirt-hyperconverged-operator.v4.20.2",
+        )
+
+        catalog_source_mock = MagicMock()
+        catalog_source_mock.exists = True
+        catalog_source_mock.instance.spec.image = "registry-proxy.engineering.redhat.com/rh-osbs/iib:123456"
+
+        with (
+            patch(target=f"{CLUSTER_INFO_MODULE}.cache_admin_client", return_value=MagicMock()),
+            patch(target=f"{CLUSTER_INFO_MODULE}.HyperConverged", return_value=hco_mock),
+            patch(target=f"{CLUSTER_INFO_MODULE}.Subscription.get", return_value=iter([subscription])),
+            patch(target=f"{CLUSTER_INFO_MODULE}.CatalogSource", return_value=catalog_source_mock),
+            patch(target=f"{CLUSTER_INFO_MODULE}.InstallPlan.get") as install_plan_get_mock,
+            patch(target=f"{CLUSTER_INFO_MODULE}.Pod.get") as pod_get_mock,
+            patch(target=f"{CLUSTER_INFO_MODULE}.get_clusterversion", return_value=None),
+            patch(target=f"{CLUSTER_INFO_MODULE}.get_infrastructure", side_effect=ResourceNotFoundError("no infra")),
+            patch(target=f"{CLUSTER_INFO_MODULE}.get_default_storage_class", return_value=None),
+            patch(target=f"{CLUSTER_INFO_MODULE}.ClusterNetwork", side_effect=ResourceNotFoundError("no net")),
+            patch(target=f"{CLUSTER_INFO_MODULE}.Node.get", return_value=iter([])),
+        ):
+            attrs = get_cluster_attributes(include_hco_bundle_version=False)
+
+        install_plan_get_mock.assert_not_called()
+        pod_get_mock.assert_not_called()
+        assert attrs.hco_bundle_version is None, f"Expected hco_bundle_version=None, got {attrs.hco_bundle_version!r}"
+        assert attrs.cnv_version == "4.20.2", f"Expected cnv_version='4.20.2', got {attrs.cnv_version!r}"
+        assert attrs.cnv_xy_version == "4.20", f"Expected cnv_xy_version='4.20', got {attrs.cnv_xy_version!r}"
+        assert attrs.cnv_channel == "stable", f"Expected cnv_channel='stable', got {attrs.cnv_channel!r}"
+        assert attrs.iib_image == "registry-proxy.engineering.redhat.com/rh-osbs/iib:123456", (
+            f"Expected iib_image populated, got {attrs.iib_image!r}"
+        )
 
     @pytest.mark.parametrize(
         ("hco_exc",),

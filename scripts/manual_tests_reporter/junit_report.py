@@ -7,12 +7,12 @@ via the Jenkins job.
 
 from __future__ import annotations
 
-import math
 import os
 import re
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from pathlib import Path
 from typing import Literal, get_args
 from xml.etree import ElementTree
@@ -374,7 +374,7 @@ def _format_duration(seconds: float) -> str:
     Returns:
         Formatted duration string (e.g. ``"0"``, ``"12.3"``, ``"42.5"``).
     """
-    if not math.isfinite(seconds) or seconds <= 0:
+    if not isfinite(seconds) or seconds <= 0:
         return "0"
     rounded = round(number=seconds, ndigits=2)
     if rounded <= 0:
@@ -500,9 +500,7 @@ def build_junit_xml(
     passed_count = sum(1 for result in results if result.status == "PASSED")
     failed_count = sum(1 for result in results if result.status == "FAILED")
     skipped_count = sum(1 for result in results if result.status == "SKIPPED")
-    total_duration = sum(
-        max(0.0, result.duration_seconds) for result in results if math.isfinite(result.duration_seconds)
-    )
+    total_duration = sum(max(0.0, result.duration_seconds) for result in results if isfinite(result.duration_seconds))
 
     root = ElementTree.Element("testsuites")
     suite = ElementTree.SubElement(

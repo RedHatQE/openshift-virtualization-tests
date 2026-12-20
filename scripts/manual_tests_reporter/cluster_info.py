@@ -9,10 +9,10 @@ carried by the JUnit XML report: ``cnv_xy_version``, ``cnv_version``,
 
 from __future__ import annotations
 
-import ipaddress
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from ipaddress import ip_address, ip_network
+from re import compile as compile_pattern
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
@@ -43,9 +43,10 @@ if TYPE_CHECKING:
 
 LOGGER = get_logger(name=__name__)
 
-_OCI_IMAGE_REF_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)+(?:[:@][A-Za-z0-9._:-]+)?$"
+_OCI_IMAGE_REF_RE = compile_pattern(
+    pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?(?:/[A-Za-z0-9._-]+)+(?:[:@][A-Za-z0-9._:-]+)?$"
 )
+_POD_EXEC_TIMEOUT_SECONDS = 30
 
 
 @dataclass
@@ -110,7 +111,7 @@ def _extract_domain_from_api_url(api_url: str) -> str | None:
     if not stripped_host:
         return None
     try:
-        ipaddress.ip_address(address=stripped_host)
+        ip_address(address=stripped_host)
     except ValueError:
         pass
     else:
@@ -145,7 +146,7 @@ def _derive_ip_stack(cluster_networks: object) -> str | None:
         if not isinstance(cidr, str) or not cidr:
             continue
         try:
-            versions.add(ipaddress.ip_network(address=cidr, strict=False).version)
+            versions.add(ip_network(address=cidr, strict=False).version)
         except ValueError:
             continue
 
@@ -222,6 +223,7 @@ def _get_hco_bundle_version(client: DynamicClient, installed_csv: str) -> str | 
                 "--",
                 f"docker://{bundle_image}",
             ],
+            timeout=_POD_EXEC_TIMEOUT_SECONDS,
             container="machine-config-daemon",
         ).strip()
         if not output or "<no value>" in output or "\n" in output or output.startswith("-") or output.endswith("-"):
@@ -243,8 +245,14 @@ def _get_hco_bundle_version(client: DynamicClient, installed_csv: str) -> str | 
         return None
 
 
-def get_cluster_attributes() -> ClusterAttributes:
+def get_cluster_attributes(include_hco_bundle_version: bool = True) -> ClusterAttributes:
     """Query the connected OpenShift cluster for optional suite-level tags.
+
+    Args:
+        include_hco_bundle_version: Whether to resolve ``hco_bundle_version``
+            by inspecting the InstallPlan bundle image via a
+            ``machine-config-daemon`` pod. Set to ``False`` when the caller
+            already has an explicit override.
 
     Returns:
         ClusterAttributes with as many fields filled as possible.
@@ -331,7 +339,7 @@ def get_cluster_attributes() -> ClusterAttributes:
         except (AttributeError, KeyError, TypeError, ApiException, HTTPError, ResourceNotFoundError) as exc:
             LOGGER.warning(f"Failed to get CatalogSource image for {catalog_source_name}: {exc}")
 
-    if installed_csv:
+    if include_hco_bundle_version and installed_csv:
         attrs.hco_bundle_version = _get_hco_bundle_version(client=client, installed_csv=installed_csv)
         if attrs.hco_bundle_version and not attrs.cnv_xy_version:
             attrs.cnv_xy_version = derive_cnv_xy_version(cnv_version=attrs.hco_bundle_version)

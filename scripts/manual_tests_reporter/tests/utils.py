@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ast
+from ast import AnnAssign, Assign, Name, literal_eval, parse
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -25,19 +25,19 @@ def extract_ast_literal_assignment(source_path: Path, target_name: str) -> objec
     Raises:
         LookupError: If no top-level literal assignment to ``target_name`` exists.
     """
-    tree = ast.parse(source=source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    tree = parse(source=source_path.read_text(encoding="utf-8"), filename=str(source_path))
     for node in tree.body:
-        if isinstance(node, ast.Assign):
+        if isinstance(node, Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == target_name:
-                    return ast.literal_eval(node_or_string=node.value)
+                if isinstance(target, Name) and target.id == target_name:
+                    return literal_eval(node_or_string=node.value)
         elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
+            isinstance(node, AnnAssign)
+            and isinstance(node.target, Name)
             and node.target.id == target_name
             and node.value is not None
         ):
-            return ast.literal_eval(node_or_string=node.value)
+            return literal_eval(node_or_string=node.value)
     raise LookupError(f"Top-level assignment to {target_name!r} not found in {source_path}")
 
 
