@@ -129,21 +129,20 @@ def identity_provider_with_htpasswd(skip_unprivileged_client, admin_client, iden
     if skip_unprivileged_client:
         yield
     else:
-        identity_provider_config_editor = ResourceEditor(
+        existing_identity_providers = identity_provider_config.instance.to_dict()["spec"].get("identityProviders") or []
+        with ResourceEditor(
             patches={
                 identity_provider_config: {
                     "metadata": {"name": identity_provider_config.name},
                     "spec": {
-                        "identityProviders": [HTPASSWD_PROVIDER_DICT],
+                        "identityProviders": [*existing_identity_providers, HTPASSWD_PROVIDER_DICT],
                         "tokenConfig": ACCESS_TOKEN,
                     },
                 }
             }
-        )
-        identity_provider_config_editor.update(backup_resources=True)
-        _wait_for_oauth_openshift_deployment(admin_client=admin_client)
-        yield
-        identity_provider_config_editor.restore()
+        ):
+            _wait_for_oauth_openshift_deployment(admin_client=admin_client)
+            yield
 
 
 @pytest.fixture(scope="session")
