@@ -191,9 +191,11 @@ def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_clie
         client=unprivileged_client,
         vm_count=1,
     )[0]
-    running_vm(vm=vm)
-    yield vm
-    vm.clean_up()
+    try:
+        running_vm(vm=vm)
+        yield vm
+    finally:
+        vm.clean_up()
 
 
 @pytest.fixture()
