@@ -412,10 +412,12 @@ def restored_push_disk(
     restore_target_pvc: PersistentVolumeClaim,
     push_backup_pvc: PersistentVolumeClaim,
     source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
-) -> Generator[PersistentVolumeClaim]:
+) -> PersistentVolumeClaim:
     """Boot disk written from the push backup onto the restore target PVC.
 
-    Yields:
+    The target PVC is created and deleted by ``restore_target_pvc``.
+
+    Returns:
         PersistentVolumeClaim: Target PVC after the backup image has been converted onto it.
     """
     LOGGER.info(f"Writing restored disk for VM {push_full_backup_image.vm_name} onto PVC {restore_target_pvc.name}")
@@ -429,7 +431,7 @@ def restored_push_disk(
         namespace=namespace.name,
         client=unprivileged_client,
     )
-    yield restore_target_pvc
+    return restore_target_pvc
 
 
 @pytest.fixture()
