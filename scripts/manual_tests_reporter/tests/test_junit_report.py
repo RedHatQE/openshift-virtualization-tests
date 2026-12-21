@@ -786,3 +786,16 @@ class TestWriteJunitReport:
 
         remaining_files = list(tmp_path.iterdir())
         assert remaining_files == [], f"Expected temporary .partial cleaned up on failure, found {remaining_files!r}"
+
+    def test_writes_report_with_long_basename_without_partial_leftover(self, tmp_path: Path) -> None:
+        """Verify writing to a 245-character basename succeeds without leaving .manual-report-*.partial files."""
+        long_path = tmp_path / f"{'r' * 241}.xml"
+        xml_content = "<testsuites/>"
+
+        write_junit_report(xml_path=long_path, xml_content=xml_content)
+
+        assert long_path.read_text(encoding="utf-8") == xml_content, "Written XML content did not match input"
+        remaining_files = list(tmp_path.iterdir())
+        assert remaining_files == [long_path], (
+            f"Expected only {long_path} with no .manual-report-*.partial files, found {remaining_files!r}"
+        )

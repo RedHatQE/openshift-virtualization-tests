@@ -58,7 +58,7 @@ uv run python -m scripts.manual_tests_reporter.manual_tests_reporter \
 | Option | Description |
 |---|---|
 | `--tests-dir` | Tests directory to scan (default: the repo's `tests/`). |
-| `-m`, `--marker` | Pytest marker expression (e.g. `gating`, `smoke and not tier3`); also emitted as the `marker` suite tag (spaces in the value are preserved). |
+| `-m`, `--marker` | Pytest marker expression matched against explicit `@pytest.mark.*` / `pytestmark` decorators only (e.g. `gating`, `smoke and not tier3`). Inferred team, `tier2`, and `arch` markers are added only when emitting per-testcase JUnit XML properties, not during `-m` selection. The value is also emitted as the `marker` suite tag (spaces preserved). |
 | `-k`, `--keyword` | Keyword filter on test node IDs. |
 | `-o`, `--output`, `--junit-output` | Destination JUnit XML file path (default: `./manual_tests_junit_<timestamp>.xml`). |
 | `--suite-name` | `name` attribute of the `<testsuite>` element (default: `pytest`). |

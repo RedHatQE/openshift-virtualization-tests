@@ -622,7 +622,7 @@ def write_junit_report(xml_path: Path, xml_content: str) -> None:
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=xml_path.parent,
-            prefix=f".{xml_path.name}.",
+            prefix=".manual-report-",
             suffix=".partial",
             delete=False,
         ) as tmp_file:
