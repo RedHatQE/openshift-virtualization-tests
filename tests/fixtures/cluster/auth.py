@@ -129,7 +129,11 @@ def identity_provider_with_htpasswd(skip_unprivileged_client, admin_client, iden
     if skip_unprivileged_client:
         yield
     else:
-        existing_identity_providers = identity_provider_config.instance.to_dict()["spec"].get("identityProviders") or []
+        existing_identity_providers = [
+            provider
+            for provider in identity_provider_config.instance.to_dict()["spec"].get("identityProviders") or []
+            if provider.get("name") != HTPASSWD_PROVIDER_DICT["name"]
+        ]
         with ResourceEditor(
             patches={
                 identity_provider_config: {
