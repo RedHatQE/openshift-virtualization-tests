@@ -38,7 +38,6 @@ class TestSriovMemoryHotplug:
         sriov_network,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-69778 # <skip-jira-utils-check>
         Jira: https://redhat.atlassian.net/browse/CNV-78566 # <skip-jira-utils-check>
         Polarion: CNV-16278
 
@@ -74,7 +73,6 @@ class TestSriovMemoryHotplug:
         sriov_network,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-69778 # <skip-jira-utils-check>
         Jira: https://redhat.atlassian.net/browse/CNV-78566 # <skip-jira-utils-check>
         Polarion: CNV-16279
 
