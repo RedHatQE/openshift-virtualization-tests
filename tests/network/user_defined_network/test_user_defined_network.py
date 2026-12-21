@@ -43,7 +43,6 @@ class TestPrimaryUdnClusterIpService:
         - Running client VM attached to the same primary UDN network.
     """
 
-    @pytest.mark.polarion("CNV-11462")
     def test_tcp_connectivity_via_cluster_ip_service_on_primary_udn(
         self,
         vma_udn: BaseVirtualMachine,
@@ -51,6 +50,9 @@ class TestPrimaryUdnClusterIpService:
         clusterip_service_for_vmb_udn: Service,
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11462
+
         Test that a VM's primary UDN interface is reachable through a ClusterIP service.
 
         No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-52879 # <skip-jira-utils-check>
@@ -89,18 +91,24 @@ class TestPrimaryUdn:
         - Running under-test VM attached to the primary UDN network.
     """
 
-    @pytest.mark.polarion("CNV-11624")
     def test_ip_address_in_running_vm_matches_udn_subnet(self, namespaced_layer2_user_defined_network, vma_udn):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11624
+        """
         ip = str(lookup_iface_status_ip(vm=vma_udn, iface_name=lookup_primary_network(vm=vma_udn).name, ip_family=4))
         (subnet,) = namespaced_layer2_user_defined_network.subnets
         assert ipaddress.ip_address(ip) in ipaddress.ip_network(subnet), (
             f"The VM's primary network IP address ({ip}) is not in the UDN defined subnet ({subnet})"
         )
 
-    @pytest.mark.polarion("CNV-11674")
     def test_ip_address_is_preserved_after_live_migration(
         self, admin_client: DynamicClient, vma_udn: BaseVirtualMachine
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11674
+        """
         ip_before_migration = str(
             lookup_iface_status_ip(vm=vma_udn, iface_name=lookup_primary_network(vm=vma_udn).name, ip_family=4)
         )
@@ -114,27 +122,35 @@ class TestPrimaryUdn:
             f"IP after migration: {ip_after_migration}."
         )
 
-    @pytest.mark.polarion("CNV-11434")
     def test_vm_egress_connectivity(self, vmb_udn):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11434
+        """
         assert str(lookup_iface_status_ip(vm=vmb_udn, iface_name=lookup_primary_network(vm=vmb_udn).name, ip_family=4))
         vmb_udn.console(commands=[f"ping -c 3 {PUBLIC_DNS_SERVER_IP}"], timeout=TIMEOUT_1MINUTE)
 
-    @pytest.mark.polarion("CNV-11418")
     def test_basic_connectivity_between_udn_vms(self, vma_udn, vmb_udn):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11418
+        """
         target_vm_ip = str(
             lookup_iface_status_ip(vm=vmb_udn, iface_name=lookup_primary_network(vm=vmb_udn).name, ip_family=4)
         )
         vma_udn.console(commands=[f"ping -c 3 {target_vm_ip}"], timeout=TIMEOUT_1MIN)
 
-    @pytest.mark.polarion("CNV-11427")
     @pytest.mark.gating
     def test_connectivity_is_preserved_during_client_live_migration(
         self, admin_client: DynamicClient, server: TcpServer, client: VMTcpClient
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11427
+        """
         migrate_vm_and_verify(vm=client.vm, client=admin_client)
         assert is_tcp_connection(server=server, client=client)
 
-    @pytest.mark.polarion("CNV-12177")
     @pytest.mark.xfail(
         reason=f"{QUARANTINED}: Failed migration of vm in UDN: CNV-72782",
         run=False,
@@ -142,12 +158,18 @@ class TestPrimaryUdn:
     def test_connectivity_is_preserved_during_server_live_migration(
         self, admin_client: DynamicClient, server: TcpServer, client: VMTcpClient
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-12177
+        """
         migrate_vm_and_verify(vm=server.vm, client=admin_client)
         assert is_tcp_connection(server=server, client=client)
 
-    @pytest.mark.polarion("CNV-11432")
     def test_vm_to_pod_connectivity_on_udn(self, vma_udn, allowed_udn_pod):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11432
+
         Test that a VM reaches a pod on the same primary UDN network (east-west connectivity).
 
         No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-94228 # <skip-jira-utils-check>
@@ -167,10 +189,12 @@ class TestPrimaryUdn:
         pod_ip = lookup_default_pod_ip(pod=allowed_udn_pod)
         vma_udn.console(commands=[f"ping -c 3 {pod_ip}"], timeout=TIMEOUT_1MIN)
 
-    @pytest.mark.polarion("CNV-11435")
     @pytest.mark.usefixtures("udn_network_policy")
     def test_network_policy_enforcement_on_primary_udn_interface(self, vma_udn, vmb_udn, allowed_udn_pod):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11435
+
         [NEGATIVE] Test that a network policy is enforced on the VM primary UDN interface: traffic
         from an allowed source is permitted while traffic from a denied source is blocked.
 
@@ -213,11 +237,13 @@ class TestPrimaryUdn:
 
     @pytest.mark.order("last")
     @pytest.mark.usefixtures("vma_udn")
-    @pytest.mark.polarion("CNV-11451")
     def test_udn_cannot_be_deleted_while_vm_connected(
         self, namespaced_layer2_user_defined_network: Layer2UserDefinedNetwork
     ):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-11451
+
         [NEGATIVE] Test that a primary UDN cannot be removed while a VM is connected to it.
 
         This test runs last since it issues a DELETE against the primary UDN shared by the other

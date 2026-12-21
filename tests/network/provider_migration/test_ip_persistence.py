@@ -13,8 +13,11 @@ VM_CONSOLE_CMD_TIMEOUT: Final[int] = 20
 pytestmark = [pytest.mark.mtv, pytest.mark.ipv4]
 
 
-@pytest.mark.polarion("CNV-12208")
 def test_mac_and_ip_preserved_after_vm_import(source_vm_network_data, imported_cudn_vm, subtests):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
+    Polarion: CNV-12208
+    """
     source_vm_mac, source_vm_ip = source_vm_network_data
     target_vm_iface = lookup_iface_status(
         vm=imported_cudn_vm, iface_name=lookup_primary_network(vm=imported_cudn_vm).name
@@ -36,13 +39,19 @@ def test_mac_and_ip_preserved_after_vm_import(source_vm_network_data, imported_c
         )
 
 
-@pytest.mark.polarion("CNV-12207")
 def test_imported_vm_egress_connectivity(imported_cudn_vm):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
+    Polarion: CNV-12207
+    """
     imported_cudn_vm.console(commands=[f"ping -c 3 {PUBLIC_DNS_SERVER_IP}"], timeout=VM_CONSOLE_CMD_TIMEOUT)
 
 
-@pytest.mark.polarion("CNV-12212")
 def test_connectivity_between_imported_and_local_vms(imported_cudn_vm, local_cudn_vm):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
+    Polarion: CNV-12212
+    """
     with client_server_active_connection(
         client_vm=imported_cudn_vm,
         server_vm=local_cudn_vm,
@@ -52,10 +61,13 @@ def test_connectivity_between_imported_and_local_vms(imported_cudn_vm, local_cud
         assert is_tcp_connection(server=server, client=client), "TCP connection between imported VM and local VM failed"
 
 
-@pytest.mark.polarion("CNV-12579")
 def test_connectivity_over_inner_migration_between_imported_and_local_vms(
     admin_client, imported_cudn_vm, local_cudn_vm
 ):
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-59392 # <skip-jira-utils-check>
+    Polarion: CNV-12579
+    """
     with client_server_active_connection(
         client_vm=imported_cudn_vm,
         server_vm=local_cudn_vm,
