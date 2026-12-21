@@ -211,6 +211,9 @@ class TestVMIMetricsWindowsVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "false"
         """
+        assert not windows_vm_without_panic_device.instance.spec.template.spec.domain.devices.panicDevices, (
+            f"VM {windows_vm_without_panic_device.name} unexpectedly has panic devices configured"
+        )
         validate_vmi_info_has_panic_device(
             prometheus=prometheus,
             vm_name=windows_vm_without_panic_device.name,

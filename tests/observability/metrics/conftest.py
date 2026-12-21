@@ -93,7 +93,6 @@ from utilities.virt import (
     get_data_volume_template_dict_with_default_storage_class,
     get_or_create_golden_image_data_source,
     running_vm,
-    vm_instance_from_template,
     windows_vm_from_golden_image,
 )
 from utilities.vnc_utils import VNCConnection
@@ -324,24 +323,18 @@ def windows_vm_without_panic_device(
     Yields:
         VirtualMachineForTests: the running virtual machine.
     """
-    with vm_instance_from_template(
-        request={
-            "vm_name": "vm-without-panic-device-windows",
-            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
-            "vm_dict": {"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": []}}}}}},
-            "ssh": False,
-            "guest_agent": False,
-        },
+    yield from windows_vm_from_golden_image(
         unprivileged_client=unprivileged_client,
         namespace=namespace,
         data_volume_template=get_data_volume_template_dict_with_default_storage_class(
             data_source=windows_golden_image_data_source
         ),
-    ) as vm:
-        assert not vm.instance.spec.template.spec.domain.devices.panicDevices, (
-            f"VM {vm.name} unexpectedly has panic devices configured"
-        )
-        yield vm
+        vm_name="vm-without-panic-device-windows",
+        template_labels=py_config["latest_windows_os_dict"]["template_labels"],
+        vm_dict={"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": []}}}}}},
+        ssh=False,
+        guest_agent=False,
+    )
 
 
 @pytest.fixture()

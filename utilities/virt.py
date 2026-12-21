@@ -2362,7 +2362,7 @@ def windows_vm_from_golden_image(
     vm_dict: dict[str, Any] | None = None,
     ssh: bool = True,
     guest_agent: bool = True,
-) -> Generator[VirtualMachineForTests]:
+) -> Generator[VirtualMachineForTestsFromTemplate]:
     """Creates and starts a Windows virtual machine from a golden image template.
 
     Args:
@@ -2378,7 +2378,7 @@ def windows_vm_from_golden_image(
         guest_agent (bool, default: True): If False, skip waiting for the guest agent/interfaces.
 
     Yields:
-        VirtualMachineForTests: the running virtual machine.
+        VirtualMachineForTestsFromTemplate: the running virtual machine.
     """
     request: dict[str, Any] = {
         "vm_name": vm_name,
