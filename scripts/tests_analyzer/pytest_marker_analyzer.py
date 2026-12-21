@@ -136,6 +136,22 @@ def cleanup_temp_dir(temp_dir: str | None) -> None:
             logger.warning(msg="Failed to clean up temporary directory", extra={"temp_dir": temp_dir, "error": str(e)})
 
 
+def _redact_credentials(text: str, token: str | None = None) -> str:
+    """Redact URL userinfo credentials and explicit token occurrences from text."""
+    sanitized = re.sub(pattern=r"://[^/?#\s'\"]+@", repl="://<redacted>@", string=text)
+    if token:
+        # Redact raw token, repr-escaped form (in exception text), and percent-encoded form (in URLs).
+        candidates = sorted(
+            {token, repr(token)[1:-1], urllib.parse.quote(string=token, safe="")},
+            key=len,
+            reverse=True,
+        )
+        for secret in candidates:
+            if secret:
+                sanitized = sanitized.replace(secret, "<redacted>")
+    return sanitized
+
+
 def _handle_github_api_error(e: urllib.error.HTTPError, context: str = "") -> None:
     """Handle common GitHub API errors with appropriate messages."""
     error_body = ""
@@ -574,13 +590,16 @@ def checkout_pr(repo: str, pr_number: int, workdir: Path, token: str | None = No
         logger.info(msg="Checkout successful")
         return True
 
-    except subprocess.CalledProcessError as e:
-        stderr = e.stderr if hasattr(e, "stderr") else ""
-        # Sanitize any token from error message
-        stderr = re.sub(r"://[^@]*@", "://<redacted>@", stderr)
-        raise RuntimeError(f"Git operation failed: {e}\n{stderr}") from e
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"Git operation timed out: {e}") from e
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raw_stderr = (
+            exc.stderr.decode(encoding="utf-8", errors="replace")
+            if isinstance(exc.stderr, bytes)
+            else (exc.stderr or "")
+        )
+        stderr = _redact_credentials(text=raw_stderr, token=token)
+        error_msg = _redact_credentials(text=str(exc), token=token)
+        prefix = "Git operation timed out" if isinstance(exc, subprocess.TimeoutExpired) else "Git operation failed"
+        raise RuntimeError(f"{prefix}: {error_msg}\n{stderr}" if stderr else f"{prefix}: {error_msg}") from exc
 
 
 def extract_marker_names(marker_expression: str) -> set[str]:
@@ -24691,13 +24710,19 @@ def run_github_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, in
                 if not fetch_succeeded:
                     logger.warning(
                         msg="Failed to fetch base branch",
-                        extra={"base_branch": base_branch, "stderr": fetch_stderr.strip()},
+                        extra={
+                            "base_branch": base_branch,
+                            "stderr": _redact_credentials(text=fetch_stderr.strip(), token=token),
+                        },
                     )
                     # Continue anyway - the branch might already be available
             except (subprocess.SubprocessError, OSError) as exc:
                 logger.warning(
                     msg="Failed to fetch base branch",
-                    extra={"base_branch": base_branch, "error": str(exc)},
+                    extra={
+                        "base_branch": base_branch,
+                        "error": _redact_credentials(text=str(exc), token=token),
+                    },
                 )
                 # Continue anyway - the branch might already be available
 
@@ -24740,10 +24765,11 @@ def run_github_mode(args: argparse.Namespace) -> tuple[AnalysisResult | None, in
         return result, 0
 
     except AnalyzerGitError as exc:
-        logger.error(msg=str(exc))
+        logger.error(msg=_redact_credentials(text=str(exc), token=token))
         return None, 1
-    except (ValueError, RuntimeError) as e:  # fmt: skip
-        logger.error(msg="GitHub API error", extra={"error": str(e)})
+    except (ValueError, RuntimeError) as exc:  # fmt: skip
+        error_msg = _redact_credentials(text=str(exc), token=token)
+        logger.error(msg=f"GitHub API error: {error_msg}", extra={"error": error_msg})
         return None, 1
     finally:
         os.chdir(original_dir)  # Restore original directory
