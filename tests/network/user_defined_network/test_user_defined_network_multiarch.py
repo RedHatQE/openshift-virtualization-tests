@@ -29,7 +29,7 @@ class TestMultiArchUdn:
 
     def test_udn_connectivity_amd_client_to_arm_server(self, running_amd_and_arm_vms):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-89417 # <skip-jira-utils-check>
         Polarion: CNV-15942
 
         Test UDN connectivity between VMs on different architectures - client on AMD, server on ARM.
@@ -50,7 +50,7 @@ class TestMultiArchUdn:
 
     def test_udn_connectivity_arm_client_to_amd_server(self, running_amd_and_arm_vms):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-89417 # <skip-jira-utils-check>
         Polarion: CNV-15970
 
         Test UDN connectivity between VMs on different architectures - client on ARM, server on AMD.

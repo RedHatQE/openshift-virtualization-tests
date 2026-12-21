@@ -53,7 +53,7 @@ class TestVMWithExplicitIPAddressSpecification:
         ip_to_request: ipaddress.IPv4Interface | ipaddress.IPv6Interface,
     ) -> None:
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-76572 # <skip-jira-utils-check>
         Polarion: CNV-13120
 
         Test that a VM with an explicit IP address specified is started successfully and is reachable.
@@ -97,7 +97,7 @@ class TestVMWithExplicitIPAddressSpecification:
 
     def test_successful_external_connectivity(self, vm_under_test: BaseVirtualMachine) -> None:
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-76572 # <skip-jira-utils-check>
         Polarion: CNV-12582
 
         Test that a VM with an explicit IP address specified is reaching an external IP address.
@@ -120,7 +120,7 @@ class TestVMWithExplicitIPAddressSpecification:
         client_server_tcp_connectivity_between_vms: tuple[TcpClient, TcpServer],
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-76572 # <skip-jira-utils-check>
         Polarion: CNV-12586
 
         Test that a VM with an explicit IP address specified can preserve connectivity during live migration.
@@ -149,7 +149,7 @@ class TestVMWithExplicitIPAddressSpecification:
         ip_to_request: ipaddress.IPv4Interface | ipaddress.IPv6Interface,
     ) -> None:
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-67524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-76572 # <skip-jira-utils-check>
         Polarion: CNV-12585
 
         Test that a VM with an explicit IP address specified can preserve its IP address over a power cycle

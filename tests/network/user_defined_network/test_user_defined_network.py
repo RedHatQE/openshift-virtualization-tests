@@ -50,12 +50,12 @@ class TestPrimaryUdnClusterIpService:
         clusterip_service_for_vmb_udn: Service,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-52879 # <skip-jira-utils-check>
         Polarion: CNV-11462
 
         Test that a VM's primary UDN interface is reachable through a ClusterIP service.
 
-        No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-52879 # <skip-jira-utils-check>
+        No STP exists for this scenario.
 
         Preconditions:
             - Running server VM attached to the primary UDN network.
@@ -93,7 +93,7 @@ class TestPrimaryUdn:
 
     def test_ip_address_in_running_vm_matches_udn_subnet(self, namespaced_layer2_user_defined_network, vma_udn):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-52876 # <skip-jira-utils-check>
         Polarion: CNV-11624
         """
         ip = str(lookup_iface_status_ip(vm=vma_udn, iface_name=lookup_primary_network(vm=vma_udn).name, ip_family=4))
@@ -106,7 +106,7 @@ class TestPrimaryUdn:
         self, admin_client: DynamicClient, vma_udn: BaseVirtualMachine
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-53047 # <skip-jira-utils-check>
         Polarion: CNV-11674
         """
         ip_before_migration = str(
@@ -124,7 +124,7 @@ class TestPrimaryUdn:
 
     def test_vm_egress_connectivity(self, vmb_udn):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-53045 # <skip-jira-utils-check>
         Polarion: CNV-11434
         """
         assert str(lookup_iface_status_ip(vm=vmb_udn, iface_name=lookup_primary_network(vm=vmb_udn).name, ip_family=4))
@@ -132,7 +132,7 @@ class TestPrimaryUdn:
 
     def test_basic_connectivity_between_udn_vms(self, vma_udn, vmb_udn):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-49840 # <skip-jira-utils-check>
         Polarion: CNV-11418
         """
         target_vm_ip = str(
@@ -145,7 +145,7 @@ class TestPrimaryUdn:
         self, admin_client: DynamicClient, server: TcpServer, client: VMTcpClient
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-52875 # <skip-jira-utils-check>
         Polarion: CNV-11427
         """
         migrate_vm_and_verify(vm=client.vm, client=admin_client)
@@ -167,12 +167,12 @@ class TestPrimaryUdn:
 
     def test_vm_to_pod_connectivity_on_udn(self, vma_udn, allowed_udn_pod):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-51404 # <skip-jira-utils-check>
         Polarion: CNV-11432
 
         Test that a VM reaches a pod on the same primary UDN network (east-west connectivity).
 
-        No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-94228 # <skip-jira-utils-check>
+        No STP exists for this scenario.
 
         Preconditions:
             - Running under-test VM attached to the primary UDN network.
@@ -192,13 +192,13 @@ class TestPrimaryUdn:
     @pytest.mark.usefixtures("udn_network_policy")
     def test_network_policy_enforcement_on_primary_udn_interface(self, vma_udn, vmb_udn, allowed_udn_pod):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-52883 # <skip-jira-utils-check>
         Polarion: CNV-11435
 
         [NEGATIVE] Test that a network policy is enforced on the VM primary UDN interface: traffic
         from an allowed source is permitted while traffic from a denied source is blocked.
 
-        No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-94228 # <skip-jira-utils-check>
+        No STP exists for this scenario.
 
         Preconditions:
             - Running under-test VM attached to the primary UDN network.
@@ -241,7 +241,7 @@ class TestPrimaryUdn:
         self, namespaced_layer2_user_defined_network: Layer2UserDefinedNetwork
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-52884 # <skip-jira-utils-check>
         Polarion: CNV-11451
 
         [NEGATIVE] Test that a primary UDN cannot be removed while a VM is connected to it.
@@ -250,7 +250,7 @@ class TestPrimaryUdn:
         tests. If deletion protection is broken (a bug), running it earlier would remove that
         network and break the tests sharing it.
 
-        No STP exists for this scenario - tracked via Jira: https://redhat.atlassian.net/browse/CNV-94228 # <skip-jira-utils-check>
+        No STP exists for this scenario.
 
         Preconditions:
             - Running under-test VM attached to the primary UDN network.
