@@ -24,7 +24,7 @@ def get_cluster_architecture() -> set[str]:
     """
     # Lazy import to avoid circular dependency
     # TODO: remove when/if utilities modules are refactored
-    from utilities.constants.cluster import KUBERNETES_ARCH_LABEL  # noqa: PLC0415
+    from utilities.constants.cluster import KUBERNETES_ARCH_LABEL  # ruff: ignore[import-outside-top-level]
 
     # Needed for CI
     if arch := os.environ.get("OPENSHIFT_VIRTUALIZATION_TEST_IMAGES_ARCH"):
@@ -57,7 +57,7 @@ def get_multiarch_cpu_arch() -> str | None:
     """
     # Lazy import to avoid circular dependency
     # TODO: remove when/if utilities modules are refactored
-    from utilities.constants.architecture import MULTIARCH  # noqa: PLC0415
+    from utilities.constants.architecture import MULTIARCH  # ruff: ignore[import-outside-top-level]
 
     cpu_arch = py_config.get("cpu_arch")
     if cpu_arch and py_config.get("cluster_type") == MULTIARCH:

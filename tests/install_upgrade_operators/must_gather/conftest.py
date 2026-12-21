@@ -255,7 +255,6 @@ def config_map_by_name(admin_client, request):
 def config_maps_file(hco_namespace, collected_cluster_must_gather):
     with open(
         f"{collected_cluster_must_gather}/namespaces/{hco_namespace.name}/core/configmaps.yaml",
-        "r",
     ) as config_map_file:
         return yaml.safe_load(config_map_file)
 

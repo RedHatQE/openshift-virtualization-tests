@@ -97,7 +97,7 @@ def filter_yaml_files(all_yaml_files, included_patterns):
 
 
 def update_tekton_resources_yaml_file(file_path, replacements):
-    with open(file_path, "r") as file:
+    with open(file_path) as file:
         yaml_content = file.read()
 
     for matched_pattern, replacement_pattern in replacements.items():
