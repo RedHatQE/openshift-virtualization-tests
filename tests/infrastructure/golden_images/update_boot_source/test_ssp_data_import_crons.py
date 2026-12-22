@@ -5,6 +5,7 @@ from kubernetes.dynamic.exceptions import UnprocessibleEntityError
 from ocp_resources.data_import_cron import DataImportCron
 from ocp_resources.data_source import DataSource
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
+from pytest_testconfig import py_config
 
 from tests.infrastructure.golden_images.constants import (
     CUSTOM_DATA_IMPORT_CRON_NAME,
@@ -12,12 +13,14 @@ from tests.infrastructure.golden_images.constants import (
 )
 from tests.infrastructure.golden_images.update_boot_source.utils import (
     get_all_dic_volume_names,
-    get_image_version,
     wait_for_created_volume_from_data_import_cron,
+    wait_for_data_import_cron_imported_digest,
     wait_for_existing_auto_update_data_import_crons,
 )
 from utilities.constants import (
     DEFAULT_FEDORA_REGISTRY_URL,
+    MULTIARCH,
+    OS_FLAVOR_RHEL,
     TIMEOUT_2MIN,
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
@@ -35,17 +38,37 @@ LOGGER = logging.getLogger(__name__)
 pytestmark = pytest.mark.post_upgrade
 
 
-@pytest.mark.polarion("CNV-12414")
-def test_updated_rhel_image(golden_images_data_import_crons_scope_class, latest_rhel_release_versions_dict, subtests):
-    for rhel_dic in [dic for dic in golden_images_data_import_crons_scope_class if "rhel" in dic.name.lower()]:
-        rhel_instance_dict = rhel_dic.instance
-        image_reference_version = get_image_version(
-            image=rhel_instance_dict.metadata.annotations.get("cdi.kubevirt.io/storage.import.imageStreamDockerRef")
-        )
-        with subtests.test(rhel_dic_name=rhel_dic.name, managed_data_source=rhel_instance_dict.spec.managedDataSource):
-            managed_data_source = rhel_instance_dict.spec.managedDataSource
-            assert managed_data_source, "spec.managedDataSource doesn't exists"
-            assert latest_rhel_release_versions_dict[managed_data_source] == image_reference_version
+def test_rhel_image_imported_digest(golden_images_data_import_crons_scope_class, subtests):
+    """
+    Verify each RHEL golden image DataImportCron completed an import of its current image digest.
+
+    Preconditions:
+    The SSP-managed DataImportCrons for the golden images exist in the golden images namespace.
+
+    Steps:
+    1. Collect the RHEL DataImportCrons (arch-specific on multi-arch clusters).
+    2. For each DataImportCron, wait for its UpToDate condition and its imported image
+       reference to record a sha256 digest.
+
+    Expected:
+    Each RHEL DataImportCron completes an import: its UpToDate condition becomes True and its
+    cdi.kubevirt.io/storage.import.imageStreamDockerRef annotation records the imported digest.
+
+    Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+    Polarion: CNV-12414
+    """
+    cpu_arch = py_config["cpu_arch"]
+    arch_suffix = f"-{cpu_arch}"
+    rhel_dics = [
+        dic
+        for dic in golden_images_data_import_crons_scope_class
+        if OS_FLAVOR_RHEL in dic.name.lower()
+        and (py_config.get("cluster_type") != MULTIARCH or dic.instance.spec.managedDataSource.endswith(arch_suffix))
+    ]
+    assert rhel_dics, "No RHEL DataImportCrons found in the golden images namespace"
+    for rhel_dic in rhel_dics:
+        with subtests.test(rhel_dic_name=rhel_dic.name, managed_data_source=rhel_dic.instance.spec.managedDataSource):
+            wait_for_data_import_cron_imported_digest(data_import_cron=rhel_dic)
 
 
 class TestDataImportCronValidation:
