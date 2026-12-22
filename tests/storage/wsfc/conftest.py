@@ -7,8 +7,8 @@ from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 from ocp_resources.datavolume import DataVolume
+from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
-from ocp_resources.resource import ResourceEditor
 from ocp_resources.storage_class import StorageClass
 from ocp_resources.virtual_machine_cluster_preference import VirtualMachineClusterPreference
 from pytest import fixture
@@ -29,11 +29,12 @@ from tests.storage.wsfc.constants import (
 )
 from tests.storage.wsfc.utils import WindowsVmWithSharedLuns, verify_iscsi_worker_prerequisites
 from utilities.constants.cluster import WORKER_NODE_LABEL_KEY
+from utilities.constants.components import VIRT_HANDLER
 from utilities.constants.images import OS_FLAVOR_WINDOWS
 from utilities.constants.timeouts import TIMEOUT_30MIN
 from utilities.constants.virt import ES_NONE
-from utilities.hco import wait_for_hco_post_update_stable_state
-from utilities.infra import get_node_selector_dict, get_nodes_with_label, unique_name
+from utilities.hco import ResourceEditorValidateHCOReconcile
+from utilities.infra import get_daemonset_by_name, get_node_selector_dict, get_nodes_with_label, unique_name
 from utilities.storage import data_volume_template_with_source_ref_dict
 from utilities.virt import (
     VirtualMachineForTests,
@@ -69,29 +70,41 @@ def workers_with_iscsi_prerequisites(shared_iscsi_workers: list[Node], workers_u
     return shared_iscsi_workers
 
 
-@fixture(scope="class")
+@fixture(scope="module")
 def enabled_scsi_persistent_reservations(
     admin_client: DynamicClient,
     hco_namespace: Namespace,
-    hyperconverged_resource_scope_class: HyperConverged,
+    hyperconverged_resource_scope_module: HyperConverged,
 ) -> Iterator[None]:
-    """Enable SCSI persistent reservations for the test class and restore the HCO afterward."""
-    hco = hyperconverged_resource_scope_class
+    """Enable SCSI persistent reservations for the test module and restore the HCO afterward."""
+    hco = hyperconverged_resource_scope_module
     storage = hco.instance.to_dict()["spec"].get("storage", {})
     if storage.get(PERSISTENT_RESERVATION_CONFIGURATION, {}).get("enabled") is True:
         yield
         return
 
     patch = {"spec": {"storage": {PERSISTENT_RESERVATION_CONFIGURATION: {"enabled": True}}}}
+    editor = ResourceEditorValidateHCOReconcile(
+        admin_client=admin_client,
+        hco_namespace=hco_namespace.name,
+        patches={hco: patch},
+        list_resource_reconcile=[KubeVirt],
+        wait_for_reconcile_post_update=True,
+    )
+    virt_handler = get_daemonset_by_name(
+        admin_client=admin_client, daemonset_name=VIRT_HANDLER, namespace_name=hco_namespace.name
+    )
+    # The editor waits during update, so register cleanup before that wait can fail.
     try:
-        with ResourceEditor(patches={hco: patch}):
-            wait_for_hco_post_update_stable_state(admin_client=admin_client, hco_namespace=hco_namespace)
-            yield
+        editor.update(backup_resources=True)
+        virt_handler.wait_for_rollout()
+        yield
     finally:
-        wait_for_hco_post_update_stable_state(admin_client=admin_client, hco_namespace=hco_namespace)
+        editor.restore()
+        virt_handler.wait_for_rollout()
 
 
-@fixture(scope="class")
+@fixture(scope="module")
 def trident_iscsi_storage_class(admin_client: DynamicClient) -> StorageClass:
     """Find the Trident StorageClass used for disposable shared LUNs."""
     storage_class = StorageClass(name=TRIDENT_ISCSI_STORAGE_CLASS, client=admin_client)
