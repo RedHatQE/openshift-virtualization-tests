@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from utilities.virt import VirtualMachineForTests
 
 
-@mark.tier3
+@mark.wsfc
 @mark.special_infra
 @mark.windows
 @mark.high_resource_vm
@@ -25,7 +25,7 @@ class TestSharedIscsiLuns:
     Verify shared Trident iSCSI LUNs on the workers and in the Windows guests.
 
     Markers:
-        - tier3: Requires three workers with access to a Trident iSCSI multipath backend.
+        - wsfc: Runs in the dedicated Windows Server Failover Clustering lane.
         - special_infra: Requires a Trident iSCSI StorageClass and workers configured for iSCSI multipath.
         - windows: Requires Windows Server golden images.
         - high_resource_vm: Runs three Windows VMs with 16 GiB each.
