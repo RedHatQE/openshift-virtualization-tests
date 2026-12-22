@@ -20,32 +20,7 @@ from bitwarden import (
 )
 
 from utilities.exceptions import MissingEnvironmentVariableError
-
-_original_timeout_sampler_init = TimeoutSampler.__init__
-
-
-def _short_timeout_init(self: TimeoutSampler, *args: object, **kwargs: object) -> None:
-    """Override TimeoutSampler.__init__ to expire almost immediately.
-
-    Used by tests that assert the retry budget is exhausted; they must not
-    depend on how many attempts fit before the deadline, so they assert only
-    the raised TimeoutExpiredError and never the attempt count.
-    """
-    kwargs["wait_timeout"] = 0.05
-    kwargs["sleep"] = 0.01
-    _original_timeout_sampler_init(self, *args, **kwargs)
-
-
-def _retry_timeout_init(self: TimeoutSampler, *args: object, **kwargs: object) -> None:
-    """Override TimeoutSampler.__init__ to leave room for a retry.
-
-    Retry tests drive the second attempt to succeed, so the budget only has to
-    outlast one attempt. A budget tied to one iteration made them flaky on
-    loaded CI runners, where a single attempt can outlive the deadline.
-    """
-    kwargs["wait_timeout"] = 5
-    kwargs["sleep"] = 0.01
-    _original_timeout_sampler_init(self, *args, **kwargs)
+from utilities.unittests.sampler_utils import retry_timeout_init, short_timeout_init
 
 
 class TestGetAllCnvTestsSecrets:
@@ -90,7 +65,7 @@ class TestGetAllCnvTestsSecrets:
                 (True, json.dumps([{"key": "test-secret-1", "id": "uuid-1"}]), ""),
             ]
 
-            with patch.object(TimeoutSampler, "__init__", new=_retry_timeout_init):
+            with patch.object(TimeoutSampler, "__init__", new=retry_timeout_init):
                 result = get_all_cnv_tests_secrets()
 
             # Exactly one retry: the transient failure did not abort the call
@@ -107,7 +82,7 @@ class TestGetAllCnvTestsSecrets:
             # bws keeps failing, so the retry budget runs out
             mock_run_command.return_value = (False, "", "503 Service Unavailable")
 
-            with pytest.raises(TimeoutExpiredError), patch.object(TimeoutSampler, "__init__", new=_short_timeout_init):
+            with pytest.raises(TimeoutExpiredError), patch.object(TimeoutSampler, "__init__", new=short_timeout_init):
                 get_all_cnv_tests_secrets()
 
     @patch("bitwarden.run_command")
@@ -123,7 +98,7 @@ class TestGetAllCnvTestsSecrets:
                 (True, json.dumps([{"key": "test-secret-1", "id": "uuid-1"}]), ""),
             ]
 
-            with patch.object(TimeoutSampler, "__init__", new=_retry_timeout_init):
+            with patch.object(TimeoutSampler, "__init__", new=retry_timeout_init):
                 result = get_all_cnv_tests_secrets()
 
             # Exactly one retry: the empty payload did not abort the call
@@ -239,7 +214,7 @@ class TestGetCnvTestsSecretByName:
                 ),
             ]
 
-            with patch.object(TimeoutSampler, "__init__", new=_retry_timeout_init):
+            with patch.object(TimeoutSampler, "__init__", new=retry_timeout_init):
                 result = get_cnv_tests_secret_by_name("secret1")
 
             # Exactly one retry: the transient failure did not abort the call
