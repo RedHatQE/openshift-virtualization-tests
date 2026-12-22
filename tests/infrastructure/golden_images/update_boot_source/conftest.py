@@ -11,11 +11,6 @@ from ocp_resources.resource import ResourceEditor
 from ocp_resources.ssp import SSP
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
-
-from tests.infrastructure.golden_images.update_boot_source.utils import (
-    generate_data_import_cron_dict,
-)
-from utilities.constants import Images
 from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
 from utilities.constants.storage import BIND_IMMEDIATE_ANNOTATION
 from utilities.constants.timeouts import (
@@ -24,6 +19,11 @@ from utilities.constants.timeouts import (
     TIMEOUT_5SEC,
     TIMEOUT_10MIN,
 )
+
+from tests.infrastructure.golden_images.update_boot_source.utils import (
+    generate_data_import_cron_dict,
+)
+from utilities.constants import Images
 from utilities.hco import (
     ResourceEditorValidateHCOReconcile,
     enable_common_boot_image_import_spec_wait_for_data_import_cron,

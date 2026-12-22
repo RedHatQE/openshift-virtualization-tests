@@ -17,12 +17,6 @@ if TYPE_CHECKING:
 
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler, retry
-
-from tests.infrastructure.golden_images.constants import (
-    DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION,
-    DATA_SOURCE_READY_FOR_CONSUMPTION_MESSAGE,
-)
-from utilities.constants import Images
 from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
 from utilities.constants.storage import BIND_IMMEDIATE_ANNOTATION, REGISTRY_STR, WILDCARD_CRON_EXPRESSION
 from utilities.constants.timeouts import (
@@ -32,6 +26,12 @@ from utilities.constants.timeouts import (
     TIMEOUT_10MIN,
     TIMEOUT_30SEC,
 )
+
+from tests.infrastructure.golden_images.constants import (
+    DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION,
+    DATA_SOURCE_READY_FOR_CONSUMPTION_MESSAGE,
+)
+from utilities.constants import Images
 from utilities.exceptions import ResourceValueError
 from utilities.ssp import (
     get_data_import_crons,
@@ -54,7 +54,12 @@ def generate_data_import_cron_dict(name, source_url=None, managed_data_source_na
             "retentionPolicy": "None",
             "managedDataSource": managed_data_source_name or "custom-data-source",
             "schedule": WILDCARD_CRON_EXPRESSION,
-            "template": {"spec": {"source": {"registry": {"url": source_url or DEFAULT_FEDORA_REGISTRY_URL, "pullMethod": "node"}}, "storage": {"resources": {"requests": {"storage": "10Gi"}}}}},
+            "template": {
+                "spec": {
+                    "source": {"registry": {"url": source_url or DEFAULT_FEDORA_REGISTRY_URL, "pullMethod": "node"}},
+                    "storage": {"resources": {"requests": {"storage": "10Gi"}}},
+                }
+            },
         },
     }
 
@@ -78,11 +83,13 @@ def get_all_dic_volume_names(client: DynamicClient, namespace: str) -> list[str]
             )
             if volume.exists
         ]
+
     return _fetch_volume_names(PersistentVolumeClaim) + _fetch_volume_names(VolumeSnapshot)
 
 
 def wait_for_data_import_cron_imported_digest(data_import_cron: DataImportCron) -> None:
     """Wait until a DataImportCron is up to date and records a SHA-256 image digest."""
+
     def _imported_digest() -> bool:
         cron_instance = data_import_cron.instance
         if cron_instance.status is None:
@@ -101,6 +108,7 @@ def wait_for_data_import_cron_imported_digest(data_import_cron: DataImportCron) 
             return False
         image_ref = annotations.get(DATA_IMPORT_CRON_IMAGE_STREAM_DOCKER_REF_ANNOTATION)
         return image_ref is not None and bool(re.search(pattern=r"@sha256:[0-9a-f]{64}$", string=image_ref))
+
     for sample in TimeoutSampler(
         wait_timeout=TIMEOUT_5MIN,
         sleep=TIMEOUT_5SEC,
@@ -119,6 +127,7 @@ def wait_for_existing_auto_update_data_import_crons(admin_client: DynamicClient,
         data_import_crons = get_data_import_crons(admin_client=_client, namespace=_namespace)
         extract_existing_dic_prefixes = {re.sub(DATA_IMPORT_CRON_SUFFIX, "", dic.name) for dic in data_import_crons}
         return list(set(_auto_boot_data_import_cron_prefixes) - extract_existing_dic_prefixes)
+
     sample = None
     auto_boot_data_import_cron_prefixes = matrix_auto_boot_data_import_cron_prefixes()
     try:

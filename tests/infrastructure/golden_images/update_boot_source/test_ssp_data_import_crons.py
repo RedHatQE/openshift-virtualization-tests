@@ -6,6 +6,13 @@ from ocp_resources.data_import_cron import DataImportCron
 from ocp_resources.data_source import DataSource
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
+from utilities.constants.architecture import MULTIARCH
+from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL, OS_FLAVOR_RHEL
+from utilities.constants.timeouts import (
+    TIMEOUT_2MIN,
+    TIMEOUT_5MIN,
+    TIMEOUT_5SEC,
+)
 
 from tests.infrastructure.golden_images.constants import (
     CUSTOM_DATA_IMPORT_CRON_NAME,
@@ -15,13 +22,6 @@ from tests.infrastructure.golden_images.update_boot_source.utils import (
     wait_for_created_volume_from_data_import_cron,
     wait_for_data_import_cron_imported_digest,
     wait_for_existing_auto_update_data_import_crons,
-)
-from utilities.constants.architecture import MULTIARCH
-from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL, OS_FLAVOR_RHEL
-from utilities.constants.timeouts import (
-    TIMEOUT_2MIN,
-    TIMEOUT_5MIN,
-    TIMEOUT_5SEC,
 )
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.ssp import wait_for_deleted_data_import_crons
