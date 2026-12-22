@@ -54,7 +54,7 @@ if TYPE_CHECKING:
     from ocp_resources.pod import Pod
 
 
-@fixture(scope="class")
+@fixture(scope="module")
 def shared_iscsi_workers(schedulable_nodes: list[Node]) -> list[Node]:
     """Select one schedulable worker per Windows VM."""
     workers = get_nodes_with_label(nodes=schedulable_nodes, label=WORKER_NODE_LABEL_KEY)[: len(WINDOWS_VMS)]
@@ -62,7 +62,7 @@ def shared_iscsi_workers(schedulable_nodes: list[Node]) -> list[Node]:
     return workers
 
 
-@fixture(scope="class")
+@fixture(scope="module")
 def workers_with_iscsi_prerequisites(shared_iscsi_workers: list[Node], workers_utility_pods: list[Pod]) -> list[Node]:
     """Validate iSCSI and multipath configuration on the selected workers."""
     for worker in shared_iscsi_workers:
@@ -75,6 +75,7 @@ def enabled_scsi_persistent_reservations(
     admin_client: DynamicClient,
     hco_namespace: Namespace,
     hyperconverged_resource_scope_module: HyperConverged,
+    workers_with_iscsi_prerequisites: list[Node],
 ) -> Iterator[None]:
     """Enable SCSI persistent reservations for the test module and restore the HCO afterward."""
     hco = hyperconverged_resource_scope_module
