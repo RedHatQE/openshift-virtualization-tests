@@ -1,4 +1,5 @@
 import logging
+import time
 
 import bitmath
 import pytest
@@ -23,6 +24,8 @@ from tests.observability.metrics.constants import (
     GUEST_LOAD_TIME_PERIODS,
     KUBEVIRT_CONSOLE_ACTIVE_CONNECTIONS_BY_VMI,
     KUBEVIRT_VM_CREATED_BY_POD_TOTAL,
+    KUBEVIRT_VM_INFO,
+    KUBEVIRT_VMI_INFO,
     KUBEVIRT_VMI_PHASE_TRANSITION_TIME_FROM_DELETION_SECONDS_COUNT_SUCCEEDED,
     KUBEVIRT_VMI_PHASE_TRANSITION_TIME_FROM_DELETION_SECONDS_SUM_SUCCEEDED,
     KUBEVIRT_VMI_STATUS_ADDRESSES,
@@ -36,6 +39,7 @@ from tests.observability.metrics.utils import (
     create_windows11_wsl2_vm,
     disk_file_system_info,
     enable_swap_fedora_vm,
+    get_metric_uid,
     get_vm_comparison_info_dict,
     get_vmi_guest_os_kernel_release_info_metric_from_vm,
     metric_result_output_dict_by_mountpoint,
@@ -87,6 +91,7 @@ from utilities.storage import (
 from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
+    migrate_vm_and_verify,
     running_vm,
 )
 from utilities.vnc_utils import VNCConnection
@@ -178,24 +183,55 @@ def single_metric_vm(single_metrics_namespace, unprivileged_client):
 
 @pytest.fixture()
 def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
-    """Yield a running Linux VM, not shared with any other test, for tests that stop,
-    delete, recreate, or migrate it. Deletes the VM (by name/namespace) at teardown.
-
-    Unique name per invocation: single_metrics_namespace is module-scoped and shared across
-    this module's tests, so a fixed name would let a prior test's not-yet-stale series
-    satisfy this test's queries.
+    """Yield a running Linux VM that no other test shares, so it can be stopped, deleted,
+    recreated or migrated. The context manager deletes the VM by name at teardown.
     """
-    vm = create_vms(
-        name_prefix=unique_name(name="test-vm-info-uid-lifecycle"),
-        namespace_name=single_metrics_namespace.name,
+    name = "vm-info-uid-lifecycle"
+    with VirtualMachineForTests(
+        name=name,
+        namespace=single_metrics_namespace.name,
+        body=fedora_vm_body(name=name),
         client=unprivileged_client,
-        vm_count=1,
-    )[0]
-    try:
+    ) as vm:
         running_vm(vm=vm)
         yield vm
-    finally:
-        vm.clean_up()
+
+
+@pytest.fixture()
+def single_metric_vm_uid(single_metric_vm):
+    return single_metric_vm.instance.metadata.uid
+
+
+@pytest.fixture()
+def single_metric_vmi_uid(single_metric_vm):
+    return single_metric_vm.vmi.instance.metadata.uid
+
+
+@pytest.fixture()
+def vm_info_uid_before_migration(prometheus, vm_for_info_metric_uid_lifecycle):
+    return get_metric_uid(
+        prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm_for_info_metric_uid_lifecycle.name)
+    )
+
+
+@pytest.fixture()
+def vmi_info_uid_before_migration(prometheus, vm_for_info_metric_uid_lifecycle):
+    return get_metric_uid(
+        prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm_for_info_metric_uid_lifecycle.name)
+    )
+
+
+@pytest.fixture()
+def live_migration_completed_at(
+    admin_client, vm_for_info_metric_uid_lifecycle, vm_info_uid_before_migration, vmi_info_uid_before_migration
+):
+    """Live migrate the VM and return the Unix time at which the migration completed.
+
+    The two `*_info_uid_before_migration` fixtures are requested only so that pytest records
+    the pre-migration uids before the migration starts.
+    """
+    migrate_vm_and_verify(vm=vm_for_info_metric_uid_lifecycle, client=admin_client)
+    return time.time()
 
 
 @pytest.fixture()

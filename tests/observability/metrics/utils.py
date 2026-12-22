@@ -572,7 +572,8 @@ def get_metric_labels_non_empty_value(prometheus: Prometheus, metric_name: str) 
     except TimeoutExpiredError:
         LOGGER.info(f"Metric value of: {metric_name} is: {sample}, expected value: non empty value.")
         raise
-    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    # Unreachable at runtime (TimeoutSampler raises on timeout); mypy cannot know that, so it needs
+    # an explicit raise to see that every path returns a str.
     raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty value")
 
 
@@ -601,9 +602,10 @@ def get_metric_uid(prometheus: Prometheus, metric_name: str) -> str:
                 if metric and metric.get("uid"):
                     return metric["uid"]
     except TimeoutExpiredError:
-        LOGGER.info(f"Metric {metric_name} did not report a non-empty uid, last result: {sample}")
+        LOGGER.error(f"Metric {metric_name} did not report a non-empty uid, last result: {sample}")
         raise
-    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    # Unreachable at runtime (TimeoutSampler raises on timeout); mypy cannot know that, so it needs
+    # an explicit raise to see that every path returns a str.
     raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty uid")
 
 
@@ -631,8 +633,6 @@ def wait_for_metric_label_value(prometheus: Prometheus, metric_name: str, label:
     except TimeoutExpiredError:
         LOGGER.error(f"Metric {metric_name} label {label} never equaled {expected_value}, last result: {sample}")
         raise
-    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
-    raise TimeoutExpiredError(value=f"Metric {metric_name} label {label} never equaled {expected_value}")
 
 
 def wait_for_fresh_metric_uid(prometheus: Prometheus, metric_name: str, since: float) -> str:
@@ -666,7 +666,8 @@ def wait_for_fresh_metric_uid(prometheus: Prometheus, metric_name: str, since: f
     except TimeoutExpiredError:
         LOGGER.error(f"Metric {metric_name} did not report a fresh sample since {since}, last result: {sample}")
         raise
-    # TimeoutSampler raises on exhaustion; guard iterators that end without a match.
+    # Unreachable at runtime (TimeoutSampler raises on timeout); mypy cannot know that, so it needs
+    # an explicit raise to see that every path returns a str.
     raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a fresh sample since {since}")
 
 

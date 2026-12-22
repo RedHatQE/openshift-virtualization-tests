@@ -1,5 +1,3 @@
-import time
-
 import pytest
 
 from tests.observability.metrics.constants import (
@@ -17,7 +15,7 @@ from tests.observability.metrics.utils import (
 )
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
 from utilities.monitoring import validate_metrics_value
-from utilities.virt import VirtualMachineForTests, fedora_vm_body, migrate_vm_and_verify, running_vm
+from utilities.virt import VirtualMachineForTests, fedora_vm_body, running_vm
 
 pytestmark = [pytest.mark.post_upgrade]
 
@@ -98,7 +96,9 @@ class TestVMIMetricsLinuxVms:
             values_to_compare=linux_vm_info_to_compare,
         )
 
-    def test_vm_info_and_vmi_info_uid_differ(self, prometheus, single_metric_vm):
+    def test_vm_info_and_vmi_info_uid_differ(
+        self, subtests, prometheus, single_metric_vm, single_metric_vm_uid, single_metric_vmi_uid
+    ):
         """
         Test that kubevirt_vm_info and kubevirt_vmi_info each report the correct Kubernetes uid
         for the same running VM, and that the two uid values differ.
@@ -107,12 +107,12 @@ class TestVMIMetricsLinuxVms:
 
         Preconditions:
             - Running Linux virtual machine
+            - The virtual machine's Kubernetes uid and the running VMI's Kubernetes uid, recorded
+              from their resource metadata
 
         Steps:
-            1. Record the virtual machine's Kubernetes uid and the running VMI's Kubernetes uid
-               from their resource metadata
-            2. Query kubevirt_vm_info for the virtual machine and record its uid label value
-            3. Query kubevirt_vmi_info for the virtual machine and record its uid label value
+            1. Query kubevirt_vm_info for the virtual machine and record its uid label value
+            2. Query kubevirt_vmi_info for the virtual machine and record its uid label value
 
         Expected:
             - The uid label value from kubevirt_vm_info equals the virtual machine's Kubernetes uid
@@ -120,19 +120,25 @@ class TestVMIMetricsLinuxVms:
             - The uid label value from kubevirt_vm_info does not equal the uid label value from
               kubevirt_vmi_info
         """
-        vm_uid = single_metric_vm.instance.metadata.uid
-        vmi_uid = single_metric_vm.vmi.instance.metadata.uid
         vm_info_uid = get_metric_uid(
             prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=single_metric_vm.name)
         )
         vmi_info_uid = get_metric_uid(
             prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=single_metric_vm.name)
         )
-        assert vm_info_uid == vm_uid, f"kubevirt_vm_info uid {vm_info_uid} != VM uid {vm_uid}"
-        assert vmi_info_uid == vmi_uid, f"kubevirt_vmi_info uid {vmi_info_uid} != VMI uid {vmi_uid}"
-        assert vm_info_uid != vmi_info_uid, (
-            f"kubevirt_vm_info uid {vm_info_uid} equals kubevirt_vmi_info uid {vmi_info_uid}"
-        )
+
+        with subtests.test(msg="kubevirt_vm_info uid equals the VM uid"):
+            assert vm_info_uid == single_metric_vm_uid, (
+                f"kubevirt_vm_info uid {vm_info_uid} != VM uid {single_metric_vm_uid}"
+            )
+        with subtests.test(msg="kubevirt_vmi_info uid equals the VMI uid"):
+            assert vmi_info_uid == single_metric_vmi_uid, (
+                f"kubevirt_vmi_info uid {vmi_info_uid} != VMI uid {single_metric_vmi_uid}"
+            )
+        with subtests.test(msg="kubevirt_vm_info uid differs from kubevirt_vmi_info uid"):
+            assert vm_info_uid != vmi_info_uid, (
+                f"kubevirt_vm_info uid {vm_info_uid} equals kubevirt_vmi_info uid {vmi_info_uid}"
+            )
 
     def test_join_vmi_memory_unused_bytes_with_vm_info_by_uid(self, prometheus, single_metric_vm):
         """
@@ -382,7 +388,13 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         )
 
     def test_vm_and_vmi_info_uid_unchanged_across_live_migration(
-        self, prometheus, admin_client, vm_for_info_metric_uid_lifecycle
+        self,
+        subtests,
+        prometheus,
+        vm_for_info_metric_uid_lifecycle,
+        vm_info_uid_before_migration,
+        vmi_info_uid_before_migration,
+        live_migration_completed_at,
     ):
         """
         Test that kubevirt_vm_info's and kubevirt_vmi_info's uid values remain unchanged after a
@@ -393,40 +405,40 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
         Preconditions:
             - Running Linux virtual machine, not shared with other tests in this module
             - Two worker nodes available for migration
+            - The virtual machine's kubevirt_vm_info and kubevirt_vmi_info uid label values
+              recorded
+            - The virtual machine live migrated to another node, with the migration completed
 
         Steps:
             1. Query kubevirt_vm_info for the virtual machine and record its uid label value
             2. Query kubevirt_vmi_info for the virtual machine and record its uid label value
-            3. Live migrate the virtual machine to another node and wait for the migration to
-               complete
-            4. Query kubevirt_vm_info for the virtual machine and record its uid label value
-            5. Query kubevirt_vmi_info for the virtual machine and record its uid label value
 
         Expected:
-            - The kubevirt_vm_info uid label value from step 4 equals the value from step 1, and
-              the kubevirt_vmi_info uid label value from step 5 equals the value from step 2
+            - The kubevirt_vm_info uid label value from step 1 equals the value recorded before
+              the migration, and the kubevirt_vmi_info uid label value from step 2 equals the
+              value recorded before the migration
         """
         vm = vm_for_info_metric_uid_lifecycle
-        vm_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
-        vmi_info_uid_1 = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name))
-
-        migrate_vm_and_verify(vm=vm, client=admin_client)
-        # A query's evaluation time is not the returned sample's scrape time: right after
-        # migration completes, a query can still return a sample scraped before migration
-        # started. Wait for a sample scraped after migration completed so this actually
-        # exercises the post-migration metric state instead of re-reading a stale one.
-        migration_completed_at = time.time()
-
-        vm_info_uid_2 = wait_for_fresh_metric_uid(
-            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name), since=migration_completed_at
+        # A query's evaluation time is not the returned sample's scrape time, so only accept
+        # samples scraped after the migration completed.
+        vm_info_uid_after_migration = wait_for_fresh_metric_uid(
+            prometheus=prometheus,
+            metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name),
+            since=live_migration_completed_at,
         )
-        vmi_info_uid_2 = wait_for_fresh_metric_uid(
-            prometheus=prometheus, metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name), since=migration_completed_at
+        vmi_info_uid_after_migration = wait_for_fresh_metric_uid(
+            prometheus=prometheus,
+            metric_name=KUBEVIRT_VMI_INFO.format(vm_name=vm.name),
+            since=live_migration_completed_at,
         )
 
-        assert vm_info_uid_2 == vm_info_uid_1, (
-            f"kubevirt_vm_info uid changed after live migration: {vm_info_uid_2} != {vm_info_uid_1}"
-        )
-        assert vmi_info_uid_2 == vmi_info_uid_1, (
-            f"kubevirt_vmi_info uid changed after live migration: {vmi_info_uid_2} != {vmi_info_uid_1}"
-        )
+        with subtests.test(msg="kubevirt_vm_info uid is unchanged"):
+            assert vm_info_uid_after_migration == vm_info_uid_before_migration, (
+                f"kubevirt_vm_info uid changed after live migration: "
+                f"{vm_info_uid_after_migration} != {vm_info_uid_before_migration}"
+            )
+        with subtests.test(msg="kubevirt_vmi_info uid is unchanged"):
+            assert vmi_info_uid_after_migration == vmi_info_uid_before_migration, (
+                f"kubevirt_vmi_info uid changed after live migration: "
+                f"{vmi_info_uid_after_migration} != {vmi_info_uid_before_migration}"
+            )
