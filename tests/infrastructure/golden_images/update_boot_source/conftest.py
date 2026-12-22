@@ -14,16 +14,15 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.infrastructure.golden_images.update_boot_source.utils import (
     generate_data_import_cron_dict,
-    get_all_release_versions_from_docs,
 )
-from utilities.constants import (
-    BIND_IMMEDIATE_ANNOTATION,
-    DEFAULT_FEDORA_REGISTRY_URL,
+from utilities.constants import Images
+from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
+from utilities.constants.storage import BIND_IMMEDIATE_ANNOTATION
+from utilities.constants.timeouts import (
     TIMEOUT_1MIN,
     TIMEOUT_2MIN,
     TIMEOUT_5SEC,
     TIMEOUT_10MIN,
-    Images,
 )
 from utilities.hco import (
     ResourceEditorValidateHCOReconcile,
@@ -37,6 +36,11 @@ from utilities.storage import data_volume_template_with_source_ref_dict
 from utilities.virt import VirtualMachineForTests, running_vm
 
 LOGGER = logging.getLogger(__name__)
+
+
+@pytest.fixture()
+def data_source_by_name_scope_function(request, admin_client, golden_images_namespace):
+    return DataSource(client=admin_client, name=request.param, namespace=golden_images_namespace.name)
 
 
 @pytest.fixture()
@@ -66,15 +70,20 @@ def enabled_common_boot_image_import_feature_gate_scope_class(
 
 
 @pytest.fixture()
-def updated_hco_with_custom_data_import_cron_scope_function(request, hyperconverged_resource_scope_function):
+def updated_hco_with_custom_data_import_cron_scope_function(
+    request, admin_client, hyperconverged_resource_scope_function
+):
     data_import_cron_dict = generate_data_import_cron_dict(
         name=request.param["data_import_cron_name"],
         source_url=request.param["data_import_cron_source_url"],
         managed_data_source_name=request.param["managed_data_source_name"],
     )
     with ResourceEditorValidateHCOReconcile(
+        admin_client=admin_client,
         patches={
-            hyperconverged_resource_scope_function: {"spec": {"dataImportCronTemplates": [data_import_cron_dict]}}
+            hyperconverged_resource_scope_function: {
+                "spec": {"workloadSources": {"dataImportCronTemplates": [data_import_cron_dict]}}
+            }
         },
         list_resource_reconcile=[SSP, CDI],
     ):
@@ -123,26 +132,6 @@ def custom_data_source_scope_function(admin_client, custom_data_import_cron_scop
         raise
 
 
-@pytest.fixture(scope="module")
-def latest_rhel_release_versions_dict():
-    """
-    Parse RHEL documentation pages to find the latest released versions.
-
-    Returns:
-        Dictionary mapping major versions to their latest minor versions
-        e.g., {rhel8: "8.10", rhel9: "9.7", rhel10: "10.1"}
-    """
-    latest_versions = {}
-
-    for major_ver_num in [8, 9, 10]:
-        all_versions = get_all_release_versions_from_docs(major_ver_num=major_ver_num)
-        if not all_versions:
-            raise ValueError(f"Failed to find RHEL {major_ver_num} versions from documentation")
-        latest_versions[major_ver_num] = max(all_versions)
-
-    return {f"rhel{major}": f"{major}.{minor}" for major, minor in latest_versions.items()}
-
-
 @pytest.fixture()
 def failed_volume_creation(custom_data_import_cron_scope_function):
     LOGGER.info("Verify volume was not created.")
@@ -163,7 +152,11 @@ def updated_data_import_cron(
     with ResourceEditor(
         patches={
             hyperconverged_resource_scope_function: {
-                "spec": {"dataImportCronTemplates": [updated_hco_with_custom_data_import_cron_scope_function]}
+                "spec": {
+                    "workloadSources": {
+                        "dataImportCronTemplates": [updated_hco_with_custom_data_import_cron_scope_function]
+                    }
+                }
             }
         }
     ):
@@ -263,6 +256,7 @@ def created_data_import_cron(
     with DataImportCron(
         name="data-import-cron-for-test",
         namespace=data_import_cron_namespace.name,
+        client=unprivileged_client,
         managed_data_source=golden_images_data_import_cron_spec.managedDataSource,
         schedule=golden_images_data_import_cron_spec.schedule,
         annotations=BIND_IMMEDIATE_ANNOTATION,

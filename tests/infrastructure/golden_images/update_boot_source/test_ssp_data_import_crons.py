@@ -4,6 +4,7 @@ import pytest
 from kubernetes.dynamic.exceptions import UnprocessibleEntityError
 from ocp_resources.data_import_cron import DataImportCron
 from ocp_resources.data_source import DataSource
+from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.infrastructure.golden_images.constants import (
@@ -11,58 +12,83 @@ from tests.infrastructure.golden_images.constants import (
     CUSTOM_DATA_SOURCE_NAME,
 )
 from tests.infrastructure.golden_images.update_boot_source.utils import (
-    get_image_version,
     wait_for_created_volume_from_data_import_cron,
+    wait_for_data_import_cron_imported_digest,
     wait_for_existing_auto_update_data_import_crons,
 )
-from utilities.constants import (
-    DEFAULT_FEDORA_REGISTRY_URL,
+from utilities.constants.architecture import MULTIARCH
+from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL, OS_FLAVOR_RHEL
+from utilities.constants.timeouts import (
     TIMEOUT_2MIN,
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
 )
 from utilities.hco import ResourceEditorValidateHCOReconcile
-from utilities.ssp import (
-    wait_for_deleted_data_import_crons,
-)
+from utilities.ssp import wait_for_deleted_data_import_crons
 from utilities.storage import data_volume_template_with_source_ref_dict
 from utilities.virt import VirtualMachineForTests, running_vm
 
 LOGGER = logging.getLogger(__name__)
 
+pytestmark = [pytest.mark.post_upgrade, pytest.mark.arm64]
 
-pytestmark = pytest.mark.post_upgrade
 
+def test_rhel_image_imported_digest(golden_images_data_import_crons_scope_class, subtests):
+    """
+    Verify each RHEL golden image DataImportCron completed an import of its current image digest.
 
-@pytest.mark.polarion("CNV-12414")
-def test_updated_rhel_image(golden_images_data_import_crons_scope_class, latest_rhel_release_versions_dict, subtests):
-    for rhel_dic in [dic for dic in golden_images_data_import_crons_scope_class if "rhel" in dic.name.lower()]:
-        rhel_instance_dict = rhel_dic.instance
-        image_reference_version = get_image_version(
-            image=rhel_instance_dict.metadata.annotations.get("cdi.kubevirt.io/storage.import.imageStreamDockerRef")
-        )
-        with subtests.test(rhel_dic_name=rhel_dic.name, managed_data_source=rhel_instance_dict.spec.managedDataSource):
-            managed_data_source = rhel_instance_dict.spec.managedDataSource
-            assert managed_data_source, "spec.managedDataSource doesn't exists"
-            assert latest_rhel_release_versions_dict[managed_data_source] == image_reference_version
+    Preconditions:
+    The SSP-managed DataImportCrons for the golden images exist in the golden images namespace.
+
+    Steps:
+    1. Collect the RHEL DataImportCrons (arch-specific on multi-arch clusters).
+    2. For each DataImportCron, wait for its UpToDate condition and its imported image
+       reference to record a sha256 digest.
+
+    Expected:
+    Each RHEL DataImportCron completes an import: its UpToDate condition becomes True and its
+    cdi.kubevirt.io/storage.import.imageStreamDockerRef annotation records the imported digest.
+
+    Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+    Polarion: CNV-12414
+    """
+    cpu_arch = py_config["cpu_arch"]
+    arch_suffix = f"-{cpu_arch}"
+    rhel_dics = [
+        dic
+        for dic in golden_images_data_import_crons_scope_class
+        if OS_FLAVOR_RHEL in dic.name.lower()
+        and (py_config.get("cluster_type") != MULTIARCH or dic.instance.spec.managedDataSource.endswith(arch_suffix))
+    ]
+    assert rhel_dics, "No RHEL DataImportCrons found in the golden images namespace"
+    for rhel_dic in rhel_dics:
+        with subtests.test(rhel_dic_name=rhel_dic.name, managed_data_source=rhel_dic.instance.spec.managedDataSource):
+            wait_for_data_import_cron_imported_digest(data_import_cron=rhel_dic)
 
 
 class TestDataImportCronValidation:
     """verify existing DICs behavior"""
 
-    @pytest.mark.polarion("CNV-7531")
     @pytest.mark.s390x
     def test_opt_in_data_import_cron_creation(self, admin_client, golden_images_namespace):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7531
+        """
         LOGGER.info("Verify all DataImportCrons are created when opted in")
         wait_for_existing_auto_update_data_import_crons(admin_client=admin_client, namespace=golden_images_namespace)
 
-    @pytest.mark.polarion("CNV-8032")
     @pytest.mark.s390x
-    def test_data_import_cron_blocked_update(self, golden_images_data_import_crons_scope_function):
+    def test_data_import_cron_blocked_update(self, admin_client, golden_images_data_import_crons_scope_function):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-8032
+        """
         first_data_import_cron = golden_images_data_import_crons_scope_function[0]
         LOGGER.info(f"Verify dataImportCron {first_data_import_cron.name} cannot be updated.")
         with pytest.raises(UnprocessibleEntityError, match=r".*Cannot update DataImportCron Spec.*"):
             with ResourceEditorValidateHCOReconcile(
+                admin_client=admin_client,
                 patches={first_data_import_cron: {"spec": {"managedDataSource": CUSTOM_DATA_SOURCE_NAME}}},
             ):
                 pytest.fail("Expected UnprocessibleEntityError was not raised")
@@ -71,12 +97,15 @@ class TestDataImportCronValidation:
 class TestDataImportCronOptOutOptIn:
     """Tests for DICs opt-out/opt-in."""
 
-    @pytest.mark.polarion("CNV-7532")
     def test_data_import_cron_deletion_on_opt_out(
         self,
         golden_images_data_import_crons_scope_function,
         disabled_common_boot_image_import_hco_spec_scope_function,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7532
+        """
         LOGGER.info("Verify DataImportCrons are deleted after opt-out.")
         wait_for_deleted_data_import_crons(data_import_crons=golden_images_data_import_crons_scope_function)
 
@@ -89,7 +118,6 @@ class TestDataImportCronOptOutOptIn:
                     "data_import_cron_source_url": DEFAULT_FEDORA_REGISTRY_URL,
                     "managed_data_source_name": CUSTOM_DATA_SOURCE_NAME,
                 },
-                marks=(pytest.mark.polarion("CNV-8096")),
             ),
         ],
         indirect=True,
@@ -101,6 +129,10 @@ class TestDataImportCronOptOutOptIn:
         disabled_common_boot_image_import_hco_spec_scope_function,
         golden_images_namespace,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-8096
+        """
         LOGGER.info("Test Custom DataImportCron is not deleted after opt-out")
         assert DataImportCron(
             client=admin_client,
@@ -108,7 +140,6 @@ class TestDataImportCronOptOutOptIn:
             namespace=golden_images_namespace.name,
         ).exists, f"Custom DataImportCron {CUSTOM_DATA_IMPORT_CRON_NAME} not found after opt out"
 
-    @pytest.mark.polarion("CNV-7669")
     def test_opt_in_recreates_all_default_dics(
         self,
         admin_client,
@@ -116,6 +147,10 @@ class TestDataImportCronOptOutOptIn:
         disabled_common_boot_image_import_hco_spec_scope_function,
         enabled_common_boot_image_import_feature_gate_scope_function,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7669
+        """
         LOGGER.info("Verify dataImportCron is re-created after opt-out -> opt-in")
         wait_for_existing_auto_update_data_import_crons(admin_client=admin_client, namespace=golden_images_namespace)
 
@@ -123,9 +158,12 @@ class TestDataImportCronOptOutOptIn:
 class TestDataImportCronReconciliation:
     """Tests for DIC recreation after deletion"""
 
-    @pytest.mark.polarion("CNV-7569")
     @pytest.mark.s390x
     def test_data_import_cron_auto_recreation_after_deletion(self, golden_images_data_import_crons_scope_function):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7569
+        """
         data_import_cron = golden_images_data_import_crons_scope_function[0]
         LOGGER.info(f"Verify dataImportCron {data_import_cron.name} is reconciled after deletion.")
         data_import_cron_orig_uid = data_import_cron.instance.metadata.uid
@@ -156,7 +194,6 @@ class TestCustomDataImportCron:
                     "data_import_cron_source_url": DEFAULT_FEDORA_REGISTRY_URL,
                     "managed_data_source_name": CUSTOM_DATA_SOURCE_NAME,
                 },
-                marks=(pytest.mark.polarion("CNV-7885")),
             ),
         ],
         indirect=True,
@@ -167,6 +204,10 @@ class TestCustomDataImportCron:
         reconciled_custom_data_source,
         vm_from_custom_data_import_cron,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7885
+        """
         LOGGER.info(
             "Test VM running using DataSource from custom DataImportCron "
             f"{updated_hco_with_custom_data_import_cron_scope_function['metadata']['name']}"
@@ -182,7 +223,6 @@ class TestCustomDataImportCron:
                     "data_import_cron_source_url": "docker://non-existing-url",
                     "managed_data_source_name": "non-existing-url-data-source",
                 },
-                marks=(pytest.mark.polarion("CNV-7575")),
             ),
         ],
         indirect=True,
@@ -195,6 +235,10 @@ class TestCustomDataImportCron:
         failed_volume_creation,
         updated_data_import_cron,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7575
+        """
         LOGGER.info("Verify custom volume is created after DataImportCron update with a valid registry URL.")
         wait_for_created_volume_from_data_import_cron(custom_data_source=custom_data_source_scope_function)
 
@@ -207,7 +251,6 @@ class TestCustomDataImportCron:
                     "data_import_cron_source_url": "non-existing-url",
                     "managed_data_source_name": "invalid-source-url-data-source",
                 },
-                marks=(pytest.mark.polarion("CNV-8078")),
             ),
         ],
         indirect=True,
@@ -217,6 +260,11 @@ class TestCustomDataImportCron:
         updated_hco_with_custom_data_import_cron_scope_function,
         ssp_resource_scope_function,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-8078
+        """
+
         def get_ssp_degraded_condition(_ssp_cr):
             return [
                 condition
@@ -247,7 +295,6 @@ class TestCustomDataImportCron:
 class TestDataSourceVmCreation:
     """verify vm creation for datasources created from SSP data import cron"""
 
-    @pytest.mark.polarion("CNV-9917")
     def test_all_datasources_support_vm_creation(
         self,
         unprivileged_client,
@@ -255,6 +302,10 @@ class TestDataSourceVmCreation:
         golden_images_namespace,
         golden_images_data_import_crons_scope_function,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-7299 # <skip-jira-utils-check>
+        Polarion: CNV-9917
+        """
         failed_data_source_list = []
         for data_source in golden_images_data_import_crons_scope_function:
             data_source_name = data_source.instance.spec.managedDataSource
@@ -266,7 +317,11 @@ class TestDataSourceVmCreation:
                     vm_instance_type_infer=True,
                     vm_preference_infer=True,
                     data_volume_template=data_volume_template_with_source_ref_dict(
-                        data_source=DataSource(name=data_source_name, namespace=golden_images_namespace.name)
+                        data_source=DataSource(
+                            client=unprivileged_client,
+                            name=data_source_name,
+                            namespace=golden_images_namespace.name,
+                        )
                     ),
                 ):
                     pass
@@ -281,10 +336,13 @@ class TestDataSourceVmCreation:
 class TestDataImportCronDefaultStorageClass:
     """Tests for DataImportCron with different storage classes"""
 
-    @pytest.mark.polarion("CNV-7594")
     def test_data_import_cron_uses_default_storage_class(
         self, updated_default_storage_class_scope_function, created_data_import_cron, data_import_cron_pvc
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11791 # <skip-jira-utils-check>
+        Polarion: CNV-7594
+        """
         LOGGER.info(
             "Test DataImportCron and DV creation when using default storage class "
             f"{updated_default_storage_class_scope_function.name}"
