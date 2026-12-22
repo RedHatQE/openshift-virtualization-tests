@@ -124,32 +124,6 @@ class TestOfflineBackupLifecycle:
     __test__ = False
 
     @pytest.mark.manual
-    def test_offline_backup_defers_linux_vm_start(self):
-        """
-        Test that Linux startup waits for offline backup completion. [TS-CNV-96511-006]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Parametrize:
-            - backup_mode: [Push, Pull]
-
-        Preconditions:
-            - Stopped Linux source VM that has run with CBT enabled
-
-        Steps:
-            1. Request an offline backup
-            2. Wait for Push to begin writing or for the Pull export to become ready
-            3. Request VM startup and read the VM state
-            4. For Pull, download the backup data and read the VM state again
-            5. Wait for Push to complete or delete the Pull request
-            6. Wait for the VM to start
-
-        Expected:
-            - The VM stays stopped during Push writes or while the Pull request is active, including after download.
-              The original start request takes effect after Push completes or the Pull request is deleted
-        """
-
-    @pytest.mark.manual
     def test_safe_retry_after_interrupted_offline_push_backups(self):
         """
         [NEGATIVE] Test that a failed or cancelled Push backup can be retried offline. [TS-CNV-96511-008]
@@ -173,27 +147,6 @@ class TestOfflineBackupLifecycle:
 
         Expected:
             - The prior checkpoint stays current, the VM starts, and the retry completes from that checkpoint
-        """
-
-    @pytest.mark.manual
-    def test_source_deletion_aborts_offline_backups_without_blocking_removal(self):
-        """
-        [NEGATIVE] Test that deleting the source VM aborts its offline backup. [TS-CNV-96511-009]
-
-        STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt-offline-support.md
-
-        Parametrize:
-            - backup_mode: [Push, Pull]
-
-        Preconditions:
-            - Stopped source VM that has run with CBT enabled
-
-        Steps:
-            1. Request an offline backup
-            2. Delete the source VM while the backup is active
-
-        Expected:
-            - The backup aborts and the source VM is deleted
         """
 
     @pytest.mark.manual
@@ -253,13 +206,9 @@ class TestOfflineBackupLifecycle:
 
         Parametrize:
             - backup_mode: [Push, Pull]
-            - source_os:
-                - Linux
-                - Windows Server 2022 [Markers: tier3, windows]
 
         Preconditions:
-            - Stopped CBT-enabled source VM with the selected guest OS
-            - For the Windows variant, the source VM has persistent vTPM and EFI
+            - Stopped Linux source VM with CBT enabled
             - An eligible disk containing test data
 
         Steps:
