@@ -40,7 +40,7 @@ def test_cdi_uploadproxy_route_owner_references(admin_client, hco_namespace):
             {
                 "dv_name": "cnv-2018",
                 "source": "upload",
-                "dv_size": Images.Cirros.DEFAULT_DV_SIZE,
+                "dv_size": Images.Alpine.DEFAULT_DV_SIZE,
                 "wait": False,
             },
             marks=(pytest.mark.polarion("CNV-2018")),
