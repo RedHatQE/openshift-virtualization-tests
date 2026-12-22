@@ -26,7 +26,9 @@ def enabled_common_boot_image_import_feature_gate_scope_function(
     admin_client, hyperconverged_resource_scope_function, golden_images_namespace
 ):
     enable_common_boot_image_import_feature_gate_wait_for_data_import_cron(
-        hco_resource=hyperconverged_resource_scope_function, admin_client=admin_client, namespace=golden_images_namespace
+        hco_resource=hyperconverged_resource_scope_function,
+        admin_client=admin_client,
+        namespace=golden_images_namespace,
     )
 
 
@@ -41,12 +43,20 @@ def enabled_common_boot_image_import_feature_gate_scope_class(
 
 @pytest.fixture()
 def golden_images_persistent_volume_claims_scope_function(golden_images_namespace):
-    return list(PersistentVolumeClaim.get(namespace=golden_images_namespace.name, label_selector=RESOURCE_MANAGED_BY_DATA_IMPORT_CRON_LABEL))
+    return list(
+        PersistentVolumeClaim.get(
+            namespace=golden_images_namespace.name, label_selector=RESOURCE_MANAGED_BY_DATA_IMPORT_CRON_LABEL
+        )
+    )
 
 
 @pytest.fixture()
 def golden_images_volume_snapshot_scope_function(golden_images_namespace):
-    return list(VolumeSnapshot.get(namespace=golden_images_namespace.name, label_selector=RESOURCE_MANAGED_BY_DATA_IMPORT_CRON_LABEL))
+    return list(
+        VolumeSnapshot.get(
+            namespace=golden_images_namespace.name, label_selector=RESOURCE_MANAGED_BY_DATA_IMPORT_CRON_LABEL
+        )
+    )
 
 
 @pytest.fixture()
@@ -57,19 +67,27 @@ def updated_hco_with_custom_data_import_cron_scope_function(request, hyperconver
         managed_data_source_name=request.param["managed_data_source_name"],
     )
     with ResourceEditorValidateHCOReconcile(
-        patches={hyperconverged_resource_scope_function: {"spec": {"dataImportCronTemplates": [data_import_cron_dict]}}},
+        patches={
+            hyperconverged_resource_scope_function: {"spec": {"dataImportCronTemplates": [data_import_cron_dict]}}
+        },
         list_resource_reconcile=[SSP, CDI],
     ):
         yield data_import_cron_dict
 
 
 @pytest.fixture()
-def custom_data_import_cron_scope_function(admin_client, golden_images_namespace, updated_hco_with_custom_data_import_cron_scope_function):
+def custom_data_import_cron_scope_function(
+    admin_client, golden_images_namespace, updated_hco_with_custom_data_import_cron_scope_function
+):
     expected_data_import_cron_name = updated_hco_with_custom_data_import_cron_scope_function["metadata"]["name"]
     for sample in TimeoutSampler(
         wait_timeout=TIMEOUT_2MIN,
         sleep=5,
-        func=lambda: list(DataImportCron.get(dyn_client=admin_client, name=expected_data_import_cron_name, namespace=golden_images_namespace.name)),
+        func=lambda: list(
+            DataImportCron.get(
+                dyn_client=admin_client, name=expected_data_import_cron_name, namespace=golden_images_namespace.name
+            )
+        ),
         exceptions_dict={NotFoundError: []},
     ):
         if sample:
@@ -80,9 +98,17 @@ def custom_data_import_cron_scope_function(admin_client, golden_images_namespace
 def custom_data_source_scope_function(admin_client, custom_data_import_cron_scope_function):
     custom_data_source_name = custom_data_import_cron_scope_function.instance.spec.managedDataSource
     try:
-        return list(DataSource.get(dyn_client=admin_client, name=custom_data_source_name, namespace=custom_data_import_cron_scope_function.namespace))[0]
+        return list(
+            DataSource.get(
+                dyn_client=admin_client,
+                name=custom_data_source_name,
+                namespace=custom_data_import_cron_scope_function.namespace,
+            )
+        )[0]
     except NotFoundError:
-        LOGGER.error(f"DataSource {custom_data_source_name} is not found under {custom_data_import_cron_scope_function.namespace} namespace.")
+        LOGGER.error(
+            f"DataSource {custom_data_source_name} is not found under {custom_data_import_cron_scope_function.namespace} namespace."
+        )
         raise
 
 
@@ -90,4 +116,7 @@ def custom_data_source_scope_function(admin_client, custom_data_import_cron_scop
 def failed_volume_creation(custom_data_import_cron_scope_function):
     LOGGER.info("Verify volume was not created.")
     from utilities.ssp import wait_for_condition_message_value
-    wait_for_condition_message_value(resource=custom_data_import_cron_scope_function, expected_message="No current import")
+
+    wait_for_condition_message_value(
+        resource=custom_data_import_cron_scope_function, expected_message="No current import"
+    )

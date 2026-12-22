@@ -1,17 +1,15 @@
 import logging
 
 import pytest
-from ocp_resources.data_import_cron import DataImportCron
 from pytest_testconfig import py_config
-from timeout_sampler import TimeoutExpiredError, TimeoutSampler
+from utilities.constants.architecture import MULTIARCH
+from utilities.constants.images import OS_FLAVOR_RHEL
 
 from tests.infrastructure.golden_images.constants import CUSTOM_DATA_SOURCE_NAME
 from tests.infrastructure.golden_images.update_boot_source.utils import (
     wait_for_data_import_cron_imported_digest,
     wait_for_existing_auto_update_data_import_crons,
 )
-from utilities.constants.architecture import MULTIARCH
-from utilities.constants.images import OS_FLAVOR_RHEL
 
 LOGGER = logging.getLogger(__name__)
 pytestmark = [pytest.mark.post_upgrade, pytest.mark.arm64]
@@ -21,7 +19,8 @@ def test_rhel_image_imported_digest(golden_images_data_import_crons_scope_class,
     """Verify each RHEL golden image DataImportCron records its imported digest."""
     arch_suffix = f"-{py_config['cpu_arch']}"
     rhel_dics = [
-        dic for dic in golden_images_data_import_crons_scope_class
+        dic
+        for dic in golden_images_data_import_crons_scope_class
         if OS_FLAVOR_RHEL in dic.name.lower()
         and (py_config.get("cluster_type") != MULTIARCH or dic.instance.spec.managedDataSource.endswith(arch_suffix))
     ]
