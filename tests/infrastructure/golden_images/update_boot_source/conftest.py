@@ -16,7 +16,6 @@ from tests.infrastructure.golden_images.update_boot_source.utils import (
     generate_data_import_cron_dict,
     get_all_dic_volume_names,
 )
-
 from utilities.constants import (
     BIND_IMMEDIATE_ANNOTATION,
     DEFAULT_FEDORA_REGISTRY_URL,
