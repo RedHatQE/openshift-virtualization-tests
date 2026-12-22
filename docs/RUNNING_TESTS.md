@@ -307,7 +307,7 @@ the port:
 
 > **Note:** `remote-pdb` is in the `dev` dependency group and is omitted from `--no-dev` container
 > images. Before setting `CNV_REMOTE_PDB=1` in a pod or container run, install it
-> (`uv pip install remote-pdb` or sync with dev dependencies via `uv sync`); otherwise the remote
+> (`uv pip install remote-pdb`, or sync via `uv sync` / `uv sync --extra all`); otherwise the remote
 > debugging helpers raise `ImportError`.
 
 `oc port-forward` must stay alive while the client connects — run it in the background (or a

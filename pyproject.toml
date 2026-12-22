@@ -152,6 +152,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Dependencies for utilities unit testing
+# Keep in sync with [project.optional-dependencies].all
 utilities-test = [
   "pytest>=9.0.0",
   "pytest-cov>=4.1.0",
@@ -159,6 +160,19 @@ utilities-test = [
   "pytest-xdist>=3.5.0",
   "pytest-timeout>=2.2.0",
   "pytest-watch>=4.2.0",
+]
+# All optional and dev dependencies (listed explicitly because project.name changes on release branch cuts)
+all = [
+  "ipdb>=0.13.13",
+  "ipython>=8.12.3",
+  "pygithub>=2.9.1",
+  "pytest>=9.0.0",
+  "pytest-cov>=4.1.0",
+  "pytest-mock>=3.14.0",
+  "pytest-timeout>=2.2.0",
+  "pytest-watch>=4.2.0",
+  "pytest-xdist>=3.5.0",
+  "remote-pdb>=2.1.0",
 ]
 
 [project.scripts]
@@ -170,6 +184,7 @@ compare-coderabbit-decisions = "scripts.tests_analyzer.compare_coderabbit_decisi
 packages = ["libs", "scripts", "tests", "utilities"]
 
 [dependency-groups]
+# Keep in sync with [project.optional-dependencies].all
 dev = [
     "ipdb>=0.13.13",
     "ipython>=8.12.3",

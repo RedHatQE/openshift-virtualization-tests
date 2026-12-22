@@ -23,6 +23,8 @@ from utilities.debug import (
     remote_post_mortem,
 )
 
+_MISSING_REMOTE_PDB_MATCH = "remote-pdb.*dev.*--extra all.*uv pip install remote-pdb"
+
 
 class _FakeRemotePdb:
     """RemotePdb stand-in recording constructor arguments and interaction state."""
@@ -224,7 +226,7 @@ class TestRemoteDebuggerConstruction:
 
     def test_missing_remote_pdb_raises_import_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
-        with pytest.raises(expected_exception=ImportError, match="remote-pdb.*dev.*uv pip install remote-pdb"):
+        with pytest.raises(expected_exception=ImportError, match=_MISSING_REMOTE_PDB_MATCH):
             utilities.debug._remote_debugger()
 
 
@@ -265,7 +267,7 @@ class TestRemoteBreakpoint:
     def test_missing_remote_pdb_raises_import_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name="CNV_REMOTE_PDB", value="1")
         monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
-        with pytest.raises(expected_exception=ImportError, match="remote-pdb.*dev.*uv pip install remote-pdb"):
+        with pytest.raises(expected_exception=ImportError, match=_MISSING_REMOTE_PDB_MATCH):
             remote_breakpoint()
 
 
@@ -329,5 +331,5 @@ class TestRemotePostMortem:
     def test_missing_remote_pdb_raises_import_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name="CNV_REMOTE_PDB", value="1")
         monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
-        with pytest.raises(expected_exception=ImportError, match="remote-pdb.*dev.*uv pip install remote-pdb"):
+        with pytest.raises(expected_exception=ImportError, match=_MISSING_REMOTE_PDB_MATCH):
             remote_post_mortem(exception=_captured_exception())
