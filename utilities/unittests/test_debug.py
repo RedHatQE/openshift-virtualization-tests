@@ -6,8 +6,11 @@ https://github.com/RedHatQE/mtv-api-tests/blob/main/utilities/debug.py).
 """
 
 import bdb
+import builtins
 import socket
 import sys
+from importlib import reload
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -55,8 +58,8 @@ class _FakeRemotePdb:
 
 @pytest.fixture(autouse=True)
 def fake_remote_pdb(monkeypatch: pytest.MonkeyPatch):
-    """Replace RemotePdb so no real socket listener is opened by any test."""
-    monkeypatch.setattr(utilities.debug, "RemotePdb", _FakeRemotePdb)
+    """Replace _REMOTE_PDB_CLS so no real socket listener is opened by any test."""
+    monkeypatch.setattr(utilities.debug, "_REMOTE_PDB_CLS", _FakeRemotePdb)
     _FakeRemotePdb.last_instance = None
 
 
@@ -91,6 +94,58 @@ class TestNoOpWhenDisabled:
         monkeypatch.delenv("CNV_REMOTE_PDB", raising=False)
         remote_post_mortem(exception=_captured_exception())
         assert _FakeRemotePdb.last_instance is None, "Disabled post-mortem must not open a listener"
+
+    def test_breakpoint_is_noop_when_disabled_and_remote_pdb_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(name="CNV_REMOTE_PDB", raising=False)
+        monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
+        mock_remote_debugger = MagicMock()
+        monkeypatch.setattr(target=utilities.debug, name="_remote_debugger", value=mock_remote_debugger)
+        remote_breakpoint()
+        mock_remote_debugger.assert_not_called()
+
+    def test_post_mortem_is_noop_when_disabled_and_remote_pdb_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(name="CNV_REMOTE_PDB", raising=False)
+        monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
+        mock_remote_debugger = MagicMock()
+        monkeypatch.setattr(target=utilities.debug, name="_remote_debugger", value=mock_remote_debugger)
+        remote_post_mortem(exception=_captured_exception())
+        mock_remote_debugger.assert_not_called()
+
+
+class TestOptionalRemotePdbImport:
+    def test_missing_remote_pdb_sets_class_to_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_import = builtins.__import__
+
+        def fake_import(name: str, *args, **kwargs):
+            if name == "remote_pdb":
+                raise ModuleNotFoundError("No module named 'remote_pdb'", name="remote_pdb")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as scoped_monkeypatch:
+                scoped_monkeypatch.setitem(dic=sys.modules, name="remote_pdb", value=None)
+                scoped_monkeypatch.setattr(target=builtins, name="__import__", value=fake_import)
+                reloaded = reload(utilities.debug)
+                assert reloaded._REMOTE_PDB_CLS is None, "Missing remote_pdb must set _REMOTE_PDB_CLS to None"
+        finally:
+            reload(utilities.debug)
+
+    def test_transitive_module_not_found_is_not_masked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_import = builtins.__import__
+
+        def fake_import(name: str, *args, **kwargs):
+            if name == "remote_pdb":
+                raise ModuleNotFoundError("No module named 'broken_dep'", name="broken_dep")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            with monkeypatch.context() as scoped_monkeypatch:
+                scoped_monkeypatch.setitem(dic=sys.modules, name="remote_pdb", value=None)
+                scoped_monkeypatch.setattr(target=builtins, name="__import__", value=fake_import)
+                with pytest.raises(expected_exception=ModuleNotFoundError, match="broken_dep"):
+                    reload(utilities.debug)
+        finally:
+            reload(utilities.debug)
 
 
 class TestRemoteDebuggerConstruction:
@@ -167,6 +222,11 @@ class TestRemoteDebuggerConstruction:
         with pytest.raises(ValueError, match="REMOTE_PDB_PORT must be an integer"):
             utilities.debug._remote_debugger()
 
+    def test_missing_remote_pdb_raises_import_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
+        with pytest.raises(expected_exception=ImportError, match="remote-pdb.*dev.*uv pip install remote-pdb"):
+            utilities.debug._remote_debugger()
+
 
 class TestRemoteBreakpoint:
     def test_set_trace_receives_caller_frame(self, monkeypatch: pytest.MonkeyPatch):
@@ -192,7 +252,7 @@ class TestRemoteBreakpoint:
             def set_trace(self, frame=None) -> None:
                 raise ConnectionResetError("connection reset by peer")
 
-        monkeypatch.setattr(utilities.debug, "RemotePdb", _DisconnectingPdb)
+        monkeypatch.setattr(utilities.debug, "_REMOTE_PDB_CLS", _DisconnectingPdb)
         with pytest.raises(bdb.BdbQuit, match="connection lost"):
             remote_breakpoint()
 
@@ -200,6 +260,12 @@ class TestRemoteBreakpoint:
         monkeypatch.setenv("CNV_REMOTE_PDB", "1")
         monkeypatch.setattr(utilities.debug.inspect, "currentframe", lambda: None)
         with pytest.raises(RuntimeError, match="Could not resolve the caller frame"):
+            remote_breakpoint()
+
+    def test_missing_remote_pdb_raises_import_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(name="CNV_REMOTE_PDB", value="1")
+        monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
+        with pytest.raises(expected_exception=ImportError, match="remote-pdb.*dev.*uv pip install remote-pdb"):
             remote_breakpoint()
 
 
@@ -242,7 +308,7 @@ class TestRemotePostMortem:
                 super().__init__(host=host, port=port, patch_stdstreams=patch_stdstreams)
                 self.quitting = True
 
-        monkeypatch.setattr(utilities.debug, "RemotePdb", _QuittingPdb)
+        monkeypatch.setattr(utilities.debug, "_REMOTE_PDB_CLS", _QuittingPdb)
         with pytest.raises(bdb.BdbQuit, match="was quit or disconnected"):
             remote_post_mortem(exception=_captured_exception())
 
@@ -256,6 +322,12 @@ class TestRemotePostMortem:
             def interaction(self, frame=None, tb_or_exc=None, **legacy_kwargs) -> None:
                 raise BrokenPipeError("broken pipe")
 
-        monkeypatch.setattr(utilities.debug, "RemotePdb", _DisconnectingPdb)
+        monkeypatch.setattr(utilities.debug, "_REMOTE_PDB_CLS", _DisconnectingPdb)
         with pytest.raises(bdb.BdbQuit, match="connection lost"):
+            remote_post_mortem(exception=_captured_exception())
+
+    def test_missing_remote_pdb_raises_import_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(name="CNV_REMOTE_PDB", value="1")
+        monkeypatch.setattr(target=utilities.debug, name="_REMOTE_PDB_CLS", value=None)
+        with pytest.raises(expected_exception=ImportError, match="remote-pdb.*dev.*uv pip install remote-pdb"):
             remote_post_mortem(exception=_captured_exception())

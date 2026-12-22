@@ -85,8 +85,12 @@ CLIENT_PID=$!
 echo "bt" > "$FIFO"; sleep 1.5; cat "$OUT"
 ```
 
-For pod runs, forward the port first — pass the pod's namespace, or `oc port-forward`
-searches only your current namespace and will not find the pod:
+For pod runs, note that `remote-pdb` is in the `dev` dependency group and is omitted from
+`--no-dev` container images. Verify it is installed (`uv pip show remote-pdb`) and install it
+(`uv pip install remote-pdb`, or sync with dev dependencies via `uv sync`) before setting
+`CNV_REMOTE_PDB=1` in a pod/container run — otherwise the remote debugging helpers raise
+`ImportError`. Once installed, forward the port first — pass the pod's namespace, or
+`oc port-forward` searches only your current namespace and will not find the pod:
 
 ```bash
 oc port-forward -n "$pod_namespace" "pod/$pod_name" "$port:$port" &
@@ -144,3 +148,7 @@ matching process, not just this client. Remove the private client directory (`rm
 - An abrupt disconnect behaves like `q` (EOF → pdb `set_quit`), it does not hang the run.
 - If nothing connects, confirm the run actually has `CNV_REMOTE_PDB=1` — both helpers are
   silent no-ops without it, and the run finishes normally.
+- `remote-pdb` is in the `dev` dependency group (omitted from `--no-dev` container images).
+  If a run fails or exits with an `ImportError` mentioning `remote-pdb` and the `dev` group,
+  check `uv pip show remote-pdb` and install it with `uv pip install remote-pdb` (or `uv sync`
+  with dev dependencies) before retrying with `CNV_REMOTE_PDB=1`.
