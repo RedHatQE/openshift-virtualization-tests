@@ -257,6 +257,7 @@ reviews:
       - "WIP"
     base_branches:
       - main
+      - cnv-5.0
       - cnv-4.22
       - cnv-4.21
       - cnv-4.20
@@ -296,7 +297,6 @@ reviews:
     # GitHub checks integration
     github-checks:
       enabled: true
-      timeout_ms: 90000
     # Disabled tools (no JS/TS, PHP, Ruby, Kotlin, Rust, or Terraform in this repo)
     biome:
       enabled: false
