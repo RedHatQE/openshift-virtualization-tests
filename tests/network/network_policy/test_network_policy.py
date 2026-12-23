@@ -20,7 +20,7 @@ def test_network_policy_deny_all_http(
     admin_client,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-718 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-5007 # <skip-jira-utils-check>
     Polarion: CNV-369
     """
     pod_ips = network_policy_vma.vmi.get_virt_launcher_pod(privileged_client=admin_client).instance.status.podIPs
@@ -46,7 +46,7 @@ def test_network_policy_allow_single_http_port(
     single_http_port_net_policy,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-718 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-5007 # <skip-jira-utils-check>
     Polarion: CNV-2775
     """
     pod_ips = network_policy_vma.vmi.get_virt_launcher_pod(privileged_client=admin_client).instance.status.podIPs
@@ -79,7 +79,7 @@ def test_network_policy_allow_all_http(
     allow_all_http_ports,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-718 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-5007 # <skip-jira-utils-check>
     Polarion: CNV-2774
     """
     pod_ips = network_policy_vma.vmi.get_virt_launcher_pod(privileged_client=admin_client).instance.status.podIPs
