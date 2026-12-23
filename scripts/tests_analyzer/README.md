@@ -384,7 +384,7 @@ Shell wrapper for CI integration.
 ## Security Features
 
 - **Strict repo name validation** - Prevents command injection
-- **Token never embedded in URLs** - Prevents exposure in logs
+- **Token sent in headers, redacted from logs** - GitHub API requests pass the token in Authorization headers; clone URL credentials and raw tokens are redacted as `<redacted>` in logged error/warning messages
 - **Symlink validation** - Prevents path traversal
 - **Response size limits** - Prevents memory exhaustion
 - **Timeouts on all subprocess calls** - Prevents hangs
