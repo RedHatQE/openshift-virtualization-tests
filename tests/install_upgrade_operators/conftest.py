@@ -295,12 +295,23 @@ def jira_88737_open():
     return is_jira_open(jira_id="CNV-88737")
 
 
+@pytest.fixture(scope="session")
+def passt_enabled_in_hco_and_jira_92995_open(hyperconverged_resource_scope_session):
+    annotations = hyperconverged_resource_scope_session.instance.metadata.annotations or {}
+    hco_annotated = annotations.get("hco.kubevirt.io/deployPasstNetworkBinding") == "true"
+    return hco_annotated and is_jira_open(jira_id="CNV-92995")
+
+
 @pytest.fixture()
-def expected_value(request, is_s390x_cluster):
+def expected_value(request, is_s390x_cluster, hyperconverged_resource_scope_session):
     expected = request.param.copy()
-    if expected == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES and is_s390x_cluster:
-        expected |= S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
-    if expected == HCO_DEFAULT_FEATUREGATES:
+    if request.param == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES:
+        if is_s390x_cluster:
+            expected |= S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
+        hco_fgs = hyperconverged_resource_scope_session.instance.to_dict()["spec"].get("featureGates", {})
+        if hco_fgs.get("declarativeHotplugVolumes", False):
+            expected = (expected - {"HotplugVolumes"}) | {"DeclarativeHotplugVolumes"}
+    elif request.param == HCO_DEFAULT_FEATUREGATES:
         if py_config["cluster_type"] == MULTIARCH:
             expected[ENABLE_MULTI_ARCH_BOOT_IMAGE_IMPORT] = FG_ENABLED
     return expected
