@@ -1351,7 +1351,7 @@ def _read_pull_export(pod: Pod, endpoint: str, offset: int, length: int) -> str:
 
 def _pull_token_assignment() -> str:
     """Return a shell assignment that reads the mounted export token."""
-    return f"token=$(tr -d '[:space:]' < {quote(CBT_PULL_TOKEN_PATH)}); test -n \"$token\""
+    return f"token=$(tr -d '[:space:]' < {quote(s=CBT_PULL_TOKEN_PATH)}); test -n \"$token\""
 
 
 def _curl_export_command(endpoint: str, offset: int, length: int) -> str:
@@ -1359,7 +1359,10 @@ def _curl_export_command(endpoint: str, offset: int, length: int) -> str:
     joiner = "&" if "?" in endpoint else "?"
     base = f"{endpoint}{joiner}x-kubevirt-export-token="
     query = f"&offset={offset}&length={length}"
-    return f'curl -s -L --fail --show-error --cacert {quote(CBT_PULL_CA_CERT_PATH)} {quote(base)}"$token"{quote(query)}'
+    return (
+        f"curl -s -L --fail --show-error --cacert {quote(s=CBT_PULL_CA_CERT_PATH)} "
+        f'{quote(s=base)}"$token"{quote(s=query)}'
+    )
 
 
 def _write_pull_chunks(
@@ -1370,7 +1373,8 @@ def _write_pull_chunks(
 ) -> None:
     """Write pull data chunks onto the target, a batch at a time."""
     for batch_start in range(0, len(chunks), CBT_PULL_DOWNLOAD_BATCH_SIZE):
-        batch = chunks[batch_start : batch_start + CBT_PULL_DOWNLOAD_BATCH_SIZE]
+        next_batch_start = batch_start + CBT_PULL_DOWNLOAD_BATCH_SIZE
+        batch = chunks[batch_start:next_batch_start]
         batch_end = batch_start + len(batch)
         LOGGER.info(
             f"Downloading pull chunks {batch_start + 1}-{batch_end} of {len(chunks)} for VM {pull_export.vm_name}"
@@ -1403,8 +1407,8 @@ def _pull_download_script(
     The response is saved and its size is checked before it is written, so a short body fails here.
     The saved chunk stays off the target filesystem. That filesystem's headroom is for the disk image.
     """
-    quoted_chunk = quote("/tmp/cbt-pull-chunk")
-    quoted_target = quote(target_file)
+    quoted_chunk = quote(s="/tmp/cbt-pull-chunk")
+    quoted_target = quote(s=target_file)
     lines = [
         "set -euo pipefail",
         _pull_token_assignment(),
