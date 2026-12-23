@@ -25,10 +25,6 @@ from ocp_resources.resource import Resource, ResourceEditor
 from packaging.version import Version
 from pyhelper_utils.shell import run_command
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
-
-from tests.install_upgrade_operators.constants import WORKLOAD_UPDATE_STRATEGY_KEY_NAME, WORKLOADUPDATEMETHODS
-from tests.install_upgrade_operators.utils import wait_for_install_plan
-from tests.upgrade_params import EUS
 from utilities.constants.cluster import (
     BASE_EXCEPTIONS_DICT,
     TSC_FREQUENCY,
@@ -47,6 +43,10 @@ from utilities.constants.timeouts import (
     TIMEOUT_30SEC,
     TIMEOUT_180MIN,
 )
+
+from tests.install_upgrade_operators.constants import WORKLOAD_UPDATE_STRATEGY_KEY_NAME, WORKLOADUPDATEMETHODS
+from tests.install_upgrade_operators.utils import wait_for_install_plan
+from tests.upgrade_params import EUS
 from utilities.data_collector import write_to_file
 from utilities.hco import ResourceEditorValidateHCOReconcile, wait_for_hco_conditions, wait_for_hco_version
 from utilities.infra import (
