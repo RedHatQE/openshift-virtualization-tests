@@ -23,7 +23,7 @@ from utilities.debug import (
     remote_post_mortem,
 )
 
-_MISSING_REMOTE_PDB_MATCH = "remote-pdb.*dev.*--extra all.*uv pip install remote-pdb"
+_MISSING_REMOTE_PDB_MATCH = "remote-pdb.*dev.*uv pip install remote-pdb.*uv sync.*--extra all"
 
 
 class _FakeRemotePdb:
