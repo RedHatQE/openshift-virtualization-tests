@@ -27,7 +27,7 @@ from utilities.network import (
     network_device,
     network_nad,
 )
-from utilities.virt import wait_for_ssh_connectivity
+from utilities.virt import VirtualMachineForTests, start_vm_and_wait_for_ssh_connectivity
 
 #: Test setup example (third octet is random)
 #       .........                                                                                    ..........
@@ -205,9 +205,7 @@ def l2_bridge_running_vm_a(
         node_selector=get_node_selector_dict(node_selector=worker_node1.hostname),
         dhcp_interface_config={"addresses": [f"{interface_ip_addresses[2]}/24"]},
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
-        wait_for_ssh_connectivity(vm=vm)
+        start_vm_and_wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
@@ -233,18 +231,20 @@ def l2_bridge_running_vm_b(namespace, worker_node2, l2_bridge_all_nads, unprivil
         node_selector=get_node_selector_dict(node_selector=worker_node2.hostname),
         dhcp_interface_config={"dhcp4": False},
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
-        wait_for_ssh_connectivity(vm=vm)
+        start_vm_and_wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
 @pytest.fixture(scope="class")
-def eth3_connection_profile(l2_bridge_running_vm_b):
-    # The current Fedora guest image cloud-init renders a `dhcp4: false` interface
-    # as a NetworkManager keyfile with no IP configuration, which NetworkManager
-    # never activates (the device GENERAL.CON-UUID stays empty), so explicitly
-    # ensure an eth3 connection profile exists.
+def eth3_connection_profile(l2_bridge_running_vm_b: VirtualMachineForTests) -> None:
+    """
+    Ensure an eth3 NetworkManager connection profile exists on VM-B.
+
+    The current Fedora guest image cloud-init renders a `dhcp4: false` interface
+    as a NetworkManager keyfile with no IP configuration, which NetworkManager
+    never activates (the device GENERAL.CON-UUID stays empty), so the profile
+    must be added explicitly.
+    """
     rc, out, _ = l2_bridge_running_vm_b.ssh_exec.run_command(
         command=shlex.split(f"nmcli -g connection.uuid connection show {DHCP_INTERFACE_NAME}"),
     )
@@ -261,7 +261,7 @@ def eth3_connection_profile(l2_bridge_running_vm_b):
 
 
 @pytest.fixture(scope="class")
-def eth3_nmcli_connection_uuid(l2_bridge_running_vm_b, eth3_connection_profile):
+def eth3_nmcli_connection_uuid(l2_bridge_running_vm_b: VirtualMachineForTests, eth3_connection_profile: None) -> str:
     _, out, _ = l2_bridge_running_vm_b.ssh_exec.run_command(
         command=shlex.split(f"nmcli -g connection.uuid connection show {DHCP_INTERFACE_NAME}"),
     )

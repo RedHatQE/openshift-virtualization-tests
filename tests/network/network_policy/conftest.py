@@ -7,7 +7,7 @@ from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
     prepare_cloud_init_user_data,
-    wait_for_ssh_connectivity,
+    start_vm_and_wait_for_ssh_connectivity,
 )
 
 
@@ -78,9 +78,7 @@ def network_policy_vma(
         client=unprivileged_client,
         cloud_init_data=cloud_init_data,
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
-        wait_for_ssh_connectivity(vm=vm)
+        start_vm_and_wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
@@ -96,7 +94,5 @@ def network_policy_vmb(unprivileged_client, worker_node1, namespace_2, ipv6_prim
         body=fedora_vm_body(name=name),
         cloud_init_data=cloud_init_data,
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
-        wait_for_ssh_connectivity(vm=vm)
+        start_vm_and_wait_for_ssh_connectivity(vm=vm)
         yield vm

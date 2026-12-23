@@ -1732,6 +1732,18 @@ def wait_for_ssh_connectivity(
             return
 
 
+def start_vm_and_wait_for_ssh_connectivity(vm: VirtualMachineForTests) -> None:
+    """
+    Start a VM and wait until it is running, its guest agent is connected, and SSH is reachable.
+
+    Args:
+        vm (VirtualMachineForTests): VM to start and wait for.
+    """
+    vm.start(wait=True)
+    vm.wait_for_agent_connected()
+    wait_for_ssh_connectivity(vm=vm)
+
+
 def wait_for_console(vm):
     # The VM is already running. Login uses the 2-minute default; logout uses the 30-second command timeout.
     with Console(vm=vm):

@@ -14,8 +14,8 @@ from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
     fetch_pid_from_linux_vm,
+    start_vm_and_wait_for_ssh_connectivity,
     vm_console_run_commands,
-    wait_for_ssh_connectivity,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -46,9 +46,7 @@ def create_flat_overlay_vm(
         cloud_init_data=cloud_init_data,
         node_selector=get_node_selector_dict(node_selector=worker_node_hostname),
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
-        wait_for_ssh_connectivity(vm=vm)
+        start_vm_and_wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
