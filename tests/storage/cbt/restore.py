@@ -186,6 +186,9 @@ def start_restored_vm(vm: VirtualMachineForTests) -> None:
 def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = False) -> None:
     """Delete a restored VM and require that it is gone.
 
+    ``clean_up`` stops the VM before deleting it. A stop timeout skips that deletion and
+    leaves the VM holding the restore PVC, so this helper deletes the VM directly.
+
     Args:
         vm: Restored VM to delete.
         preserve_setup_error: When True, log a cleanup failure and return so an earlier setup error stays raised.
@@ -194,14 +197,29 @@ def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = 
         CbtRestoreError: When the VM is still present after deletion and preserve_setup_error is False.
         ApiException: When the API rejects deletion and preserve_setup_error is False.
         TimeoutExpiredError: When stopping the VM times out and preserve_setup_error is False.
+            The VM delete is still attempted before this is raised.
     """
+    stop_timeout: TimeoutExpiredError | None = None
     try:
-        vm.clean_up(wait=True)
+        try:
+            vm.clean_up(wait=True)
+        except TimeoutExpiredError as stop_error:
+            stop_timeout = stop_error
+            vm.delete(wait=True)
         require_vm_deleted(vm=vm)
     except (CbtRestoreError, ApiException, TimeoutExpiredError) as cleanup_error:
         if not preserve_setup_error:
-            raise
+            if stop_timeout is None:
+                raise
+            raise cleanup_error from stop_timeout
         LOGGER.error(f"Restored VM {vm.name} cleanup failed: {cleanup_error}")
+        return
+    if stop_timeout is None:
+        return
+    if preserve_setup_error:
+        LOGGER.error(f"Restored VM {vm.name} stop timed out during cleanup: {stop_timeout}")
+        return
+    raise stop_timeout
 
 
 def delete_restore_target_pvc(pvc: PersistentVolumeClaim, preserve_setup_error: bool = False) -> None:
