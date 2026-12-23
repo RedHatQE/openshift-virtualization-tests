@@ -6,6 +6,7 @@ import logging
 from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
+import requests
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.resource import Resource
 from ocp_resources.storage_profile import StorageProfile
@@ -22,6 +23,29 @@ if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
 
 LOGGER = logging.getLogger(__name__)
+
+
+def download_image_to_file(url: str, dest: str) -> bool:
+    """Download an image from an HTTP URL to a local file.
+
+    Streams the response body and writes it to dest in write-binary mode,
+    replacing any partially downloaded file on each attempt.
+
+    Args:
+        url: HTTP URL of the image to download.
+        dest: Local filesystem path to write the image to.
+
+    Returns:
+        True on success.
+
+    Raises:
+        requests.HTTPError: If the server returns a non-2xx status code.
+    """
+    with requests.get(url=url, stream=True, timeout=(10, 30)) as resp:
+        resp.raise_for_status()
+        with open(file=dest, mode="wb") as downloaded_image:
+            downloaded_image.writelines(resp.iter_content(chunk_size=8192))
+    return True
 
 
 def wait_for_upload_response_code(

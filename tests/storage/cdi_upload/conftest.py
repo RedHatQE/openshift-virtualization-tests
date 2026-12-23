@@ -12,12 +12,12 @@ from timeout_sampler import TimeoutSampler
 
 from libs.net.ip import random_ipv4_address
 from libs.net.udn import create_udn_namespace
+from tests.storage.cdi_upload.utils import download_image_to_file
 from utilities.constants import Images
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_2MIN
 from utilities.storage import (
     check_upload_virtctl_result,
     create_dv,
-    download_image_to_file,
     get_downloaded_artifact,
     virtctl_upload_dv,
 )
