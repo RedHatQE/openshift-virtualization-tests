@@ -7,8 +7,16 @@
     ":semanticCommitTypeAll(ci)"
   ],
   "baseBranches": [
-    "main"
+    "main",
+    "cnv-5.0",
+    "cnv-4.23",
+    "cnv-4.22",
+    "cnv-4.21"
   ],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
   "prConcurrentLimit": 0,
   "lockFileMaintenance": {
     "enabled": true
@@ -16,8 +24,13 @@
   "schedule": ["after 18:00 on Friday"],
   "packageRules": [
     {
+      "matchBaseBranches": ["main"],
       "matchPackagePatterns": ["*"],
       "groupName": "python-deps"
+    },
+    {
+      "matchBaseBranches": ["/^cnv-/"],
+      "enabled": false
     },
     {
       "matchDatasources": ["docker"],

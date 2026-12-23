@@ -204,6 +204,7 @@ If the request is skipped (4-hour cooldown, or label present without usable labe
 
 ### Dependency bumps
 
+- **Automated security updates on release branches**: Renovate is configured in [renovate.json](../renovate.json) to open CVE-only PRs for Python dependencies on active `cnv-*` release branches (`osvVulnerabilityAlerts` + `vulnerabilityAlerts`); routine weekly bumps and `lockFileMaintenance` stay on `main`. Container base-image CVEs (e.g. `quay.io/fedora/fedora` Dockerfile `FROM` lines) are not covered by these alerts and require a manual bump or a separate image-scanning source.
 - **Update `pyproject.toml` and `uv.lock`**:
   - **Direct dependency (bump minimum version):** run `uv add '<package>>=<version>'` to update `pyproject.toml` and `uv.lock` together (add `--upgrade-package <package>` to also pull the latest release if `uv.lock` already satisfies `>=<version>`; use `--optional <extra>` or `--group <group>` for optional/dev dependencies, and `--marker "<marker>"` to preserve platform markers).
   - **Transitive-only dependency (minimum version without adding a direct dependency):** add a constraint under `[tool.uv]` `constraint-dependencies` in `pyproject.toml` (for example `constraint-dependencies = ["<package>>=<version>"]`), then run `uv lock --upgrade-package <package>`.
