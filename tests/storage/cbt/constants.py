@@ -23,5 +23,18 @@ CBT_TARGET_VOLUME_NAME: str = "target-disk"
 CBT_TARGET_MOUNT_PATH: str = "/target"
 CBT_TARGET_DEVICE_PATH: str = "/dev/target-disk"
 CBT_BACKUP_PVC_VOLUME_NAME: str = "backup-src"
+CBT_PULL_CA_VOLUME_NAME: str = "pull-ca"
+CBT_PULL_CA_MOUNT_PATH: str = "/pull-ca"
+CBT_PULL_CA_CERT_PATH: str = "/pull-ca/ca.crt"
+CBT_PULL_TOKEN_VOLUME_NAME: str = "pull-token"
+CBT_PULL_TOKEN_MOUNT_PATH: str = "/pull-token"
+CBT_PULL_TOKEN_PATH: str = "/pull-token/token"
+# One map request covers at most 1Gi. Data reads are capped so one request stays bounded.
+CBT_PULL_MAP_SCAN_LIMIT_BYTES: int = 1 << 30
+CBT_PULL_COLLECT_CHUNK_BYTES: int = 256 * 1024 * 1024
+CBT_PULL_DOWNLOAD_BATCH_SIZE: int = 32
+# A full pull map smaller than this did not return the boot disk.
+CBT_PULL_FULL_BACKUP_MIN_BYTES: int = 100 * 1024 * 1024
+CBT_PULL_UNALLOCATED_EXTENT_TOKENS: frozenset[str] = frozenset({"hole", "zero"})
 CBT_CONCURRENT_VM_COUNT: int = 5
 CBT_CONCURRENT_INCREMENTAL_COUNT: int = 3

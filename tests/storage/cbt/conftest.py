@@ -3,12 +3,13 @@
 import secrets
 from contextlib import ExitStack
 from logging import getLogger
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.secret import Secret
 from pytest_testconfig import config as py_config
+from timeout_sampler import TimeoutExpiredError
 
 from tests.storage.cbt.constants import (
     CBT_BACKUP_TYPE_FULL,
@@ -16,14 +17,15 @@ from tests.storage.cbt.constants import (
     CBT_ENABLED_LABEL,
 )
 from tests.storage.cbt.restore import (
-    delete_restore_target_pvc,
     delete_restored_vm,
+    deployed_restore_target_pvc,
+    read_pull_backup_status,
+    read_pull_full_backup_export,
     read_push_full_backup_image,
     read_source_vm_boot_disk_claim,
     require_vm_deleted,
-    restore_target_pvc_handle,
-    restored_vm_handle,
-    start_restored_vm,
+    running_restored_vm,
+    write_restored_pull_volume,
     write_restored_push_volume,
 )
 from tests.storage.cbt.utils import (
@@ -56,7 +58,7 @@ if TYPE_CHECKING:
     from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
     from ocp_resources.virtual_machine_backup import VirtualMachineBackup
 
-    from tests.storage.cbt.restore import PushFullBackupImage, RestoredDiskStorageClassProperties
+    from tests.storage.cbt.restore import PullFullBackupExport, PushFullBackupImage, RestoredDiskStorageClassProperties
     from utilities.virt import VirtualMachineForTests
 
 LOGGER = getLogger(name=__name__)
@@ -385,23 +387,14 @@ def restore_target_pvc(
         CbtRestoreError: When the PVC delete times out after the PVC was created.
         ApiException: When PVC deletion is rejected after the PVC was created.
     """
-    target_pvc = restore_target_pvc_handle(
+    with deployed_restore_target_pvc(
         vm_name=push_full_backup_image.vm_name,
         virtual_size_bytes=push_full_backup_image.virtual_size_bytes,
-        storage_class=source_vm_boot_disk_claim.storage_class,
-        volume_mode=source_vm_boot_disk_claim.volume_mode,
-        access_mode=source_vm_boot_disk_claim.access_mode,
+        boot_disk=source_vm_boot_disk_claim,
         namespace=namespace.name,
         client=unprivileged_client,
-    )
-    setup_failed = True
-    try:
-        LOGGER.info(f"Creating restore target PVC {target_pvc.name} for VM {push_full_backup_image.vm_name}")
-        target_pvc.deploy()
-        setup_failed = False
+    ) as target_pvc:
         yield target_pvc
-    finally:
-        delete_restore_target_pvc(pvc=target_pvc, preserve_setup_error=setup_failed)
 
 
 @pytest.fixture()
@@ -455,20 +448,237 @@ def restored_vm_from_push_chain(
         TimeoutExpiredError: When stopping the VM times out after a successful start.
     """
     LOGGER.info(f"Creating restored VM {push_full_backup_image.vm_name} from PVC {restored_push_disk.name}")
-    restored_vm = restored_vm_handle(
+    with running_restored_vm(
         vm_name=push_full_backup_image.vm_name,
         target_pvc=restored_push_disk,
         namespace=namespace.name,
         client=unprivileged_client,
-    )
-    setup_failed = True
-    try:
-        restored_vm.deploy()
-        start_restored_vm(vm=restored_vm)
-        setup_failed = False
+    ) as restored_vm:
         yield restored_vm
+
+
+@pytest.fixture()
+def ready_pull_full_backup(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    pull_backup_staging_pvc: PersistentVolumeClaim,
+    pull_mode_token_secret: Secret,
+    vm_with_cbt_label: VirtualMachineForTests,
+    backup_tracker_source: dict[str, str],
+    unique_suffix: str,
+) -> Generator[VirtualMachineBackup]:
+    """Pull-mode full backup left at ExportReady so the test can copy it.
+
+    Yields:
+        VirtualMachineBackup: The full backup, still exporting.
+
+    Side effects:
+        Deletes the backup and waits for its export to disappear on exit.
+    """
+    backup_wait_timeout = cbt_backup_wait_timeout(vm=vm_with_cbt_label)
+    backup = deploy_cbt_pull_backup(
+        name=f"full-pull-{unique_suffix}",
+        namespace=namespace.name,
+        client=unprivileged_client,
+        token_secret_name=pull_mode_token_secret.name,
+        pvc_name=pull_backup_staging_pvc.name,
+        source=backup_tracker_source,
+        force_full_backup=True,
+    )
+    try:
+        wait_for_pull_backup_export_ready(backup=backup, wait_timeout=backup_wait_timeout)
+        yield backup
     finally:
-        delete_restored_vm(vm=restored_vm, preserve_setup_error=setup_failed)
+        delete_cbt_pull_backup_and_wait_for_export(backup=backup)
+
+
+@pytest.fixture()
+def pull_full_backup_status(ready_pull_full_backup: VirtualMachineBackup) -> dict[str, Any]:
+    """Backup status captured while the pull export is ready and the source VM is still running.
+
+    Deleting the source VM can change the live backup status. The test asserts this copy.
+
+    Returns:
+        dict[str, Any]: VirtualMachineBackup status at ExportReady.
+
+    Raises:
+        CbtRestoreError: When the backup has no status.
+    """
+    LOGGER.info(f"Recording pull backup status for {ready_pull_full_backup.name}")
+    return read_pull_backup_status(backup=ready_pull_full_backup)
+
+
+@pytest.fixture()
+def pull_full_backup_export(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    vm_with_cbt_label: VirtualMachineForTests,
+    ready_pull_full_backup: VirtualMachineBackup,
+    pull_full_backup_status: dict[str, Any],
+) -> PullFullBackupExport:
+    """Certificate and endpoints of the ready pull-mode full backup.
+
+    Read while the source VM is still serving the export.
+
+    Returns:
+        PullFullBackupExport: Export identity and endpoints.
+
+    Raises:
+        CbtRestoreError: When the backup is not one full volume or has no export endpoint.
+    """
+    LOGGER.info(f"Reading pull export for backup {ready_pull_full_backup.name} on VM {vm_with_cbt_label.name}")
+    return read_pull_full_backup_export(
+        backup=ready_pull_full_backup,
+        backup_status=pull_full_backup_status,
+        source_vm=vm_with_cbt_label,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    )
+
+
+@pytest.fixture()
+def pull_source_vm_boot_disk_claim(
+    vm_with_cbt_label: VirtualMachineForTests,
+    ready_pull_full_backup: VirtualMachineBackup,
+) -> RestoredDiskStorageClassProperties:
+    """Storage class, volume mode, access mode, and requested size of the source VM boot disk.
+
+    Read while the source VM still exists. The restored disk uses these values.
+    """
+    LOGGER.info(
+        f"Reading boot disk claim for VM {vm_with_cbt_label.name} after pull backup {ready_pull_full_backup.name}"
+    )
+    return read_source_vm_boot_disk_claim(vm=vm_with_cbt_label)
+
+
+@pytest.fixture()
+def pull_restore_target_pvc(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    pull_full_backup_export: PullFullBackupExport,
+    pull_source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
+) -> Generator[PersistentVolumeClaim]:
+    """Empty PVC sized for the pull backup image.
+
+    The restored disk uses the source boot disk's storage class, volume mode, access mode, and requested size.
+    Binding is left to the restore pod.
+
+    Yields:
+        PersistentVolumeClaim: Restore target PVC.
+
+    Raises:
+        CbtRestoreError: When the PVC delete times out after the PVC was created.
+        ApiException: When PVC deletion is rejected after the PVC was created.
+    """
+    with deployed_restore_target_pvc(
+        vm_name=pull_full_backup_export.vm_name,
+        virtual_size_bytes=pull_source_vm_boot_disk_claim.size_bytes,
+        boot_disk=pull_source_vm_boot_disk_claim,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    ) as target_pvc:
+        yield target_pvc
+
+
+@pytest.fixture()
+def restored_pull_disk(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    pull_full_backup_export: PullFullBackupExport,
+    pull_restore_target_pvc: PersistentVolumeClaim,
+    pull_source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
+    pull_mode_token_secret: Secret,
+) -> PersistentVolumeClaim:
+    """Boot disk written from the pull backup onto the restore target PVC.
+
+    The source VM is still serving the export. The target PVC is created and deleted by
+    ``pull_restore_target_pvc``.
+
+    Returns:
+        PersistentVolumeClaim: Target PVC after the backup image has been copied onto it.
+    """
+    LOGGER.info(
+        f"Writing restored disk for VM {pull_full_backup_export.vm_name} onto PVC {pull_restore_target_pvc.name}"
+    )
+    write_restored_pull_volume(
+        pull_export=pull_full_backup_export,
+        boot_disk=pull_source_vm_boot_disk_claim,
+        target_pvc=pull_restore_target_pvc,
+        token_secret_name=pull_mode_token_secret.name,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    )
+    return pull_restore_target_pvc
+
+
+@pytest.fixture()
+def deleted_pull_source_vm(
+    vm_with_cbt_label: VirtualMachineForTests,
+    ready_pull_full_backup: VirtualMachineBackup,
+    pull_source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
+    restored_pull_disk: PersistentVolumeClaim,
+) -> Generator[VirtualMachineForTests]:
+    """Source VM removed after the pull backup has been copied, so the restored VM can reuse its name.
+
+    The export is served by the running source VM, so this runs only after ``restored_pull_disk``
+    has copied the boot disk. The boot disk claim is read before this fixture deletes the VM.
+    The export server can keep virt-launcher up. A stop timeout still deletes the VM, and the
+    restore continues once that VM is gone.
+
+    Yields:
+        VirtualMachineForTests: The deleted source VM.
+
+    Raises:
+        CbtRestoreError: When the source VM is still present after deletion.
+        ApiException: When the API rejects deletion.
+        TimeoutExpiredError: When stopping the VM times out and the VM is still present.
+    """
+    LOGGER.info(
+        f"Deleting source VM {vm_with_cbt_label.name} after pull backup {ready_pull_full_backup.name}; "
+        f"boot disk volume mode is {pull_source_vm_boot_disk_claim.volume_mode}; "
+        f"export copied onto PVC {restored_pull_disk.name}"
+    )
+    try:
+        delete_restored_vm(vm=vm_with_cbt_label)
+    except TimeoutExpiredError as stop_timeout:
+        if vm_with_cbt_label.exists:
+            raise
+        LOGGER.info(f"VM {vm_with_cbt_label.name} stop timed out; it was deleted directly: {stop_timeout}")
+    yield vm_with_cbt_label
+
+
+@pytest.fixture()
+def restored_vm_from_pull_backup(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    pull_full_backup_export: PullFullBackupExport,
+    restored_pull_disk: PersistentVolumeClaim,
+    deleted_pull_source_vm: VirtualMachineForTests,
+) -> Generator[VirtualMachineForTests]:
+    """Running VM restored from the ready pull-mode full backup.
+
+    Pull restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``:
+    ``U1_SMALL``, the RHEL 9 preference, and the RHEL OS flavor.
+
+    Yields:
+        VirtualMachineForTests: Restored RHEL VM.
+
+    Raises:
+        CbtRestoreError: When the restored VM is still present after a successful start.
+        ApiException: When deletion is rejected after a successful start.
+        TimeoutExpiredError: When stopping the VM times out after a successful start.
+    """
+    LOGGER.info(
+        f"Creating restored VM {pull_full_backup_export.vm_name} from PVC {restored_pull_disk.name} "
+        f"after deleting source VM {deleted_pull_source_vm.name}"
+    )
+    with running_restored_vm(
+        vm_name=pull_full_backup_export.vm_name,
+        target_pvc=restored_pull_disk,
+        namespace=namespace.name,
+        client=unprivileged_client,
+    ) as restored_vm:
+        yield restored_vm
 
 
 @pytest.fixture()
