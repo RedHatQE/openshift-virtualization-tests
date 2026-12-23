@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.mtv, pytest.mark.ipv4]
 
 def test_mac_and_ip_preserved_after_vm_import(source_vm_network_data, imported_cudn_vm, subtests):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-63871 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
     Polarion: CNV-12208
     """
     source_vm_mac, source_vm_ip = source_vm_network_data
@@ -41,7 +41,7 @@ def test_mac_and_ip_preserved_after_vm_import(source_vm_network_data, imported_c
 
 def test_imported_vm_egress_connectivity(imported_cudn_vm):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-63871 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
     Polarion: CNV-12207
     """
     imported_cudn_vm.console(commands=[f"ping -c 3 {PUBLIC_DNS_SERVER_IP}"], timeout=VM_CONSOLE_CMD_TIMEOUT)
@@ -49,7 +49,7 @@ def test_imported_vm_egress_connectivity(imported_cudn_vm):
 
 def test_connectivity_between_imported_and_local_vms(imported_cudn_vm, local_cudn_vm):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-63871 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
     Polarion: CNV-12212
     """
     with client_server_active_connection(
@@ -65,7 +65,7 @@ def test_connectivity_over_inner_migration_between_imported_and_local_vms(
     admin_client, imported_cudn_vm, local_cudn_vm
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-63871 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-61227 # <skip-jira-utils-check>
     Polarion: CNV-12579
     """
     with client_server_active_connection(
