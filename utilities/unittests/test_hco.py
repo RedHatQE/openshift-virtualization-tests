@@ -636,6 +636,10 @@ class TestResourceEditorValidateHCOReconcile:
             admin_client=mock_client, patches=patches, wait_for_reconcile_post_update=True
         )
 
+        # update() is mocked so real backup logic doesn't populate _backups; seed it so
+        # assert_not_called can detect an erroneous restore on the success path
+        editor._backups = {mock_resource: {"spec": {"test": "original"}}}
+
         with (
             patch("utilities.hco.ResourceEditor.update") as mock_parent_update,
             patch("utilities.hco.ResourceEditor.restore") as mock_parent_restore,
