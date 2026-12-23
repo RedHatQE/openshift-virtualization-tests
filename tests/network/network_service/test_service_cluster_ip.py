@@ -3,7 +3,7 @@ ClusterIP Service connectivity tests
 
 Verify TCP connectivity between VMs through a ClusterIP Kubernetes Service.
 
-Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+Jira: https://redhat.atlassian.net/browse/CNV-4761 # <skip-jira-utils-check>
 """
 
 import pytest
@@ -19,7 +19,7 @@ def test_tcp_connectivity_via_cluster_ip_service(
     cluster_ip_service_for_server_vm,
 ):
     """
-    Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+    Jira: https://redhat.atlassian.net/browse/CNV-4761 # <skip-jira-utils-check>
     Polarion: CNV-16277
 
     Preconditions:
