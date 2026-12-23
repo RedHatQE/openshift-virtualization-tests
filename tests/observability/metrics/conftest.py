@@ -315,10 +315,17 @@ def windows_golden_image_data_source(
 
 
 @pytest.fixture()
-def windows_vm_without_panic_device(
-    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
+def windows_vm_with_panic_devices(
+    request: pytest.FixtureRequest,
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    windows_golden_image_data_source: DataSource,
 ) -> Generator[VirtualMachineForTests]:
-    """Creates and starts a Windows virtual machine with an explicitly empty panic device list.
+    """Creates and starts a Windows virtual machine with the requested panic device configuration.
+
+    Args:
+        request: pytest request whose param is a dict with "vm_name" and "panic_devices" keys,
+            the latter a (possibly empty) list of panicDevices entries, e.g. [{"model": "hyperv"}].
 
     Yields:
         VirtualMachineForTests: the running virtual machine.
@@ -329,32 +336,11 @@ def windows_vm_without_panic_device(
         data_volume_template=get_data_volume_template_dict_with_default_storage_class(
             data_source=windows_golden_image_data_source
         ),
-        vm_name="vm-without-panic-device-windows",
+        vm_name=request.param["vm_name"],
         template_labels=py_config["latest_windows_os_dict"]["template_labels"],
-        vm_dict={"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": []}}}}}},
-        ssh=False,
-        guest_agent=False,
-    )
-
-
-@pytest.fixture()
-def windows_vm_with_panic_device_metrics_test(
-    unprivileged_client: DynamicClient, namespace: Namespace, windows_golden_image_data_source: DataSource
-) -> Generator[VirtualMachineForTests]:
-    """Creates and starts a Windows virtual machine configured with a hyperv panic device.
-
-    Yields:
-        VirtualMachineForTests: the running virtual machine.
-    """
-    yield from windows_vm_from_golden_image(
-        unprivileged_client=unprivileged_client,
-        namespace=namespace,
-        data_volume_template=get_data_volume_template_dict_with_default_storage_class(
-            data_source=windows_golden_image_data_source
-        ),
-        vm_name="vm-with-panic-device-windows",
-        template_labels=py_config["latest_windows_os_dict"]["template_labels"],
-        vm_dict={"spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": [{"model": "hyperv"}]}}}}}},
+        vm_dict={
+            "spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": request.param["panic_devices"]}}}}}
+        },
         ssh=False,
         guest_agent=False,
     )

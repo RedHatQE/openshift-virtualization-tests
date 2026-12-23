@@ -193,9 +193,14 @@ class TestVMIMetricsWindowsVms:
             values_to_compare=windows_vm_info_to_compare,
         )
 
+    @pytest.mark.parametrize(
+        "windows_vm_with_panic_devices",
+        [{"vm_name": "vm-without-panic-device-windows", "panic_devices": []}],
+        indirect=True,
+    )
     @pytest.mark.high_resource_vm
     @pytest.mark.special_infra
-    def test_kubevirt_vmi_info_has_panic_device_false_windows(self, prometheus, windows_vm_without_panic_device):
+    def test_kubevirt_vmi_info_has_panic_device_false_windows(self, prometheus, windows_vm_with_panic_devices):
         """
         Test that kubevirt_vmi_info reports has_panic_device="false" for a Windows virtual machine
         that does not have a panic device configured.
@@ -211,21 +216,24 @@ class TestVMIMetricsWindowsVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "false"
         """
-        assert not windows_vm_without_panic_device.instance.spec.template.spec.domain.devices.panicDevices, (
-            f"VM {windows_vm_without_panic_device.name} unexpectedly has panic devices configured"
+        assert not windows_vm_with_panic_devices.instance.spec.template.spec.domain.devices.panicDevices, (
+            f"VM {windows_vm_with_panic_devices.name} unexpectedly has panic devices configured"
         )
         validate_vmi_info_has_panic_device(
             prometheus=prometheus,
-            vm_name=windows_vm_without_panic_device.name,
-            namespace=windows_vm_without_panic_device.namespace,
+            vm_name=windows_vm_with_panic_devices.name,
+            namespace=windows_vm_with_panic_devices.namespace,
             has_panic_device=False,
         )
 
+    @pytest.mark.parametrize(
+        "windows_vm_with_panic_devices",
+        [{"vm_name": "vm-with-panic-device-windows", "panic_devices": [{"model": "hyperv"}]}],
+        indirect=True,
+    )
     @pytest.mark.high_resource_vm
     @pytest.mark.special_infra
-    def test_kubevirt_vmi_info_has_panic_device_true_windows(
-        self, prometheus, windows_vm_with_panic_device_metrics_test
-    ):
+    def test_kubevirt_vmi_info_has_panic_device_true_windows(self, prometheus, windows_vm_with_panic_devices):
         """
         Test that kubevirt_vmi_info reports has_panic_device="true" for a Windows virtual machine
         configured with a panic device.
@@ -243,8 +251,8 @@ class TestVMIMetricsWindowsVms:
         """
         validate_vmi_info_has_panic_device(
             prometheus=prometheus,
-            vm_name=windows_vm_with_panic_device_metrics_test.name,
-            namespace=windows_vm_with_panic_device_metrics_test.namespace,
+            vm_name=windows_vm_with_panic_devices.name,
+            namespace=windows_vm_with_panic_devices.namespace,
             has_panic_device=True,
         )
 
