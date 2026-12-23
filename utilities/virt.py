@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shlex
+import threading
 from collections import defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -1715,6 +1716,63 @@ class ServiceForVirtualMachineForTests(Service):
             return self.instance.attributes.spec.ports[0][node_port]
 
 
+def _run_ssh_command_with_deadline(
+    vm: VirtualMachineForTests,
+    command: list[str],
+    tcp_timeout: int,
+    io_timeout: int,
+) -> tuple[int, str, str]:
+    """
+    Run an SSH command on the VM, bounded by a hard deadline.
+
+    The exec-request acknowledgement wait in the SSH layer is unbounded: a server that never
+    acknowledges the exec request blocks run_command forever, regardless of the passed timeouts.
+    The command therefore runs in a daemon thread and the deadline interrupts the wait by
+    abandoning that attempt; the next TimeoutSampler sample opens a fresh connection.
+
+    Args:
+        vm (VirtualMachineForTests): VM to run the command on.
+        command (list[str]): Command to run.
+        tcp_timeout (int): Timeout for the TCP connection.
+        io_timeout (int): Timeout for stream I/O operations.
+
+    Returns:
+        tuple[int, str, str]: Return code, stdout, and stderr of the command.
+
+    Raises:
+        TimeoutExpiredError: When the command does not finish within the deadline.
+        Exception: Whatever run_command raised in the command thread.
+    """
+    command_result: list[tuple[int, str, str] | Exception] = []
+
+    def _run_command() -> None:
+        try:
+            command_result.append(
+                vm.ssh_exec.run_command(
+                    command=command,
+                    tcp_timeout=tcp_timeout,
+                    io_timeout=io_timeout,
+                )
+            )
+        # The exception is re-raised in the caller thread below; catching here is the only way
+        # to transport it out of the thread.
+        except Exception as exc:
+            command_result.append(exc)
+
+    command_thread = threading.Thread(target=_run_command, daemon=True)
+    command_thread.start()
+    command_thread.join(timeout=tcp_timeout + io_timeout + TIMEOUT_30SEC)
+    if command_thread.is_alive():
+        raise TimeoutExpiredError(
+            f"{vm.name}: SSH command {command} did not finish within "
+            f"{tcp_timeout + io_timeout + TIMEOUT_30SEC} seconds; the blocked attempt was abandoned"
+        )
+    outcome = command_result[0]
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
+
+
 def wait_for_ssh_connectivity(
     vm: VirtualMachineForTests, timeout: int = TIMEOUT_2MIN, tcp_timeout: int = TIMEOUT_1MIN
 ) -> None:
@@ -1723,7 +1781,8 @@ def wait_for_ssh_connectivity(
     for rc, _, _ in TimeoutSampler(
         wait_timeout=timeout,
         sleep=TIMEOUT_5SEC,
-        func=vm.ssh_exec.run_command,
+        func=_run_ssh_command_with_deadline,
+        vm=vm,
         command=["exit"],
         tcp_timeout=tcp_timeout,
         io_timeout=tcp_timeout,
