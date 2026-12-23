@@ -29,11 +29,13 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 from tests.install_upgrade_operators.constants import WORKLOAD_UPDATE_STRATEGY_KEY_NAME, WORKLOADUPDATEMETHODS
 from tests.install_upgrade_operators.utils import wait_for_install_plan
 from tests.upgrade_params import EUS
-from utilities.constants import (
-    BASE_EXCEPTIONS_DICT,
-    FIRING_STATE,
-    HCO_CATALOG_SOURCE,
-    IMAGE_CRON_STR,
+from utilities.constants.cluster import BASE_EXCEPTIONS_DICT, TSC_FREQUENCY
+from utilities.constants.components import HCO_CATALOG_SOURCE
+from utilities.constants.hco import IMAGE_CRON_STR
+from utilities.constants.monitoring import FIRING_STATE
+from utilities.constants.namespaces import NamespacesNames
+from utilities.constants.timeouts import (
+    TIMEOUT_1MIN,
     TIMEOUT_5SEC,
     TIMEOUT_10MIN,
     TIMEOUT_10SEC,
@@ -41,8 +43,6 @@ from utilities.constants import (
     TIMEOUT_30MIN,
     TIMEOUT_30SEC,
     TIMEOUT_180MIN,
-    TSC_FREQUENCY,
-    NamespacesNames,
 )
 from utilities.data_collector import write_to_file
 from utilities.hco import ResourceEditorValidateHCOReconcile, wait_for_hco_conditions, wait_for_hco_version
@@ -383,17 +383,20 @@ def wait_for_cluster_version_stable_conditions(admin_client):
 
 def wait_for_cluster_version_state_and_version(cluster_version, target_ocp_version):
     def _cluster_version_state_and_version(_cluster_version, _target_ocp_version):
-        cluster_version_status_history = _cluster_version.instance.status.history[0]
+        cluster_version_status_history = _cluster_version.api.get(
+            name=_cluster_version.name,
+            _request_timeout=(TIMEOUT_10SEC, TIMEOUT_10SEC),
+        ).status.history[0]
         LOGGER.info(f"clusterversion status.histroy: {cluster_version_status_history}")
         return (
             cluster_version_status_history.state == _cluster_version.Status.COMPLETED
-            and cluster_version_status_history.version == target_ocp_version
+            and cluster_version_status_history.version == _target_ocp_version
         )
 
     try:
         for sample in TimeoutSampler(
             wait_timeout=TIMEOUT_180MIN,
-            sleep=10,
+            sleep=TIMEOUT_1MIN,
             func=_cluster_version_state_and_version,
             _cluster_version=cluster_version,
             _target_ocp_version=target_ocp_version,
@@ -402,10 +405,7 @@ def wait_for_cluster_version_state_and_version(cluster_version, target_ocp_versi
                 return
 
     except TimeoutExpiredError:
-        LOGGER.error(
-            "Timeout reached while upgrading OCP. "
-            f"clusterversion conditions: {cluster_version.instance.status.conditions}"
-        )
+        LOGGER.error(f"Timeout reached while upgrading OCP to {target_ocp_version}")
         raise
 
 
