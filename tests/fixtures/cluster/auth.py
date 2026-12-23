@@ -13,7 +13,6 @@ from ocp_resources.resource import ResourceEditor, get_client
 from ocp_resources.secret import Secret
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutSampler
-
 from utilities.cluster import cache_admin_client, get_oc_whoami_username
 from utilities.constants.cluster import KUBECONFIG
 from utilities.constants.components import CLUSTER
@@ -21,6 +20,7 @@ from utilities.constants.namespaces import NamespacesNames
 from utilities.constants.pytest import UNPRIVILEGED_PASSWORD, UNPRIVILEGED_USER
 from utilities.constants.timeouts import TIMEOUT_4MIN
 from utilities.data_utils import base64_encode_str
+
 from utilities.infra import get_deployment_by_name, login_with_user_password
 
 LOGGER = logging.getLogger(__name__)
