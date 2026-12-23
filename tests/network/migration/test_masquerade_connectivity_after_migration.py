@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import logging
 from collections.abc import Generator
 from typing import TYPE_CHECKING
 
 import pytest
-from timeout_sampler import TimeoutSampler
 
 from libs.net.vmspec import lookup_iface_status
 from tests.network.libs.connectivity import build_ping_command
@@ -19,9 +17,6 @@ from utilities.virt import (
 
 if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
-
-LOGGER = logging.getLogger(__name__)
-
 
 @pytest.fixture(scope="module")
 def running_vm_static(
@@ -61,27 +56,13 @@ def running_vm_for_migration(
 
 @pytest.fixture()
 def migrated_vmi(admin_client: DynamicClient, running_vm_for_migration: VirtualMachineForTests) -> Generator[None]:
-    LOGGER.info(f"Migrating {running_vm_for_migration.name}. Current node: {running_vm_for_migration.vmi.node.name}")
-
-    iface_name = running_vm_for_migration.vmi.interfaces[0].name
-    ip_addresses_before = lookup_iface_status(vm=running_vm_for_migration, iface_name=iface_name)["ipAddresses"]
-    migrated_vmi = migrate_vm_and_verify(
-        vm=running_vm_for_migration, client=admin_client, wait_for_migration_success=False
+    migrate_vm_and_verify(
+        vm=running_vm_for_migration,
+        client=admin_client,
+        wait_for_interfaces=False,
     )
 
-    for sample in TimeoutSampler(
-        wait_timeout=60,
-        sleep=1,
-        func=lambda: (
-            ip_addresses_before
-            != lookup_iface_status(vm=running_vm_for_migration, iface_name=iface_name)["ipAddresses"]
-        ),
-    ):
-        if sample:
-            break
-
     yield
-    migrated_vmi.clean_up()
 
 
 @pytest.fixture(scope="module")
