@@ -42,7 +42,7 @@ class TestServiceConfigurationViaVirtctl:
         ip_family_policy,
     ):
         """
-        Jira: https://redhat.atlassian.net/browse/CNV-10671 # <skip-jira-utils-check>
+        Jira: https://redhat.atlassian.net/browse/CNV-8432 # <skip-jira-utils-check>
         Polarion: CNV-6454
         Polarion: CNV-6481
         Polarion: CNV-6482
