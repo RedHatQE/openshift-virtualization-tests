@@ -27,6 +27,7 @@ from utilities.constants.storage import REGISTRY_STR
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_50MIN
 from utilities.infra import NON_EXIST_URL
 from utilities.network import network_device, network_nad
+from utilities.registry import resolve_container_image
 from utilities.storage import construct_datavolume_source_dict, create_dv, sc_volume_binding_mode_is_wffc
 from utilities.virt import VirtualMachineForTests, running_vm, vm_instance_from_template, wait_for_windows_vm
 
@@ -139,7 +140,7 @@ def created_blank_dv_list(unprivileged_client, namespace, storage_class_name_sco
 
 
 @pytest.fixture()
-def created_vm_list(unprivileged_client, created_blank_dv_list, storage_class_name_scope_module):
+def created_vm_list(admin_client, unprivileged_client, storage_class_name_scope_module, created_blank_dv_list):
     """Create VMs sequentially from DVs and start them one by one."""
     vms_list = []
     try:
@@ -154,7 +155,11 @@ def created_vm_list(unprivileged_client, created_blank_dv_list, storage_class_na
                 namespace=dv.namespace,
                 os_flavor=OS_FLAVOR_FEDORA,
                 data_volume=dv,
-                image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+                image=resolve_container_image(
+                    image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+                    architecture=py_config["cpu_arch"],
+                    client=admin_client,
+                ),
                 memory_guest=Images.Fedora.DEFAULT_MEMORY_SIZE,
             )
             vm.deploy(wait=True)

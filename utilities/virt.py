@@ -12,7 +12,6 @@ from collections import defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
 from copy import deepcopy
-from functools import cache
 from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any
 
@@ -53,15 +52,13 @@ import utilities.cpu
 import utilities.data_utils
 import utilities.hco
 import utilities.infra
+import utilities.registry
 from libs.net.cluster import is_ipv6_single_stack_cluster
 from utilities.artifactory import get_test_artifact_server_url
 from utilities.cluster import cache_admin_client
 from utilities.console import Console
 from utilities.constants import Images
-from utilities.constants.architecture import (
-    LINUX_AMD_64,
-    MULTIARCH,
-)
+from utilities.constants.architecture import MULTIARCH
 from utilities.constants.components import (
     VIRT_API,
     VIRT_HANDLER,
@@ -1582,15 +1579,23 @@ def vm_console_run_commands(
 
 
 def fedora_vm_body(name: str) -> dict[str, Any]:
-    pull_secret = utilities.infra.generate_openshift_pull_secret_file()
+    """Build a Fedora VM manifest dictionary with a resolved container image.
 
+    Args:
+        name: Name of the VirtualMachine resource.
+
+    Returns:
+        Dictionary representing the VirtualMachine manifest.
+    """
     image = getattr(ArchImages, py_config["cpu_arch"].upper()).Fedora.FEDORA_CONTAINER_IMAGE
-    image_info = get_oc_image_info(
+    # fedora_vm_body has no client parameter, so cache_admin_client() is used for the
+    # cross-namespace cnv-qe-images ImageStreamTag lookup.
+    # TODO: pass client explicitly to fedora_vm_body and remove cache_admin_client().
+    resolved_image = utilities.registry.resolve_container_image(
         image=image,
-        pull_secret=pull_secret,
         architecture=py_config["cpu_arch"],
+        client=cache_admin_client(),
     )
-    image_digest = image_info["digest"]
 
     # TODO: Move to jinja2 template
     if py_config["cluster_type"] == MULTIARCH:
@@ -1600,7 +1605,7 @@ def fedora_vm_body(name: str) -> dict[str, Any]:
         return generate_dict_from_yaml_template(
             stream=io.StringIO(data),
             name=name,
-            image=f"{image}@{image_digest}",
+            image=resolved_image,
             arch=py_config["cpu_arch"],
         )
     else:
@@ -1609,7 +1614,7 @@ def fedora_vm_body(name: str) -> dict[str, Any]:
         return generate_dict_from_yaml_template(
             stream=io.StringIO(data),
             name=name,
-            image=f"{image}@{image_digest}",
+            image=resolved_image,
         )
 
 
@@ -2717,60 +2722,6 @@ def wait_for_kubevirt_conditions(
 def wait_for_kv_stabilize(admin_client, hco_namespace):
     wait_for_kubevirt_conditions(admin_client=admin_client, hco_namespace=hco_namespace)
     utilities.hco.wait_for_hco_conditions(admin_client=admin_client, hco_namespace=hco_namespace)
-
-
-@cache
-def get_oc_image_info(image: str, pull_secret: str | None = None, architecture: str = LINUX_AMD_64) -> dict[str, Any]:
-    """
-    Get image information for the given image using `oc image info`.
-
-    Args:
-        image: Image reference to inspect (e.g. quay.io/repo/image:tag)
-        pull_secret: Path to a registry pull-secret file, if the registry requires authentication
-        architecture: OS/architecture filter passed to `oc image info`
-
-    Returns:
-        dict: Parsed `oc image info` JSON output for the image.
-
-    Raises:
-        TimeoutExpiredError: When image info cannot be retrieved within the timeout.
-    """
-    last_err: str | None = None
-
-    def _get_image_json(cmd: str) -> dict[str, Any] | None:
-        nonlocal last_err
-        succeeded, out, err = run_command(command=shlex.split(cmd), check=False, verify_stderr=False)
-        if not succeeded:
-            last_err = err
-            LOGGER.error(f"Failed to get image info for {image}: {err}")
-            return None
-
-        try:
-            return json.loads(out)
-        except JSONDecodeError:
-            last_err = f"unparseable output: {out}"
-            raise
-
-    base_command = f"oc image -o json info {image} --filter-by-os {architecture}"
-    if pull_secret:
-        base_command = f"{base_command} --registry-config={pull_secret}"
-
-    # Quay CDN dial timeouts often exceed 10s per oc attempt; allow retries.
-    try:
-        return next(
-            sample
-            for sample in TimeoutSampler(
-                wait_timeout=TIMEOUT_1MIN,
-                sleep=TIMEOUT_5SEC,
-                exceptions_dict={JSONDecodeError: []},
-                func=_get_image_json,
-                cmd=base_command,
-            )
-            if sample is not None
-        )
-    except TimeoutExpiredError:
-        LOGGER.error(f"Failed to get image info for {base_command}, last error: {last_err}")
-        raise
 
 
 def taint_node_no_schedule(node):
