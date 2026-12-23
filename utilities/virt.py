@@ -1791,9 +1791,71 @@ def wait_for_ssh_connectivity(
             return
 
 
+def wait_for_cloud_init_network_addresses(vm: VirtualMachineForTests) -> None:
+    """
+    Wait until all IP addresses configured via the VM's cloud-init network data are set on the guest interfaces.
+
+    Cloud-init network-config keys address the guest interfaces by name, so the expected addresses
+    are verified per guest interface as reported by `ip -j address`. Entries carrying a `match` key
+    (added by _apply_ipv6_masquerade_cloud_init as alternative names for the primary interface) are
+    only verified when the guest has an interface by that name. Does nothing when the cloud-init
+    network data configures no addresses.
+
+    Args:
+        vm (VirtualMachineForTests): VM to wait for.
+    """
+    ethernets = (vm.cloud_init_data or {}).get("networkData", {}).get("ethernets", {})
+    expected_addresses_by_iface_name = {
+        iface_name: (
+            [ipaddress.ip_interface(address=address).ip for address in config.get("addresses") or []],
+            "match" in config,
+        )
+        for iface_name, config in ethernets.items()
+    }
+    if not any(addresses for addresses, _ in expected_addresses_by_iface_name.values()):
+        return
+
+    def _all_expected_addresses_configured() -> bool:
+        rc, out, _ = _run_ssh_command_with_deadline(
+            vm=vm,
+            command=["ip", "-j", "address"],
+            tcp_timeout=TIMEOUT_1MIN,
+            io_timeout=TIMEOUT_1MIN,
+        )
+        if rc:
+            return False
+        configured_addresses_by_iface_name = {
+            iface["ifname"]: [ipaddress.ip_address(address["local"]) for address in iface["addr_info"]]
+            for iface in json.loads(out)
+        }
+
+        def _expected_addresses_configured(iface_name: str, addresses: list, is_name_alternative: bool) -> bool:
+            if is_name_alternative and iface_name not in configured_addresses_by_iface_name:
+                return True
+            return set(addresses) <= set(configured_addresses_by_iface_name.get(iface_name, []))
+
+        return all(
+            _expected_addresses_configured(
+                iface_name=iface_name, addresses=addresses, is_name_alternative=is_name_alternative
+            )
+            for iface_name, (addresses, is_name_alternative) in expected_addresses_by_iface_name.items()
+        )
+
+    for sample in TimeoutSampler(
+        wait_timeout=TIMEOUT_2MIN,
+        sleep=TIMEOUT_5SEC,
+        func=_all_expected_addresses_configured,
+    ):
+        if sample:
+            return
+
+
 def start_vm_and_wait_for_ssh_connectivity(vm: VirtualMachineForTests) -> None:
     """
     Start a VM and wait until it is running, its guest agent is connected, and SSH is reachable.
+
+    Additionally waits for all IP addresses configured via the VM's cloud-init network data to be
+    set on the guest interfaces.
 
     Args:
         vm (VirtualMachineForTests): VM to start and wait for.
@@ -1801,6 +1863,7 @@ def start_vm_and_wait_for_ssh_connectivity(vm: VirtualMachineForTests) -> None:
     vm.start(wait=True)
     vm.wait_for_agent_connected()
     wait_for_ssh_connectivity(vm=vm)
+    wait_for_cloud_init_network_addresses(vm=vm)
 
 
 def wait_for_console(vm):
