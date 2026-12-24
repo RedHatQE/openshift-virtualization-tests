@@ -58,8 +58,8 @@ COPY --from=builder ${TEST_DIR}/ ${TEST_DIR}/
 RUN curl -fsSL https://bws.bitwarden.com/install | sh \
   && mkdir -p ${TEST_DIR}/.config/bws/state
 
-RUN uv sync --locked \
-  && uv export --no-hashes \
+RUN uv sync --locked --no-dev \
+  && uv export --no-hashes --no-dev \
   && if [[ -n "${OPENSHIFT_PYTHON_WRAPPER_COMMIT}" ]]; then uv pip install git+https://github.com/RedHatQE/openshift-python-wrapper.git@$OPENSHIFT_PYTHON_WRAPPER_COMMIT; fi \
   && if [[ -n "${OPENSHIFT_PYTHON_UTILITIES_COMMIT}" ]]; then uv pip install git+https://github.com/RedHatQE/openshift-python-utilities.git@$OPENSHIFT_PYTHON_UTILITIES_COMMIT; fi \
   && if [[ -n "${TIMEOUT_SAMPLER_COMMIT}" ]]; then uv pip install git+https://github.com/RedHatQE/timeout-sampler.git@$TIMEOUT_SAMPLER_COMMIT; fi \

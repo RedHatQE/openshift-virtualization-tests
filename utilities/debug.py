@@ -8,7 +8,12 @@ adapted to this repository (CNV_REMOTE_PDB gate variable).
 Opt-in via the CNV_REMOTE_PDB environment variable: without it every helper in
 this module is a no-op and runs behave exactly as before. Enabled runs expose a
 remote pdb session reachable over a loopback-only socket (`nc 127.0.0.1 4444`).
+Note that `remote-pdb` is a `dev`-group dependency omitted from `--no-dev`
+container builds; enabling `CNV_REMOTE_PDB` without it installed raises
+`ImportError`.
 """
+
+from __future__ import annotations
 
 import bdb
 import inspect
@@ -16,8 +21,21 @@ import ipaddress
 import os
 import socket
 import sys
+from typing import TYPE_CHECKING
 
-from remote_pdb import RemotePdb
+if TYPE_CHECKING:
+    from remote_pdb import RemotePdb
+
+# remote-pdb is a dev-group dependency kept optional for --no-dev environments.
+_REMOTE_PDB_CLS: type[RemotePdb] | None
+try:
+    from remote_pdb import RemotePdb as _RemotePdb
+except ModuleNotFoundError as err:
+    if err.name != "remote_pdb":
+        raise
+    _REMOTE_PDB_CLS = None
+else:
+    _REMOTE_PDB_CLS = _RemotePdb
 
 # Default debugger listening port; pytest-xdist workers get an offset (gw1 -> +1) so
 # simultaneous debugger sessions in parallel workers do not collide on the same port.
@@ -44,17 +62,27 @@ def _remote_debugger() -> RemotePdb:
     Blocks until a debugger client (nc/telnet) connects. The listener binds loopback
     by default so the debugger is never exposed on the cluster network; pod runs
     attach via oc port-forward. The port is offset per pytest-xdist worker so
-    parallel workers listen on distinct ports.
+    parallel workers listen on distinct ports. Requires `remote-pdb`, which is a
+    `dev`-group dependency omitted from `--no-dev` container builds.
 
     Returns:
         RemotePdb: Debugger instance connected to a client.
 
     Raises:
+        ImportError: If `remote-pdb` (a `dev`-group dependency omitted from `--no-dev`
+            container builds) is not installed.
         ValueError: If REMOTE_PDB_HOST is empty, unresolvable, or not a loopback
             address, or REMOTE_PDB_PORT is not an integer. Loopback-only binding is
             enforced so the unauthenticated debugger is never exposed on the cluster
             network.
     """
+    if _REMOTE_PDB_CLS is None:
+        raise ImportError(
+            "remote-pdb is in the 'dev' dependency group and is not installed in --no-dev environments. "
+            "In containers (especially those with build-time dependency overrides), install it directly with "
+            "`uv pip install remote-pdb` rather than `uv sync`. "
+            "In local checkouts, install dev dependencies with `uv sync` (or `uv sync --all-extras --all-groups`)."
+        )
     host = os.environ.get("REMOTE_PDB_HOST", _DEFAULT_REMOTE_DEBUGGER_HOST)
     if not host:
         raise ValueError("REMOTE_PDB_HOST must not be empty")
@@ -82,7 +110,7 @@ def _remote_debugger() -> RemotePdb:
 
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
     worker_index = int(worker[2:]) if worker.startswith("gw") and worker[2:].isdigit() else 0
-    return RemotePdb(host=host, port=base_port + worker_index)
+    return _REMOTE_PDB_CLS(host=host, port=base_port + worker_index)
 
 
 def remote_breakpoint() -> None:
@@ -99,6 +127,7 @@ def remote_breakpoint() -> None:
     Raises:
         bdb.BdbQuit: If the debugger client quits the session; the failure
             propagates and the current test fails while the run continues.
+        ImportError: If remote-pdb is not installed (e.g., in --no-dev environments).
         ValueError: If the debugger host/port configuration is malformed.
     """
     if not remote_debugger_enabled():
@@ -127,6 +156,7 @@ def remote_post_mortem(exception: BaseException) -> None:
     Raises:
         bdb.BdbQuit: If the debugger client quits the session or disconnects; the
             caller decides how to handle it (the conftest hook ends the test session).
+        ImportError: If remote-pdb is not installed (e.g., in --no-dev environments).
         ValueError: If the debugger host/port configuration is malformed.
     """
     if not remote_debugger_enabled():
