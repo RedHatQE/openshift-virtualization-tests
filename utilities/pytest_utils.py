@@ -1,5 +1,4 @@
 import getpass
-import hashlib
 import importlib
 import json
 import logging
@@ -11,9 +10,10 @@ import socket
 import sys
 import tempfile
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any
+from hashlib import md5
+from typing import TYPE_CHECKING, Any, cast
 
-import paramiko.pkey
+from paramiko import pkey
 
 if TYPE_CHECKING:
     from typing import TypedDict
@@ -984,6 +984,18 @@ def filter_post_test_alerts_tests(items: list[pytest.Item], config: pytest.Confi
     return items
 
 
+def _fips_safe_get_fingerprint(self: pkey.PKey) -> bytes:
+    """Return the key fingerprint from an MD5 digest FIPS-enabled systems accept.
+
+    Args:
+        self: Key whose public part is fingerprinted.
+
+    Returns:
+        bytes: The 16-byte MD5 digest of the public key blob.
+    """
+    return md5(self.asbytes(), usedforsecurity=False).digest()
+
+
 def patch_paramiko_for_fips() -> None:
     """Patch paramiko's PKey.get_fingerprint to use usedforsecurity=False for FIPS compatibility.
 
@@ -991,8 +1003,6 @@ def patch_paramiko_for_fips() -> None:
     calls hashlib.md5() without usedforsecurity=False, raising UnsupportedDigestmodError on
     FIPS-enabled systems. MD5 here is used only for display/logging purposes, not security.
     """
-    type.__setattr__(
-        paramiko.pkey.PKey,
-        "get_fingerprint",
-        lambda self: hashlib.md5(self.asbytes(), usedforsecurity=False).digest(),
-    )
+    # The cast keeps the monkey-patch mypy-clean: its stubs declare get_fingerprint as a method,
+    # so assigning to it directly is reported as method-assign.
+    cast(Any, pkey.PKey).get_fingerprint = _fips_safe_get_fingerprint
