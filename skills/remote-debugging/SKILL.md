@@ -92,7 +92,7 @@ For pod/container runs built with `--no-dev`:
   Verify it is installed (`uv pip show remote-pdb`) and install it with `uv pip install remote-pdb`
   before setting `CNV_REMOTE_PDB=1` — avoid `uv sync` in containers because it can overwrite
   Git-commit dependency overrides installed at image build time (use `uv sync` or
-  `uv sync --extra all` in local checkouts instead). Without `remote-pdb`, the remote debugging
+  `uv sync --all-extras --all-groups` in local checkouts instead). Without `remote-pdb`, the remote debugging
   helpers raise `ImportError`.
 - Omit `-n 0` from the pytest command: `pytest-xdist` is an optional extra (`utilities-test`/`all`),
   not part of `dev`, and is absent from `--no-dev` container images (and plain `uv sync` environments
@@ -162,4 +162,4 @@ matching process, not just this client. Remove the private client directory (`rm
   If a run fails or exits with an `ImportError` mentioning `remote-pdb` and the `dev` group,
   check `uv pip show remote-pdb` and install it with `uv pip install remote-pdb` in containers
   (avoid `uv sync` in containers, which can overwrite build-time Git-commit dependency overrides)
-  or `uv sync` / `uv sync --extra all` in local checkouts before retrying with `CNV_REMOTE_PDB=1`.
+  or `uv sync` / `uv sync --all-extras --all-groups` in local checkouts before retrying with `CNV_REMOTE_PDB=1`.

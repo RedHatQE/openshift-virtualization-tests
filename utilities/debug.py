@@ -81,7 +81,7 @@ def _remote_debugger() -> RemotePdb:
             "remote-pdb is in the 'dev' dependency group and is not installed in --no-dev environments. "
             "In containers (especially those with build-time dependency overrides), install it directly with "
             "`uv pip install remote-pdb` rather than `uv sync`. "
-            "In local checkouts, install dev dependencies with `uv sync` (or `uv sync --extra all`)."
+            "In local checkouts, install dev dependencies with `uv sync` (or `uv sync --all-extras --all-groups`)."
         )
     host = os.environ.get("REMOTE_PDB_HOST", _DEFAULT_REMOTE_DEBUGGER_HOST)
     if not host:

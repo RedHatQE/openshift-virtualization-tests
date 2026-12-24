@@ -311,7 +311,7 @@ the port:
 > images. Before setting `CNV_REMOTE_PDB=1` in a pod or container run, install it with
 > `uv pip install remote-pdb` — avoid `uv sync` in containers, because it can overwrite Git-commit
 > dependency overrides installed at image build time. In a local checkout, install dev dependencies
-> with `uv sync` (or `uv sync --extra all`). Without `remote-pdb` installed, the remote debugging
+> with `uv sync` (or `uv sync --all-extras --all-groups`). Without `remote-pdb` installed, the remote debugging
 > helpers raise `ImportError`. Also omit `-n 0` in `--no-dev` container/pod runs: `pytest-xdist` is
 > an optional extra (`utilities-test`/`all`) and is absent there (pytest already runs single-process
 > without xdist).
