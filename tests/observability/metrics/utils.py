@@ -28,6 +28,7 @@ from tests.observability.metrics.constants import (
     KUBE_VERSION_STR,
     KUBEVIRT_VMI_FILESYSTEM_BYTES,
     KUBEVIRT_VMI_FILESYSTEM_BYTES_WITH_MOUNT_POINT,
+    KUBEVIRT_VMI_INFO,
     KUBEVIRT_VMI_MIGRATION_END_TIME_SECONDS,
     KUBEVIRT_VMI_MIGRATION_START_TIME_SECONDS,
     METRICS_WITH_CNV_97013_BUG,
@@ -376,8 +377,9 @@ def compare_kubevirt_vmi_info_metric_with_vm_info(
     expected_entries = values_to_compare.keys()
     try:
         for sample in sampler:
-            if sample and sample[0].get("metric"):
-                query_result = sample[0]
+            for query_result in sample or []:
+                if not query_result.get("metric"):
+                    continue
                 metric_fields = query_result["metric"]
                 metric_value_field = query_result.get("value")[1]
                 missing_entries = [entry for entry in expected_entries if entry not in metric_fields]
@@ -401,6 +403,33 @@ def compare_kubevirt_vmi_info_metric_with_vm_info(
             f"The following values has a mismatch between metric and vm values: {values_mismatch}\n"
         )
         raise
+
+
+def validate_vmi_info_has_panic_device(
+    prometheus: Prometheus, vm_name: str, namespace: str, has_panic_device: bool
+) -> None:
+    """
+    Validates the has_panic_device label on kubevirt_vmi_info for a virtual machine.
+
+    Polls kubevirt_vmi_info until a single sample reports the gauge value "1" together with the
+    expected has_panic_device label for the given namespace and vm_name, so another virtual
+    machine sharing the same name in a different namespace cannot affect the result.
+
+    Args:
+        prometheus (Prometheus): Prometheus object.
+        vm_name (str): The name of the virtual machine.
+        namespace (str): The namespace of the virtual machine.
+        has_panic_device (bool): Expected presence of a panic device.
+
+    Raises:
+        TimeoutExpiredError: If no matching sample is found within the poll timeout.
+    """
+    compare_kubevirt_vmi_info_metric_with_vm_info(
+        prometheus=prometheus,
+        query=KUBEVIRT_VMI_INFO.format(vm_name=vm_name),
+        expected_value="1",
+        values_to_compare={"namespace": namespace, "has_panic_device": str(has_panic_device).lower()},
+    )
 
 
 def timestamp_to_seconds(timestamp: str) -> int:
