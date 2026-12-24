@@ -46,6 +46,7 @@ from pytest_testconfig import config as py_config
 from requests import HTTPError, Timeout, TooManyRedirects
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler, retry
 
+import utilities.registry
 import utilities.virt
 from utilities.cluster import cache_admin_client
 from utilities.constants.architecture import AMD_64, ARM_64
@@ -781,7 +782,7 @@ def get_nodes_with_label(nodes, label):
 def get_daemonset_yaml_file_with_image_hash(generated_pulled_secret=None, service_account=None):
     ds_yaml_file = os.path.abspath("utilities/manifests/utility-daemonset.yaml")
 
-    image_info = utilities.virt.get_oc_image_info(
+    image_info = utilities.registry.get_oc_image_info(
         image=NET_UTIL_CONTAINER_IMAGE,
         pull_secret=generated_pulled_secret,
     )
@@ -829,8 +830,10 @@ def get_openshift_pull_secret(client: DynamicClient | None = None) -> Secret:
 
 @cache
 def generate_openshift_pull_secret_file(client: DynamicClient | None = None) -> str:
-    # TODO: refactor this code; only needed by `utilities.virt.get_oc_image_info`
-    #  Should be called by `utilities.virt.get_oc_image_info` and not require the user to pass it
+    # TODO: refactor this code; the generated file is passed to
+    # `utilities.registry.get_oc_image_info` by `resolve_container_image`, and is also used by the
+    # `generated_pulled_secret` fixture. It should be called by
+    # `utilities.registry.get_oc_image_info` directly so callers need not pass it.
     pull_secret = get_openshift_pull_secret(client=client)
     pull_secret_path = tempfile.mkdtemp(suffix="-cnv-tests-pull-secret")
     json_file = os.path.join(pull_secret_path, "pull-secrets.json")

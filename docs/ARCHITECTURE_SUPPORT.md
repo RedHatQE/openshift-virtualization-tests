@@ -40,6 +40,9 @@ To add a new image:
 - Add the image name to the `ArchImages` under the relevant architecture and OS under [images.py](../utilities/constants/images.py)
 - Add the image to the image mapping under [os_utils.py](../utilities/os_utils.py); refer to existing images for the format
 
+#### Internal registry resolution
+`resolve_container_image()` (see [registry.py](../utilities/registry.py)) first looks for a mirrored `ImageStreamTag` in the `cnv-qe-images` namespace using the caller-provided client. When the `ImageStreamTag` or the `ImageRegistry` capability is unavailable — or RBAC forbids the read, or the mirror's manifest/metadata architectures do not include the requested architecture — it logs a warning and falls back to a digest-pinned external Quay image resolved via `oc image info`. The mirror is not guaranteed to exist on every cluster: on disconnected clusters, populate/mirror `cnv-qe-images` to avoid the external-registry dependency. New images intended for internal resolution must be mirrored to `cnv-qe-images`.
+
 ### Adding new architecture support
 To add a new architecture:
 - Add the architecture name to the `ARCHITECTURE_SUPPORT` list under [ARCHITECTURE_SUPPORT.md](ARCHITECTURE_SUPPORT.md)

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from ocp_resources.resource import ResourceEditor
+from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.utils import start_stress_on_vm
@@ -18,6 +19,7 @@ from utilities.constants.timeouts import (
     TIMEOUT_20MIN,
 )
 from utilities.infra import ExecCommandOnPod
+from utilities.registry import resolve_container_image
 from utilities.virt import VirtualMachineForTests, migrate_vm_and_verify, running_vm
 
 if TYPE_CHECKING:
@@ -93,9 +95,10 @@ def calculated_vm_memory_size(available_memory_per_node, node_with_least_availab
 
 @pytest.fixture(scope="class")
 def vm_for_swap_usage_test(
+    admin_client,
     unprivileged_client,
-    namespace,
     cpu_for_migration,
+    namespace,
     calculated_vm_memory_size,
     node_affinity_for_swap_label,
 ):
@@ -105,7 +108,11 @@ def vm_for_swap_usage_test(
         client=unprivileged_client,
         cpu_model=cpu_for_migration,
         memory_guest=calculated_vm_memory_size,
-        image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+        image=resolve_container_image(
+            image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+            architecture=py_config["cpu_arch"],
+            client=admin_client,
+        ),
         vm_affinity=node_affinity_for_swap_label,
     ) as vm:
         running_vm(vm=vm)
@@ -121,14 +128,18 @@ def swap_vm_stress_started(vm_for_swap_usage_test):
 
 
 @pytest.fixture()
-def vm_with_different_qos(request, unprivileged_client, namespace):
+def vm_with_different_qos(request, admin_client, unprivileged_client, namespace):
     with VirtualMachineForTests(
         name=request.param["name"],
         namespace=namespace.name,
         client=unprivileged_client,
         memory_requests=Images.Fedora.DEFAULT_MEMORY_SIZE,
         memory_limits=request.param.get("memory_limits"),
-        image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+        image=resolve_container_image(
+            image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+            architecture=py_config["cpu_arch"],
+            client=admin_client,
+        ),
     ) as vm:
         running_vm(vm=vm, check_ssh_connectivity=False)
         yield vm

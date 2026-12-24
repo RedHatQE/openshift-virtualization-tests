@@ -94,6 +94,7 @@ thematic subpackages over time (same model as `utilities/constants/`).
 | `utilities/infra.py` | Infrastructure helpers (SSH, networking infrastructure, pod operations) |
 | `utilities/virt.py` | VM lifecycle, VMI operations, migration helpers |
 | `utilities/storage.py` | Storage operations (PVC, DataVolume, StorageClass) |
+| `utilities/registry.py` | Internal registry image resolution, oc image info, and container image fallback |
 | Other `utilities/*.py` | Domain-specific helpers (HCO, monitoring, artifactory, …) |
 
 When a module grows into a package (e.g. `utilities/virt/`), add functions to the submodule
