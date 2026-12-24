@@ -503,6 +503,7 @@ def pull_full_backup_status(ready_pull_full_backup: VirtualMachineBackup) -> dic
 
     Raises:
         CbtRestoreError: When the backup has no status.
+        NotFoundError: When the backup no longer exists.
     """
     LOGGER.info(f"Recording pull backup status for {ready_pull_full_backup.name}")
     return read_pull_backup_status(backup=ready_pull_full_backup)

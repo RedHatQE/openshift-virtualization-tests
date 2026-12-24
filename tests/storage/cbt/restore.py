@@ -218,12 +218,11 @@ def read_pull_backup_status(backup: VirtualMachineBackup) -> dict[str, Any]:
         dict[str, Any]: VirtualMachineBackup status.
 
     Raises:
-        CbtRestoreError: When the backup has no status. A lookup error is chained when one was raised.
+        CbtRestoreError: When the backup has no status. The missing-field error is chained.
+        NotFoundError: When the backup no longer exists.
     """
     try:
         status = backup.instance.to_dict()["status"]
-    except NotFoundError as missing_backup:
-        raise CbtRestoreError(f"Backup {backup.name} not found") from missing_backup
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} has no status") from missing_field
     if not isinstance(status, dict):
