@@ -314,6 +314,7 @@ class VirtualMachineForTests(VirtualMachine):
         annotations=None,
         label=None,
         exclude_from_descheduler: bool = False,
+        ensure_exists: bool = False,
     ):
         """
         Virtual machine creation
@@ -399,8 +400,12 @@ class VirtualMachineForTests(VirtualMachine):
             exclude_from_descheduler (bool, optional): if True, exclude the VM from the descheduler.
                 Non-migratable VMs (eviction_strategy "None" or "LiveMigrateIfPossible") are always
                 excluded. Defaults to False.
+            ensure_exists (bool, optional): If True, use an existing VM by name and raise if it is missing.
+                Unique-name generation is disabled.
         """
         # Sets VM unique name - replaces "." with "-" in the name to handle valid values.
+        if ensure_exists:
+            generate_unique_name = False
 
         self.name = utilities.infra.unique_name(name=name) if generate_unique_name else name
         super().__init__(
@@ -413,6 +418,7 @@ class VirtualMachineForTests(VirtualMachine):
             node_selector_labels=node_selector_labels,
             yaml_file=yaml_file,
             label=label,
+            ensure_exists=ensure_exists,
         )
         self.body = body
         self.interfaces = interfaces or []
