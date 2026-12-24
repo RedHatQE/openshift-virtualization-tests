@@ -4,15 +4,17 @@ Utilities for Hostpath Provisioner CSI Custom Resource permutations tests
 
 import logging
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import NotFoundError
 from ocp_resources.daemon_set import DaemonSet
+from ocp_resources.hostpath_provisioner import HostPathProvisioner
 from ocp_resources.persistent_volume import PersistentVolume
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.pod import Pod
 from ocp_resources.resource import ResourceEditor
-from timeout_sampler import TimeoutSampler
+from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from utilities.artifactory import get_http_image_url
 from utilities.constants import Images
@@ -29,6 +31,9 @@ from utilities.storage import (
     verify_hpp_pool_pvcs_are_bound,
     wait_for_hpp_pods,
 )
+
+if TYPE_CHECKING:
+    from ocp_resources.namespace import Namespace
 
 LOGGER = logging.getLogger(__name__)
 
@@ -170,7 +175,36 @@ def delete_hpp_pool_pvcs(hco_namespace):
         client=hco_namespace.client,
     )
     [pvc.delete() for pvc in pvcs]
-    [pvc.wait_deleted() for pvc in pvcs]
+    for pvc in pvcs:
+        if not pvc.wait_deleted():
+            raise TimeoutExpiredError(
+                f"{HPP_POOL} PVC {pvc.name} in namespace {hco_namespace.name} was not deleted in time; "
+                "aborting cleanup so the HPP CR is not deployed while a pool PVC is still terminating"
+            )
+
+
+def wait_for_terminating_hpp_pool_pvcs_deleted(hco_namespace: Namespace) -> None:
+    """
+    Wait for HPP pool PVCs that are being deleted to be gone, so an HPP CR is not deployed over them.
+
+    Args:
+        hco_namespace (Namespace): Namespace holding the HPP pool PVCs.
+
+    Raises:
+        TimeoutExpiredError: If a terminating pool PVC is not deleted in time.
+    """
+    for pvc in get_resources_by_name_prefix(
+        prefix=HPP_POOL,
+        namespace=hco_namespace.name,
+        api_resource_name=PersistentVolumeClaim,
+        client=hco_namespace.client,
+    ):
+        pvc_instance = pvc.exists
+        if pvc_instance and pvc_instance.metadata.get("deletionTimestamp") and not pvc.wait_deleted():
+            raise TimeoutExpiredError(
+                f"{HPP_POOL} PVC {pvc.name} in namespace {hco_namespace.name} is still terminating; "
+                "cannot deploy the HPP CR over it"
+            )
 
 
 def delete_hpp_pool_pvs(admin_client: DynamicClient):
@@ -260,10 +294,32 @@ def verify_hpp_cr_deleted_successfully(
             schedulable_nodes=schedulable_nodes,
             hco_namespace=hco_namespace,
         )
-        # Delete PVCs to cleanup the cluster
-        delete_hpp_pool_pvcs(hco_namespace=hco_namespace)
-        # Delete the Released PVs to cleanup the cluster
-        delete_hpp_pool_pvs(admin_client=admin_client)
+
+
+def clean_up_hpp_pool_resources(admin_client: DynamicClient, hco_namespace: Namespace) -> None:
+    """
+    Delete the HPP pool PVCs and their Released PVs left behind after a pvcTemplate CR is deleted.
+
+    This is a destructive operation: it removes the storage resources created for the HPP pool.
+    Cleanup is skipped while the HPP Custom Resource still exists, and the pool pods are allowed
+    to terminate first, so storage that is still in use is never deleted.
+
+    Args:
+        admin_client (DynamicClient): Cluster client used to look up the CR and the PVs.
+        hco_namespace: Namespace holding the HPP pool PVCs.
+
+    Raises:
+        TimeoutExpiredError: If the HPP pool pods are not gone in time.
+    """
+    if HostPathProvisioner(name=HostPathProvisioner.Name.HOSTPATH_PROVISIONER, client=admin_client).exists:
+        LOGGER.warning(
+            f"{HostPathProvisioner.Name.HOSTPATH_PROVISIONER} Custom Resource still exists; "
+            "skipping HPP pool PVC and PV cleanup so storage still in use is not deleted"
+        )
+        return
+    wait_for_hpp_csi_pods_to_be_deleted(admin_client=admin_client, pod_prefix=HPP_POOL)
+    delete_hpp_pool_pvcs(hco_namespace=hco_namespace)
+    delete_hpp_pool_pvs(admin_client=admin_client)
 
 
 def check_disk_count_in_vm_and_image_location(vm, dv, hpp_csi_storage_class, admin_client):
