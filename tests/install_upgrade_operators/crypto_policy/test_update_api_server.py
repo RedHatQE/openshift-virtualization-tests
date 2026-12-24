@@ -24,7 +24,7 @@ pytestmark = pytest.mark.tier3
 LOGGER = logging.getLogger(__name__)
 
 
-@pytest.mark.jira("RHSTOR-6566", run=False)  # <skip-jira-utils-check>
+@pytest.mark.jira("CNV-102923", run=False)
 def test_update_api_server(
     admin_client,
     hco_namespace,

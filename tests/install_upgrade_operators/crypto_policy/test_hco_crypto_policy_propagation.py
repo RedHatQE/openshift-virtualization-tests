@@ -45,6 +45,7 @@ def updated_hco_crypto_policy(
         yield
 
 
+@pytest.mark.jira("CNV-102923", run=False)
 def test_set_hco_crypto_policy(
     admin_client,
     cnv_crypto_policy_matrix__function__,
