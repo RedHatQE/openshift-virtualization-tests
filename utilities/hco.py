@@ -3,6 +3,7 @@ import logging
 import re
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
@@ -13,8 +14,10 @@ from ocp_resources.hyperconverged import HyperConverged
 from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.namespace import Namespace
 from ocp_resources.network_addons_config import NetworkAddonsConfig
+from ocp_resources.package_manifest import PackageManifest
 from ocp_resources.resource import Resource, ResourceEditor
 from ocp_resources.ssp import SSP
+from ocp_resources.subscription import Subscription
 from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
@@ -335,17 +338,133 @@ def get_hco_spec(admin_client, hco_namespace):
     ).instance.to_dict()["spec"]
 
 
-def get_installed_hco_csv(admin_client, hco_namespace):
-    cnv_subscription = utilities.infra.get_subscription(
-        admin_client=admin_client,
-        namespace=hco_namespace.name,
-        subscription_name=py_config["hco_subscription"] or HCO_SUBSCRIPTION,
+class HcoOperatorInfo:
+    """CSV-shaped stand-in used when Subscription/CSV are absent (OLM v1).
+
+    Session fixtures read ``name``, ``instance.spec.version``, and
+    ``instance.spec.relatedImages``. Methods that require a real CSV
+    (for example ``wait_for_status``) raise ``ResourceNotFoundError``.
+    """
+
+    def __init__(self, name: str, version: str, related_images: list[dict[str, str]]):
+        self.name = name
+        self.instance = SimpleNamespace(
+            spec=SimpleNamespace(version=version, relatedImages=related_images),
+            metadata=SimpleNamespace(annotations={}),
+        )
+
+    def wait_for_status(self, *args: Any, **kwargs: Any) -> None:
+        raise ResourceNotFoundError(
+            f"ClusterServiceVersion is not present for {self.name}; "
+            "OLM v1 installs OpenShift Virtualization via ClusterExtension."
+        )
+
+
+def _related_image_entry(item: Any) -> dict[str, str]:
+    """Normalize PackageManifest/CSV relatedImages entries to ``{name, image}``."""
+    if isinstance(item, str):
+        return {"name": item, "image": item}
+    if isinstance(item, dict):
+        image = item["image"]
+        return {"name": item.get("name") or image, "image": image}
+    image = item.image
+    return {"name": getattr(item, "name", None) or image, "image": image}
+
+
+def _related_images_from_package_manifests(admin_client: DynamicClient, cnv_version: str) -> list[dict[str, str]]:
+    """Return relatedImages from a PackageManifest channel matching ``cnv_version``."""
+    package_name = py_config["hco_cr_name"]
+    marketplace_namespace = py_config["marketplace_namespace"]
+    for resource_field in PackageManifest.get(
+        client=admin_client,
+        namespace=marketplace_namespace,
+        field_selector=f"metadata.name={package_name}",
+        raw=True,
+    ):
+        for channel in resource_field.status.channels or []:
+            csv_desc = channel.currentCSVDesc
+            if not csv_desc or csv_desc.version != cnv_version:
+                continue
+            related_images = csv_desc.relatedImages or []
+            LOGGER.info(
+                f"Using PackageManifest {package_name} channel {channel.name} "
+                f"(version {cnv_version}) relatedImages ({len(related_images)} entries)."
+            )
+            return [_related_image_entry(item=item) for item in related_images]
+    return []
+
+
+def _related_images_from_deployments(admin_client: DynamicClient, namespace: str) -> list[dict[str, str]]:
+    """Build a relatedImages-like list from live Deployment container images."""
+    related_images: list[dict[str, str]] = []
+    seen_images: set[str] = set()
+    for deployment in utilities.infra.get_deployments(admin_client=admin_client, namespace=namespace):
+        for container in deployment.instance.spec.template.spec.containers:
+            image = container.image
+            if image in seen_images:
+                continue
+            seen_images.add(image)
+            related_images.append({"name": image, "image": image})
+    LOGGER.info(f"Built {len(related_images)} relatedImages entries from Deployments in namespace {namespace}.")
+    return related_images
+
+
+def get_hco_operator_info_without_csv(admin_client: DynamicClient, hco_namespace: Namespace) -> HcoOperatorInfo:
+    """Resolve HCO operator metadata when Subscription/CSV are absent (OLM v1).
+
+    Prefers PackageManifest relatedImages for the installed HCO version; falls back
+    to live Deployment images when no matching PackageManifest channel exists.
+
+    Args:
+        admin_client: Cluster admin client.
+        hco_namespace: Namespace hosting the HyperConverged CR.
+
+    Returns:
+        Stand-in exposing CSV-like ``name`` / ``instance.spec`` fields used by fixtures.
+    """
+    cnv_version = get_hco_version(client=admin_client, hco_ns_name=hco_namespace.name)
+    related_images = _related_images_from_package_manifests(admin_client=admin_client, cnv_version=cnv_version)
+    if not related_images:
+        LOGGER.warning(
+            f"No PackageManifest relatedImages for CNV version {cnv_version}; "
+            "falling back to Deployment images in the HCO namespace."
+        )
+        related_images = _related_images_from_deployments(
+            admin_client=admin_client,
+            namespace=hco_namespace.name,
+        )
+    return HcoOperatorInfo(
+        name=f"kubevirt-hyperconverged-operator.v{cnv_version}",
+        version=cnv_version,
+        related_images=related_images,
     )
-    return utilities.infra.get_csv_by_name(
-        csv_name=cnv_subscription.instance.status.installedCSV,
-        admin_client=admin_client,
+
+
+def get_installed_hco_csv(admin_client: DynamicClient, hco_namespace: Namespace) -> Any:
+    """Return the installed HCO CSV (OLM v0) or a CSV-shaped stand-in (OLM v1).
+
+    OLM v0: Subscription exists → return the installed ClusterServiceVersion.
+    OLM v1: no Subscription/CSV (ClusterExtension install) → return HcoOperatorInfo
+    with version from HCO status and relatedImages from PackageManifest (or Deployments).
+    """
+    subscription_name = py_config["hco_subscription"] or HCO_SUBSCRIPTION
+    subscription = Subscription(
+        client=admin_client,
+        name=subscription_name,
         namespace=hco_namespace.name,
     )
+    if subscription.exists:
+        return utilities.infra.get_csv_by_name(
+            csv_name=subscription.instance.status.installedCSV,
+            admin_client=admin_client,
+            namespace=hco_namespace.name,
+        )
+
+    LOGGER.info(
+        f"Subscription {subscription_name} not found in {hco_namespace.name}; "
+        "resolving HCO operator info without CSV (OLM v1)."
+    )
+    return get_hco_operator_info_without_csv(admin_client=admin_client, hco_namespace=hco_namespace)
 
 
 def get_hco_version(client, hco_ns_name):

@@ -5,6 +5,7 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -48,6 +49,7 @@ from utilities.hco import (
     CDI,
     DEFAULT_HCO_PROGRESSING_CONDITIONS,
     HCO_JSONPATCH_ANNOTATION_COMPONENT_DICT,
+    HcoOperatorInfo,
     KubeVirt,
     Resource,
     ResourceEditorValidateHCOReconcile,
@@ -56,9 +58,13 @@ from utilities.hco import (
     disable_common_boot_image_import_hco_spec,
     enable_common_boot_image_import_spec_wait_for_data_import_cron,
     enabled_aaq_in_hco,
+    _related_image_entry,
+    _related_images_from_deployments,
+    _related_images_from_package_manifests,
     get_hco_expected_conditions,
     get_hco_feature_gates,
     get_hco_namespace,
+    get_hco_operator_info_without_csv,
     get_hco_spec,
     get_hco_version,
     get_installed_hco_csv,
@@ -267,19 +273,18 @@ class TestGetInstalledHcoCsv:
     """Test cases for get_installed_hco_csv function"""
 
     @patch("utilities.hco.utilities.infra.get_csv_by_name")
-    @patch("utilities.hco.utilities.infra.get_subscription")
+    @patch("utilities.hco.Subscription")
     @patch("utilities.hco.py_config", {"hco_subscription": "kubevirt-hyperconverged"})
-    @patch("utilities.hco.Namespace")
-    def test_get_installed_hco_csv_success(self, mock_namespace_class, mock_get_subscription, mock_get_csv):
+    def test_get_installed_hco_csv_success(self, mock_subscription_class, mock_get_csv):
         """Test get_installed_hco_csv returns CSV successfully"""
         mock_admin_client = MagicMock()
         mock_namespace = MagicMock()
         mock_namespace.name = "openshift-cnv"
-        mock_namespace_class.return_value = mock_namespace
 
         mock_subscription = MagicMock()
+        mock_subscription.exists = True
         mock_subscription.instance.status.installedCSV = "kubevirt-hyperconverged-operator.v4.20.0"
-        mock_get_subscription.return_value = mock_subscription
+        mock_subscription_class.return_value = mock_subscription
 
         mock_csv = MagicMock()
         mock_csv.name = "kubevirt-hyperconverged-operator.v4.20.0"
@@ -288,8 +293,10 @@ class TestGetInstalledHcoCsv:
         result = get_installed_hco_csv(mock_admin_client, mock_namespace)
 
         assert result == mock_csv
-        mock_get_subscription.assert_called_once_with(
-            admin_client=mock_admin_client, namespace="openshift-cnv", subscription_name="kubevirt-hyperconverged"
+        mock_subscription_class.assert_called_once_with(
+            client=mock_admin_client,
+            name="kubevirt-hyperconverged",
+            namespace="openshift-cnv",
         )
         mock_get_csv.assert_called_once_with(
             csv_name="kubevirt-hyperconverged-operator.v4.20.0",
@@ -298,28 +305,241 @@ class TestGetInstalledHcoCsv:
         )
 
     @patch("utilities.hco.utilities.infra.get_csv_by_name")
-    @patch("utilities.hco.utilities.infra.get_subscription")
+    @patch("utilities.hco.Subscription")
     @patch("utilities.hco.py_config", {"hco_subscription": None})
-    @patch("utilities.hco.Namespace")
-    def test_get_installed_hco_csv_default_subscription_name(
-        self, mock_namespace_class, mock_get_subscription, mock_get_csv
-    ):
+    def test_get_installed_hco_csv_default_subscription_name(self, mock_subscription_class, mock_get_csv):
         """Test get_installed_hco_csv with default subscription name"""
         mock_admin_client = MagicMock()
         mock_namespace = MagicMock()
         mock_namespace.name = "openshift-cnv"
 
         mock_subscription = MagicMock()
+        mock_subscription.exists = True
         mock_subscription.instance.status.installedCSV = "kubevirt-hyperconverged-operator.v4.20.0"
-        mock_get_subscription.return_value = mock_subscription
+        mock_subscription_class.return_value = mock_subscription
 
         mock_csv = MagicMock()
         mock_get_csv.return_value = mock_csv
 
         get_installed_hco_csv(mock_admin_client, mock_namespace)
 
-        # Should use HCO_SUBSCRIPTION constant when py_config["hco_subscription"] is None
-        mock_get_subscription.assert_called_once()
+        mock_subscription_class.assert_called_once_with(
+            client=mock_admin_client,
+            name="hco-operatorhub",
+            namespace="openshift-cnv",
+        )
+
+    @patch("utilities.hco.get_hco_operator_info_without_csv")
+    @patch("utilities.hco.Subscription")
+    @patch("utilities.hco.py_config", {"hco_subscription": "hco-operatorhub"})
+    def test_get_installed_hco_csv_olm_v1_without_subscription(self, mock_subscription_class, mock_get_operator_info):
+        """Test OLM v1 path when Subscription is absent."""
+        mock_admin_client = MagicMock()
+        mock_namespace = MagicMock()
+        mock_namespace.name = "openshift-cnv"
+
+        mock_subscription = MagicMock()
+        mock_subscription.exists = False
+        mock_subscription_class.return_value = mock_subscription
+
+        mock_stand_in = MagicMock()
+        mock_get_operator_info.return_value = mock_stand_in
+
+        result = get_installed_hco_csv(mock_admin_client, mock_namespace)
+
+        assert result == mock_stand_in, "OLM v1 path should return the stand-in from get_hco_operator_info_without_csv"
+        mock_get_operator_info.assert_called_once_with(
+            admin_client=mock_admin_client,
+            hco_namespace=mock_namespace,
+        )
+
+
+class TestRelatedImageEntry:
+    """Normalize PackageManifest/CSV relatedImages entry shapes."""
+
+    def test_string_entry(self):
+        result = _related_image_entry(item="registry.example/img@sha")
+        assert result == {
+            "name": "registry.example/img@sha",
+            "image": "registry.example/img@sha",
+        }, f"Unexpected string entry normalization: {result}"
+
+    def test_dict_entry_with_name(self):
+        result = _related_image_entry(item={"name": "must-gather", "image": "registry.example/mg@sha"})
+        assert result == {
+            "name": "must-gather",
+            "image": "registry.example/mg@sha",
+        }, f"Unexpected dict entry with name: {result}"
+
+    def test_dict_entry_without_name(self):
+        result = _related_image_entry(item={"image": "registry.example/mg@sha"})
+        assert result == {
+            "name": "registry.example/mg@sha",
+            "image": "registry.example/mg@sha",
+        }, f"Unexpected dict entry without name: {result}"
+
+    def test_object_entry(self):
+        item = SimpleNamespace(name="hco-operator", image="registry.example/hco@sha")
+        result = _related_image_entry(item=item)
+        assert result == {
+            "name": "hco-operator",
+            "image": "registry.example/hco@sha",
+        }, f"Unexpected object entry normalization: {result}"
+
+    def test_object_entry_without_name(self):
+        item = SimpleNamespace(image="registry.example/hco@sha")
+        result = _related_image_entry(item=item)
+        assert result == {
+            "name": "registry.example/hco@sha",
+            "image": "registry.example/hco@sha",
+        }, f"Unexpected object entry without name: {result}"
+
+
+class TestRelatedImagesFromPackageManifests:
+    """PackageManifest channel matching for OLM v1 relatedImages."""
+
+    @patch(
+        "utilities.hco.py_config",
+        {"hco_cr_name": "kubevirt-hyperconverged", "marketplace_namespace": "openshift-marketplace"},
+    )
+    @patch("utilities.hco.PackageManifest.get")
+    def test_returns_matching_channel_related_images(self, mock_package_manifest_get):
+        matching_channel = SimpleNamespace(
+            name="stable",
+            currentCSVDesc=SimpleNamespace(
+                version="5.1.0",
+                relatedImages=[{"name": "must-gather", "image": "registry.example/mg@sha"}],
+            ),
+        )
+        other_channel = SimpleNamespace(
+            name="candidate",
+            currentCSVDesc=SimpleNamespace(version="5.0.0", relatedImages=[{"name": "old", "image": "old"}]),
+        )
+        mock_package_manifest_get.return_value = [
+            SimpleNamespace(status=SimpleNamespace(channels=[other_channel, matching_channel])),
+        ]
+        mock_admin_client = MagicMock()
+
+        result = _related_images_from_package_manifests(admin_client=mock_admin_client, cnv_version="5.1.0")
+
+        assert result == [{"name": "must-gather", "image": "registry.example/mg@sha"}], (
+            f"Expected matching channel relatedImages, got: {result}"
+        )
+        mock_package_manifest_get.assert_called_once_with(
+            client=mock_admin_client,
+            namespace="openshift-marketplace",
+            field_selector="metadata.name=kubevirt-hyperconverged",
+            raw=True,
+        )
+
+    @patch(
+        "utilities.hco.py_config",
+        {"hco_cr_name": "kubevirt-hyperconverged", "marketplace_namespace": "openshift-marketplace"},
+    )
+    @patch("utilities.hco.PackageManifest.get", return_value=[])
+    def test_returns_empty_when_no_package_manifest(self, mock_package_manifest_get):
+        result = _related_images_from_package_manifests(admin_client=MagicMock(), cnv_version="5.1.0")
+        assert result == [], f"Expected empty relatedImages when PackageManifest is absent, got: {result}"
+
+    @patch(
+        "utilities.hco.py_config",
+        {"hco_cr_name": "kubevirt-hyperconverged", "marketplace_namespace": "openshift-marketplace"},
+    )
+    @patch("utilities.hco.PackageManifest.get")
+    def test_skips_channels_without_matching_version(self, mock_package_manifest_get):
+        mock_package_manifest_get.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    channels=[
+                        SimpleNamespace(name="stable", currentCSVDesc=None),
+                        SimpleNamespace(
+                            name="candidate",
+                            currentCSVDesc=SimpleNamespace(version="5.0.0", relatedImages=[{"image": "x"}]),
+                        ),
+                    ]
+                )
+            ),
+        ]
+
+        result = _related_images_from_package_manifests(admin_client=MagicMock(), cnv_version="5.1.0")
+        assert result == [], f"Expected empty relatedImages when no channel matches version, got: {result}"
+
+
+class TestRelatedImagesFromDeployments:
+    """Deployment image fallback for OLM v1 relatedImages."""
+
+    @patch("utilities.hco.utilities.infra.get_deployments")
+    def test_deduplicates_container_images(self, mock_get_deployments):
+        deployment = MagicMock()
+        deployment.instance.spec.template.spec.containers = [
+            SimpleNamespace(image="registry.example/hco@sha"),
+            SimpleNamespace(image="registry.example/hco@sha"),
+            SimpleNamespace(image="registry.example/cdi@sha"),
+        ]
+        mock_get_deployments.return_value = [deployment]
+        mock_admin_client = MagicMock()
+
+        result = _related_images_from_deployments(admin_client=mock_admin_client, namespace="openshift-cnv")
+
+        assert result == [
+            {"name": "registry.example/hco@sha", "image": "registry.example/hco@sha"},
+            {"name": "registry.example/cdi@sha", "image": "registry.example/cdi@sha"},
+        ], f"Expected deduplicated deployment images, got: {result}"
+        mock_get_deployments.assert_called_once_with(
+            admin_client=mock_admin_client,
+            namespace="openshift-cnv",
+        )
+
+
+class TestGetHcoOperatorInfoWithoutCsv:
+    """Test cases for OLM v1 HCO operator info stand-in."""
+
+    @patch("utilities.hco._related_images_from_deployments")
+    @patch("utilities.hco._related_images_from_package_manifests")
+    @patch("utilities.hco.get_hco_version", return_value="5.1.0")
+    def test_uses_package_manifest_related_images(
+        self, mock_get_hco_version, mock_from_manifests, mock_from_deployments
+    ):
+        mock_admin_client = MagicMock()
+        mock_namespace = MagicMock()
+        mock_namespace.name = "openshift-cnv"
+        related = [{"name": "cnv-must-gather-rhel9@sha", "image": "registry.example/must-gather@sha"}]
+        mock_from_manifests.return_value = related
+
+        result = get_hco_operator_info_without_csv(admin_client=mock_admin_client, hco_namespace=mock_namespace)
+
+        assert result.name == "kubevirt-hyperconverged-operator.v5.1.0", f"Unexpected stand-in name: {result.name}"
+        assert result.instance.spec.version == "5.1.0", f"Unexpected stand-in version: {result.instance.spec.version}"
+        assert result.instance.spec.relatedImages == related, (
+            f"Unexpected relatedImages: {result.instance.spec.relatedImages}"
+        )
+        mock_from_deployments.assert_not_called()
+        mock_get_hco_version.assert_called_once_with(client=mock_admin_client, hco_ns_name="openshift-cnv")
+
+    @patch("utilities.hco._related_images_from_deployments")
+    @patch("utilities.hco._related_images_from_package_manifests", return_value=[])
+    @patch("utilities.hco.get_hco_version", return_value="5.1.0")
+    def test_falls_back_to_deployment_images(self, mock_get_hco_version, mock_from_manifests, mock_from_deployments):
+        mock_admin_client = MagicMock()
+        mock_namespace = MagicMock()
+        mock_namespace.name = "openshift-cnv"
+        related = [{"name": "img", "image": "registry.example/hco@sha"}]
+        mock_from_deployments.return_value = related
+
+        result = get_hco_operator_info_without_csv(admin_client=mock_admin_client, hco_namespace=mock_namespace)
+
+        assert result.instance.spec.relatedImages == related, (
+            f"Expected deployment-derived relatedImages, got: {result.instance.spec.relatedImages}"
+        )
+        mock_from_deployments.assert_called_once_with(
+            admin_client=mock_admin_client,
+            namespace="openshift-cnv",
+        )
+
+    def test_wait_for_status_raises_on_stand_in(self):
+        stand_in = HcoOperatorInfo(name="kubevirt-hyperconverged-operator.v5.1.0", version="5.1.0", related_images=[])
+        with pytest.raises(ResourceNotFoundError, match="OLM v1"):
+            stand_in.wait_for_status(status="Succeeded", timeout=60)
 
 
 class TestGetHcoVersion:
