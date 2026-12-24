@@ -170,19 +170,15 @@ class TestPrimaryUdn:
         """
         Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
         Polarion: CNV-12202
-        Polarion: CNV-12203
 
-        Test that egress traffic from a VM on a primary UDN keeps flowing across a live
-        migration, for the parametrized IP family.
+        Test that egress traffic from a VM on a primary UDN keeps flowing across a live migration.
 
         Parametrize:
             - ip_family:
                 - ipv4 [Markers: ipv4]
-                - ipv6 [Markers: ipv6]
 
         Preconditions:
-            - Running under-test VM with its primary interface attached to a dual-stack
-              primary UDN
+            - Running under-test VM with its primary interface attached to a primary UDN
             - Ping from the under-test VM to a reachable egress destination outside the
               cluster, for the parametrized IP family, getting replies
 
@@ -296,7 +292,6 @@ class TestPrimaryUdn:
             "UDN was deleted despite having a connected VM."
         )
 
-    @pytest.mark.order("last")
     @pytest.mark.manual
     def test_tcp_connection_survives_udn_delete_attempt(self):
         """
@@ -305,6 +300,12 @@ class TestPrimaryUdn:
 
         Test that a delete attempt on a primary UDN in use does not disrupt an active TCP
         connection between its VMs.
+
+        The active connection and the delete attempt are produced by earlier tests in this class.
+        This test only verifies that the connection survives them.
+
+        Markers:
+            - order("last")
 
         Preconditions:
             - Running client VM and running server VM, each with its primary interface

@@ -1,7 +1,5 @@
 """
 OVN localnet connectivity after a live migration that recovers from a failed one.
-
-Jira: https://redhat.atlassian.net/browse/CNV-99180 # <skip-jira-utils-check>
 """
 
 import pytest
