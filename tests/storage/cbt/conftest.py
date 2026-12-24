@@ -9,7 +9,6 @@ import pytest
 from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.secret import Secret
 from pytest_testconfig import config as py_config
-from timeout_sampler import TimeoutExpiredError
 
 from tests.storage.cbt.constants import (
     CBT_BACKUP_TYPE_FULL,
@@ -17,7 +16,7 @@ from tests.storage.cbt.constants import (
     CBT_ENABLED_LABEL,
 )
 from tests.storage.cbt.restore import (
-    delete_restored_vm,
+    delete_cbt_vm,
     deployed_restore_target_pvc,
     read_pull_backup_status,
     read_pull_full_backup_export,
@@ -333,7 +332,7 @@ def deleted_cbt_source_vm(
         VirtualMachineForTests: The deleted source VM.
 
     Raises:
-        CbtRestoreError: When the source VM is still present after deletion.
+        CbtRestoreError: When the source VM or its instance is still present after deletion.
     """
     LOGGER.info(
         f"Deleting source VM {vm_with_cbt_label.name} after push backup {completed_push_backup_chain[0].name}; "
@@ -621,30 +620,28 @@ def deleted_pull_source_vm(
 ) -> Generator[VirtualMachineForTests]:
     """Source VM removed after the pull backup has been copied, so the restored VM can reuse its name.
 
-    The export is served by the running source VM, so this runs only after ``restored_pull_disk``
-    has copied the boot disk. The boot disk claim is read before this fixture deletes the VM.
-    The export server can keep virt-launcher up. A stop timeout still deletes the VM, and the
-    restore continues once that VM is gone.
+    The export is served by the source VM, so the disk is copied first. This fixture then deletes
+    the backup and waits for the export to disappear before deleting the VM. The export server can
+    keep virt-launcher up, and the restored VM looks up the instance by name. A stop timeout still
+    deletes the VM. The restore continues once that VM and its instance are gone.
 
     Yields:
         VirtualMachineForTests: The deleted source VM.
 
     Raises:
-        CbtRestoreError: When the source VM is still present after deletion.
+        CbtRestoreError: When the source VM or its instance is still present after deletion.
         ApiException: When the API rejects deletion.
-        TimeoutExpiredError: When stopping the VM times out and the VM is still present.
+        RuntimeError: When the export is still present after the backup is deleted.
     """
     LOGGER.info(
-        f"Deleting source VM {vm_with_cbt_label.name} after pull backup {ready_pull_full_backup.name}; "
-        f"boot disk volume mode is {pull_source_vm_boot_disk_claim.volume_mode}; "
-        f"export copied onto PVC {restored_pull_disk.name}"
+        f"Deleting pull backup {ready_pull_full_backup.name} after copying it onto PVC {restored_pull_disk.name}"
     )
-    try:
-        delete_restored_vm(vm=vm_with_cbt_label)
-    except TimeoutExpiredError as stop_timeout:
-        if vm_with_cbt_label.exists:
-            raise
-        LOGGER.info(f"VM {vm_with_cbt_label.name} stop timed out; it was deleted directly: {stop_timeout}")
+    delete_cbt_pull_backup_and_wait_for_export(backup=ready_pull_full_backup)
+    LOGGER.info(
+        f"Deleting source VM {vm_with_cbt_label.name}; "
+        f"boot disk volume mode is {pull_source_vm_boot_disk_claim.volume_mode}"
+    )
+    delete_cbt_vm(vm=vm_with_cbt_label, allow_stop_timeout=True)
     yield vm_with_cbt_label
 
 

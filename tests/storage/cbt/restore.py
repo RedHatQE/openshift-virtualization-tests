@@ -2,12 +2,13 @@
 
 OpenShift Virtualization has no restore API for changed-block-tracking backups.
 Push helpers read the backup image from its PVC after the source VM is deleted.
-Pull helpers copy the export while the source VM is still serving it, and the caller
-then deletes that VM. Both write a boot disk and start a VM on it.
+Pull helpers copy the export while the source VM is still serving it. The caller then
+deletes that backup and the source VM. Both write a boot disk and start a VM on it.
 Each fixture owns one of those resources and its cleanup.
 
-The backup is the only source for the VM name and the volume. The caller deletes
-the source VM before the restored VM starts so that name can be reused.
+The backup is the only source for the VM name and the volume. Pull deletes the backup
+after the copy so the export releases the source VM. The caller deletes that VM, and
+waits until its instance is gone, before the restored VM starts so the name can be reused.
 """
 
 from __future__ import annotations
@@ -275,8 +276,12 @@ def read_pull_full_backup_export(
     )
 
 
-def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = False) -> None:
-    """Delete a VM and require that it is gone.
+def delete_cbt_vm(
+    vm: VirtualMachineForTests,
+    preserve_setup_error: bool = False,
+    allow_stop_timeout: bool = False,
+) -> None:
+    """Delete a VM and require that it and its instance are gone.
 
     ``clean_up`` stops the VM before deleting it. A stop timeout skips that deletion and
     leaves the VM holding its PVC, so this helper deletes the VM directly. Pull restore
@@ -285,12 +290,14 @@ def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = 
     Args:
         vm: VM to delete.
         preserve_setup_error: When True, log a cleanup failure and return so an earlier setup error stays raised.
+        allow_stop_timeout: When True, a stop timeout is logged and ignored after the direct delete
+            removes the VM and its instance. Restored-VM teardown leaves this False and still raises.
 
     Raises:
-        CbtRestoreError: When the VM is still present after deletion and preserve_setup_error is False.
+        CbtRestoreError: When the VM or its instance is still present after deletion and preserve_setup_error is False.
         ApiException: When the API rejects deletion and preserve_setup_error is False.
-        TimeoutExpiredError: When stopping the VM times out and preserve_setup_error is False.
-            The VM delete is still attempted before this is raised.
+        TimeoutExpiredError: When stopping the VM times out and allow_stop_timeout is False.
+            The direct delete is still attempted first. preserve_setup_error logs this instead of raising.
     """
     stop_timeout: TimeoutExpiredError | None = None
     try:
@@ -308,6 +315,9 @@ def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = 
         LOGGER.error(f"VM {vm.name} cleanup failed: {cleanup_error}")
         return
     if stop_timeout is None:
+        return
+    if allow_stop_timeout:
+        LOGGER.info(f"VM {vm.name} stop timed out; it was deleted directly: {stop_timeout}")
         return
     if preserve_setup_error:
         LOGGER.error(f"VM {vm.name} stop timed out during cleanup: {stop_timeout}")
@@ -336,19 +346,23 @@ def delete_restore_target_pvc(pvc: PersistentVolumeClaim, preserve_setup_error: 
 
 
 def require_vm_deleted(vm: VirtualMachineForTests) -> None:
-    """Raise when a VM is still present after cleanup.
+    """Raise when a VM or its instance is still present after cleanup.
 
     VirtualMachineForTests.clean_up unconditionally returns True and does not
     report a deletion timeout, so VM existence must be checked separately.
+    The instance is checked too. A restored VM reuses the source name, and
+    running_vm finds the instance by that name.
 
     Args:
         vm: VM whose deletion was just attempted.
 
     Raises:
-        CbtRestoreError: When the VM still exists.
+        CbtRestoreError: When the VM or its instance still exists.
     """
     if vm.exists:
         raise CbtRestoreError(f"Timed out deleting VM {vm.namespace}/{vm.name}")
+    if not vm.vmi.wait_deleted(timeout=TIMEOUT_5MIN):
+        raise CbtRestoreError(f"Timed out deleting VMI {vm.namespace}/{vm.name}")
 
 
 def _single_full_backup(backups: list[VirtualMachineBackup]) -> VirtualMachineBackup:
@@ -784,6 +798,15 @@ def deployed_restore_target_pvc(
 ) -> Generator[PersistentVolumeClaim]:
     """Deploy the restore target PVC and delete it on exit.
 
+    Args:
+        vm_name: VM name recorded by the backup. Used in the claim name.
+        virtual_size_bytes: Guest-visible size of the backup image. Push restore passes the qcow2
+            virtual size. Pull restore passes the source PVC request.
+        boot_disk: Source boot disk. Its storage class, volume mode, and access mode are copied
+            onto the claim.
+        namespace: Namespace for the claim.
+        client: Client used to create the claim.
+
     Yields:
         PersistentVolumeClaim: Deployed restore target PVC.
 
@@ -849,7 +872,7 @@ def running_restored_vm(
         setup_failed = False
         yield restored_vm
     finally:
-        delete_restored_vm(vm=restored_vm, preserve_setup_error=setup_failed)
+        delete_cbt_vm(vm=restored_vm, preserve_setup_error=setup_failed)
 
 
 def _files_for_backup(
@@ -1186,18 +1209,18 @@ def _pull_download_chunks(
             length=scan_length,
         )
         map_payload = _pull_map_payload(map_text=map_text, backup_name=pull_export.backup_name, scan_offset=scan_offset)
-        data_extents.extend(
-            _data_extents_from_map(
-                map_payload=map_payload,
-                backup_name=pull_export.backup_name,
-                disk_size_bytes=disk_size_bytes,
-            )
+        page_extents, furthest_extent_end = _data_extents_from_map(
+            map_payload=map_payload,
+            backup_name=pull_export.backup_name,
+            disk_size_bytes=disk_size_bytes,
         )
+        data_extents.extend(page_extents)
         next_offset = _next_map_offset(
             map_payload=map_payload,
             backup_name=pull_export.backup_name,
             scan_offset=scan_offset,
             scan_length=scan_length,
+            extent_end=furthest_extent_end,
         )
         scan_offset = next_offset
     total_bytes = sum(length for _, length in data_extents)
@@ -1231,14 +1254,23 @@ def _data_extents_from_map(
     map_payload: dict[str, Any],
     backup_name: str,
     disk_size_bytes: int,
-) -> list[tuple[int, int]]:
-    """Return allocated extents from one map page."""
+) -> tuple[list[tuple[int, int]], int | None]:
+    """Return allocated extents from one map page and the end of its furthest extent.
+
+    The furthest end includes holes. A hole can extend past the requested window, and the
+    next request must start after it.
+
+    Returns:
+        tuple[list[tuple[int, int]], int | None]: Allocated extents, and the furthest extent
+            end. The end is None when the page lists no extents.
+    """
     raw_extents = _present_value(mapping=map_payload, names=("extents", "regions"))
     if raw_extents is None:
         raise CbtRestoreError(f"Pull map for backup {backup_name} has no extents")
     if not isinstance(raw_extents, list):
         raise CbtRestoreError(f"Pull map for backup {backup_name} extents are not a list")
     data_extents: list[tuple[int, int]] = []
+    furthest_end: int | None = None
     for raw_extent in raw_extents:
         if not isinstance(raw_extent, dict):
             raise CbtRestoreError(f"Pull map extent for backup {backup_name} is not an object")
@@ -1248,10 +1280,13 @@ def _data_extents_from_map(
             raise CbtRestoreError(
                 f"Pull map extent offset={offset} length={length} is outside the {disk_size_bytes}-byte disk"
             )
+        extent_end = offset + length
+        if furthest_end is None or extent_end > furthest_end:
+            furthest_end = extent_end
         description = _present_value(mapping=raw_extent, names=("description", "Description"))
         if not _extent_is_unallocated(description="" if description is None else str(description)):
             data_extents.append((offset, length))
-    return data_extents
+    return data_extents, furthest_end
 
 
 def _present_value(mapping: dict[str, Any], names: tuple[str, ...]) -> Any:
@@ -1278,21 +1313,35 @@ def _next_map_offset(
     backup_name: str,
     scan_offset: int,
     scan_length: int,
+    extent_end: int | None,
 ) -> int:
     """Return the offset of the next map page.
 
     ``next_offset`` is absent or null when this page finished the requested window.
     A larger value is the next offset to request, including one past that window.
+    An extent that runs past both of those still moves the next request to its end,
+    so that tail is not fetched again.
+
+    Args:
+        map_payload: One parsed map page.
+        backup_name: Backup name used in errors.
+        scan_offset: Offset requested for this page.
+        scan_length: Length requested for this page.
+        extent_end: End of the furthest extent on this page, including holes.
+            None when the page lists no extents.
     """
     raw_next_offset = _present_value(mapping=map_payload, names=("next_offset", "nextOffset"))
     if raw_next_offset is None:
-        return scan_offset + scan_length
-    try:
-        next_offset = int(raw_next_offset)
-    except (TypeError, ValueError) as error:
-        raise CbtRestoreError(f"Pull map for backup {backup_name} has next_offset={raw_next_offset!r}") from error
-    if next_offset <= scan_offset:
-        raise CbtRestoreError(f"Pull map for backup {backup_name} did not advance from offset {scan_offset}")
+        next_offset = scan_offset + scan_length
+    else:
+        try:
+            next_offset = int(raw_next_offset)
+        except (TypeError, ValueError) as error:
+            raise CbtRestoreError(f"Pull map for backup {backup_name} has next_offset={raw_next_offset!r}") from error
+        if next_offset <= scan_offset:
+            raise CbtRestoreError(f"Pull map for backup {backup_name} did not advance from offset {scan_offset}")
+    if extent_end is not None and extent_end > next_offset:
+        return extent_end
     return next_offset
 
 
@@ -1391,7 +1440,8 @@ def _write_pull_chunks(
             ],
             timeout=TIMEOUT_30MIN,
             failure=(
-                f"Could not copy pull backup {pull_export.backup_name} onto {target_file} at chunk {batch_start + 1}"
+                f"Could not copy pull backup {pull_export.backup_name} onto {target_file} "
+                f"at chunks {batch_start + 1}-{batch_end}"
             ),
         )
 
@@ -1421,7 +1471,7 @@ def _pull_download_script(
             f'  echo "pull chunk at offset {offset} has $received bytes, expected {length}" >&2\n'
             f"  exit 1\n"
             f"fi\n"
-            f"dd if={quoted_chunk} of={quoted_target} "
+            f"dd if={quoted_chunk} of={quoted_target} bs=1M "
             f"oflag=seek_bytes seek={offset} conv=notrunc status=none\n"
             f"rm -f {quoted_chunk}"
         )
