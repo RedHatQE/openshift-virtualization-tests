@@ -354,6 +354,14 @@ This is a test suite - internal APIs have NO backward compatibility requirements
   - `##### Special notes for reviewer:` — must be present (may be empty)
   - `##### jira-ticket:` — must be present (may be empty)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0e577dc506c2963f10f530bd4b326470551876c0a5fd6d20646049faa6972ffa -->
+
+- When `openshift-virtualization-qe-bot-3` requests a test execution plan and the affected code runs during pytest session or collection setup, or changes runtime behavior that unit tests mock away, include concrete pytest commands to run on a real cluster for both the error or fix path and the happy path. Prefer lightweight selectors, including `--collect-only` for applicable startup failures.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Utilities Unit Test Requirements
 
 Changes under `utilities/` require matching unit test coverage unless an exception below applies. If you add a function, add its tests. If you change behavior, update the assertions. Do not treat a passing `utilities-unittests` as proof of coverage — it only runs existing tests. Missing test coverage for new or modified utility code is a defect.
