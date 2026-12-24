@@ -1,11 +1,14 @@
-"""CBT push-mode full backup restore.
+"""CBT full backup restore.
 
 OpenShift Virtualization has no restore API for changed-block-tracking backups.
-These helpers read the backup image, create the target PVC, write the boot disk,
-and start the VM. Each fixture owns one of those resources and its cleanup.
+Push helpers read the backup image from its PVC after the source VM is deleted.
+Pull helpers copy the export while the source VM is still serving it. The caller then
+deletes that backup and the source VM. Both write a boot disk and start a VM on it.
+Each fixture owns one of those resources and its cleanup.
 
-The backup is the only source for the VM name, the volume, and the disk bytes.
-The caller deletes the source VM before restore so that name can be reused.
+The backup is the only source for the VM name and the volume. Pull deletes the backup
+after the copy so the export releases the source VM. The caller deletes that VM, and
+waits until its instance is gone, before the restored VM starts so the name can be reused.
 """
 
 from __future__ import annotations
@@ -15,10 +18,13 @@ from dataclasses import dataclass
 from json import JSONDecodeError, loads
 from logging import getLogger
 from pathlib import Path
+from shlex import quote
 from typing import TYPE_CHECKING
 
 from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic.exceptions import NotFoundError
+from kubernetes.utils.quantity import parse_quantity
+from ocp_resources.config_map import ConfigMap
 from ocp_resources.datavolume import DataVolume
 from ocp_resources.exceptions import ExecOnPodError
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
@@ -36,6 +42,17 @@ from tests.storage.cbt.constants import (
     CBT_ENABLED_LABEL,
     CBT_FILESYSTEM_RESTORE_HEADROOM_PERCENT,
     CBT_FILESYSTEM_RESTORE_MIN_HEADROOM_GIB,
+    CBT_PULL_CA_CERT_PATH,
+    CBT_PULL_CA_MOUNT_PATH,
+    CBT_PULL_CA_VOLUME_NAME,
+    CBT_PULL_COLLECT_CHUNK_BYTES,
+    CBT_PULL_DOWNLOAD_BATCH_SIZE,
+    CBT_PULL_FULL_BACKUP_MIN_BYTES,
+    CBT_PULL_MAP_SCAN_LIMIT_BYTES,
+    CBT_PULL_TOKEN_MOUNT_PATH,
+    CBT_PULL_TOKEN_PATH,
+    CBT_PULL_TOKEN_VOLUME_NAME,
+    CBT_PULL_UNALLOCATED_EXTENT_TOKENS,
     CBT_TARGET_DEVICE_PATH,
     CBT_TARGET_MOUNT_PATH,
     CBT_TARGET_VOLUME_NAME,
@@ -60,11 +77,11 @@ LOGGER = getLogger(name=__name__)
 
 
 class CbtRestoreError(Exception):
-    """A CBT push restore failed.
+    """A CBT restore failed.
 
     Raised when a backup assumption is not met, a required backup field is missing,
     the qcow2 cannot be selected, a qemu-img command fails or its virtual size cannot be read,
-    or a restore PVC bind, restore pod start, or cleanup wait times out.
+    a pull export cannot be copied, or a restore PVC bind, restore pod start, or cleanup wait times out.
     """
 
 
@@ -78,14 +95,17 @@ CBT_RUNNER_POD_SECURITY_CONTEXT: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class RestoredDiskStorageClassProperties:
-    """Storage class, volume mode, and access mode of the source VM boot disk.
+    """Storage class, volume mode, access mode, and requested size of the source VM boot disk.
 
-    The restored disk uses these values from that disk's PVC.
+    The restored disk uses the storage class, volume mode, and access mode from that disk's PVC.
+    ``size_bytes`` is the PVC storage request. Push restore sizes its target from the qcow2
+    virtual size. Pull restore uses ``size_bytes`` because the export is that volume.
     """
 
     storage_class: str
     volume_mode: str
     access_mode: str
+    size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -103,6 +123,27 @@ class PushFullBackupImage:
     volume_name: str
     qcow2_file: str
     virtual_size_bytes: int
+
+
+@dataclass(frozen=True)
+class PullFullBackupExport:
+    """Full pull export selected for restore.
+
+    Attributes:
+        backup_name: Backup whose export is ready.
+        vm_name: VM name recorded by the backup.
+        volume_name: Single full volume recorded by the backup.
+        endpoint_cert: CA certificate for the export server.
+        map_endpoint: URL that returns allocated disk extents.
+        data_endpoint: URL that returns extent bytes.
+    """
+
+    backup_name: str
+    vm_name: str
+    volume_name: str
+    endpoint_cert: str
+    map_endpoint: str
+    data_endpoint: str
 
 
 def assert_restored_rhel_vm_data(vm: VirtualMachineForTests) -> None:
@@ -168,36 +209,95 @@ def read_push_full_backup_image(
     )
 
 
-def start_restored_vm(vm: VirtualMachineForTests) -> None:
-    """Start a restored VM and wait until SSH is ready.
-
-    Push restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``.
+def read_pull_backup_status(backup: VirtualMachineBackup) -> dict[str, Any]:
+    """Return the backup status captured while its export is still being served.
 
     Args:
-        vm: Restored VM to start.
+        backup: Pull-mode backup whose export is ready.
 
-    Side effects:
-        Starts the VM and waits for SSH.
-    """
-    LOGGER.info(f"Starting restored VM {vm.name}")
-    running_vm(vm=vm, ssh_timeout=TIMEOUT_5MIN)
-
-
-def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = False) -> None:
-    """Delete a restored VM and require that it is gone.
-
-    ``clean_up`` stops the VM before deleting it. A stop timeout skips that deletion and
-    leaves the VM holding the restore PVC, so this helper deletes the VM directly.
-
-    Args:
-        vm: Restored VM to delete.
-        preserve_setup_error: When True, log a cleanup failure and return so an earlier setup error stays raised.
+    Returns:
+        dict[str, Any]: VirtualMachineBackup status.
 
     Raises:
-        CbtRestoreError: When the VM is still present after deletion and preserve_setup_error is False.
+        CbtRestoreError: When the backup has no status. The missing-field error is chained.
+        NotFoundError: When the backup no longer exists.
+    """
+    try:
+        status = backup.instance.to_dict()["status"]
+    except KeyError as missing_field:
+        raise CbtRestoreError(f"Backup {backup.name} has no status") from missing_field
+    if not isinstance(status, dict):
+        raise CbtRestoreError(f"Backup {backup.name} status is not an object")
+    return status
+
+
+def read_pull_full_backup_export(
+    backup: VirtualMachineBackup,
+    backup_status: dict[str, Any],
+    source_vm: VirtualMachineForTests,
+    namespace: str,
+    client: DynamicClient,
+) -> PullFullBackupExport:
+    """Read the certificate and endpoints for one full pull export.
+
+    The export is served by the running source VM. ``backup_status`` is the status captured
+    at ExportReady, before that VM is deleted. The disk size stays on the boot-disk claim.
+
+    Args:
+        backup: Pull-mode full backup whose export is ready.
+        backup_status: Status captured while the export is ready.
+        source_vm: Running source VM. Its name must be the VM recorded by the backup.
+        namespace: Namespace of the backup and its tracker.
+        client: Client used to read the backup tracker.
+
+    Returns:
+        PullFullBackupExport: Export identity and endpoints.
+
+    Raises:
+        CbtRestoreError: When the backup is not one full volume, the source VM does not match
+            the backup, or the export endpoint is missing. A lookup error is chained when one was raised.
+    """
+    vm_name = _backed_up_vm_name(backup=backup, namespace=namespace, client=client)
+    if source_vm.name != vm_name:
+        raise CbtRestoreError(f"Pull backup {backup.name} is for VM {vm_name}, not {source_vm.name}")
+    volume_name = _full_volume_from_status(backup_name=backup.name, backup_status=backup_status)
+    endpoint_cert, map_endpoint, data_endpoint = _pull_volume_export(
+        backup_name=backup.name,
+        backup_status=backup_status,
+        volume_name=volume_name,
+    )
+    return PullFullBackupExport(
+        backup_name=backup.name,
+        vm_name=vm_name,
+        volume_name=volume_name,
+        endpoint_cert=endpoint_cert,
+        map_endpoint=map_endpoint,
+        data_endpoint=data_endpoint,
+    )
+
+
+def delete_cbt_vm(
+    vm: VirtualMachineForTests,
+    preserve_setup_error: bool = False,
+    allow_stop_timeout: bool = False,
+) -> None:
+    """Delete a VM and require that it and its instance are gone.
+
+    ``clean_up`` stops the VM before deleting it. A stop timeout skips that deletion and
+    leaves the VM holding its PVC, so this helper deletes the VM directly. Pull restore
+    uses it for the source VM because the export server can keep virt-launcher up.
+
+    Args:
+        vm: VM to delete.
+        preserve_setup_error: When True, log a cleanup failure and return so an earlier setup error stays raised.
+        allow_stop_timeout: When True, a stop timeout is logged and ignored after the direct delete
+            removes the VM and its instance. Restored-VM teardown leaves this False and still raises.
+
+    Raises:
+        CbtRestoreError: When the VM or its instance is still present after deletion and preserve_setup_error is False.
         ApiException: When the API rejects deletion and preserve_setup_error is False.
-        TimeoutExpiredError: When stopping the VM times out and preserve_setup_error is False.
-            The VM delete is still attempted before this is raised.
+        TimeoutExpiredError: When stopping the VM times out and allow_stop_timeout is False.
+            The direct delete is still attempted first. preserve_setup_error logs this instead of raising.
     """
     stop_timeout: TimeoutExpiredError | None = None
     try:
@@ -212,12 +312,15 @@ def delete_restored_vm(vm: VirtualMachineForTests, preserve_setup_error: bool = 
             if stop_timeout is None:
                 raise
             raise cleanup_error from stop_timeout
-        LOGGER.error(f"Restored VM {vm.name} cleanup failed: {cleanup_error}")
+        LOGGER.error(f"VM {vm.name} cleanup failed: {cleanup_error}")
         return
     if stop_timeout is None:
         return
+    if allow_stop_timeout:
+        LOGGER.info(f"VM {vm.name} stop timed out; it was deleted directly: {stop_timeout}")
+        return
     if preserve_setup_error:
-        LOGGER.error(f"Restored VM {vm.name} stop timed out during cleanup: {stop_timeout}")
+        LOGGER.error(f"VM {vm.name} stop timed out during cleanup: {stop_timeout}")
         return
     raise stop_timeout
 
@@ -243,19 +346,23 @@ def delete_restore_target_pvc(pvc: PersistentVolumeClaim, preserve_setup_error: 
 
 
 def require_vm_deleted(vm: VirtualMachineForTests) -> None:
-    """Raise when a VM is still present after cleanup.
+    """Raise when a VM or its instance is still present after cleanup.
 
     VirtualMachineForTests.clean_up unconditionally returns True and does not
     report a deletion timeout, so VM existence must be checked separately.
+    The instance is checked too. A restored VM reuses the source name, and
+    running_vm finds the instance by that name.
 
     Args:
         vm: VM whose deletion was just attempted.
 
     Raises:
-        CbtRestoreError: When the VM still exists.
+        CbtRestoreError: When the VM or its instance still exists.
     """
     if vm.exists:
         raise CbtRestoreError(f"Timed out deleting VM {vm.namespace}/{vm.name}")
+    if not vm.vmi.wait_deleted(timeout=TIMEOUT_5MIN):
+        raise CbtRestoreError(f"Timed out deleting VMI {vm.namespace}/{vm.name}")
 
 
 def _single_full_backup(backups: list[VirtualMachineBackup]) -> VirtualMachineBackup:
@@ -297,38 +404,48 @@ def _full_backup_volume_name(backup: VirtualMachineBackup) -> str:
             entry is missing a field. The original lookup error is chained.
     """
     try:
-        included_volumes = backup.instance.to_dict()["status"]["includedVolumes"]
+        backup_status = backup.instance.to_dict()["status"]
     except KeyError as missing_field:
         raise CbtRestoreError(f"Backup {backup.name} is missing {missing_field}") from missing_field
+    return _full_volume_from_status(backup_name=backup.name, backup_status=backup_status)
+
+
+def _full_volume_from_status(backup_name: str, backup_status: dict[str, Any]) -> str:
+    """Return the single full volume recorded in a backup status."""
+    try:
+        included_volumes = backup_status["includedVolumes"]
+    except KeyError as missing_field:
+        raise CbtRestoreError(f"Backup {backup_name} is missing {missing_field}") from missing_field
     try:
         volume_names = [str(volume["volumeName"]) for volume in included_volumes]
         volume_types = [str(volume["type"]) for volume in included_volumes]
     except KeyError as missing_field:
-        raise CbtRestoreError(f"Backup {backup.name} volume is missing {missing_field}") from missing_field
+        raise CbtRestoreError(f"Backup {backup_name} volume is missing {missing_field}") from missing_field
     if len(volume_names) != 1:
-        raise CbtRestoreError(f"Backup {backup.name} full restore expects one volume, got {volume_names}")
+        raise CbtRestoreError(f"Backup {backup_name} full restore expects one volume, got {volume_names}")
     volume_type = volume_types[0]
     if volume_type != CBT_BACKUP_TYPE_FULL:
         raise CbtRestoreError(
-            f"Backup {backup.name} volume {volume_names[0]} type is {volume_type!r}, expected {CBT_BACKUP_TYPE_FULL!r}"
+            f"Backup {backup_name} volume {volume_names[0]} type is {volume_type!r}, expected {CBT_BACKUP_TYPE_FULL!r}"
         )
     return volume_names[0]
 
 
 def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskStorageClassProperties:
-    """Return the storage class, volume mode, and access mode of the source VM boot disk.
+    """Return the storage class, volume mode, access mode, and requested size of the source VM boot disk.
 
-    The values come from that disk's PVC. The PVC must name its storage class, volume mode, and access mode.
+    The values come from that disk's PVC. The PVC must name its storage class, volume mode, access mode,
+    and storage request.
 
     Args:
         vm: Source VM whose boot disk claim is still present.
 
     Returns:
-        RestoredDiskStorageClassProperties: Storage class, volume mode, and access mode of the boot disk.
+        RestoredDiskStorageClassProperties: Storage class, volume mode, access mode, and requested size.
 
     Raises:
-        CbtRestoreError: When the boot disk PVC has no storage class, volume mode, or access mode.
-            A lookup error is chained when one was raised.
+        CbtRestoreError: When the boot disk PVC has no storage class, volume mode, access mode, or storage
+            request, or the storage request cannot be read. A lookup error is chained when one was raised.
     """
     pvc_name = vm.data_volume_template["metadata"]["name"]
     pvc = DataVolume(name=pvc_name, namespace=vm.namespace, client=vm.client).pvc
@@ -337,6 +454,7 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
         storage_class = spec["storageClassName"]
         volume_mode = spec["volumeMode"]
         access_modes = spec["accessModes"]
+        size = spec["resources"]["requests"]["storage"]
     except KeyError as missing_field:
         raise CbtRestoreError(
             f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has no {missing_field}"
@@ -345,10 +463,15 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
         raise CbtRestoreError(
             f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has no storage class, volume mode, or access mode"
         )
+    try:
+        size_bytes = int(parse_quantity(quantity=size))
+    except (TypeError, ValueError) as error:
+        raise CbtRestoreError(f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has size {size!r}") from error
     return RestoredDiskStorageClassProperties(
         storage_class=storage_class,
         volume_mode=volume_mode,
         access_mode=access_modes[0],
+        size_bytes=size_bytes,
     )
 
 
@@ -389,7 +512,7 @@ def _inspect_backup_qcow2(
         raise CbtRestoreError(f"Backup {backup.name} is missing {missing_field}") from missing_field
     backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
     LOGGER.info(f"Reading backup qcow2 for volume {volume_name} of VM {vm_name}")
-    with _push_restore_pod(
+    with _restore_pod(
         pod_name=f"cbt-info-{vm_name}",
         namespace=namespace,
         client=client,
@@ -447,7 +570,7 @@ def write_restored_push_volume(
     )
     backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
     LOGGER.info(f"Restoring push volume {volume_name} for VM {vm_name}")
-    with _push_restore_pod(
+    with _restore_pod(
         pod_name=f"cbt-rstr-{vm_name}",
         namespace=namespace,
         client=client,
@@ -455,10 +578,7 @@ def write_restored_push_volume(
         volume_devices=target_devices,
         volumes=[*target_volumes, *backup_volumes],
     ) as restore_pod:
-        try:
-            target_pvc.wait_for_status(status=PersistentVolumeClaim.Status.BOUND, timeout=TIMEOUT_5MIN)
-        except TimeoutExpiredError as wait_error:
-            raise CbtRestoreError(f"Restore PVC {target_pvc.namespace}/{target_pvc.name} is not Bound") from wait_error
+        _require_target_pvc_bound(target_pvc=target_pvc)
         LOGGER.info(f"Converting {qcow2_file} onto {target_file}")
         _execute_on_restore_pod(
             pod=restore_pod,
@@ -479,6 +599,112 @@ def write_restored_push_volume(
                 f"{target_pvc.namespace}/{target_pvc.name}"
             ),
         )
+
+
+def write_restored_pull_volume(
+    pull_export: PullFullBackupExport,
+    boot_disk: RestoredDiskStorageClassProperties,
+    target_pvc: PersistentVolumeClaim,
+    token_secret_name: str,
+    namespace: str,
+    client: DynamicClient,
+) -> None:
+    """Copy one full pull export onto the target PVC.
+
+    The restore pod consumes the target PVC, so the Bound wait runs after that pod exists.
+    A WaitForFirstConsumer storage class does not bind until then. The export token is mounted
+    from its secret and expanded in the pod. It is not embedded in the command text passed to the API.
+
+    Args:
+        pull_export: Certificate and endpoints captured at ExportReady.
+        boot_disk: Source boot disk. Its volume mode selects the target path and its size bounds the copy.
+        target_pvc: Empty claim that receives the raw disk.
+        token_secret_name: Secret holding the pull export token.
+        namespace: Namespace for the restore pod and CA config map.
+        client: Client used to create the CA config map and the restore pod.
+
+    Side effects:
+        Creates and deletes a CA config map and a restore pod.
+
+    Raises:
+        CbtRestoreError: When the target PVC is not Bound before the wait timeout, or the export
+            cannot be copied. The original timeout or exec error is chained.
+    """
+    target_file = _target_file(volume_mode=boot_disk.volume_mode)
+    target_mounts, target_devices, target_volumes = _target_pod_volumes(
+        pvc_name=target_pvc.name,
+        volume_mode=boot_disk.volume_mode,
+    )
+    ca_config_map_name = f"cbt-ca-{pull_export.vm_name}"
+    credential_mounts, credential_volumes = _pull_credential_volumes(
+        ca_config_map_name=ca_config_map_name,
+        token_secret_name=token_secret_name,
+    )
+    LOGGER.info(f"Restoring pull volume {pull_export.volume_name} for VM {pull_export.vm_name}")
+    with ConfigMap(
+        name=ca_config_map_name,
+        namespace=namespace,
+        client=client,
+        data={"ca.crt": pull_export.endpoint_cert},
+    ):
+        with _restore_pod(
+            pod_name=f"cbt-rstr-{pull_export.vm_name}",
+            namespace=namespace,
+            client=client,
+            volume_mounts=[*target_mounts, *credential_mounts],
+            volume_devices=target_devices,
+            volumes=[*target_volumes, *credential_volumes],
+            container_name="cbt-pull-restore",
+            pod_role="pull",
+        ) as restore_pod:
+            _require_target_pvc_bound(target_pvc=target_pvc)
+            if boot_disk.volume_mode != PersistentVolumeClaim.VolumeMode.BLOCK:
+                _execute_on_restore_pod(
+                    pod=restore_pod,
+                    command=["truncate", "-s", str(boot_disk.size_bytes), target_file],
+                    timeout=TIMEOUT_2MIN,
+                    failure=f"Could not prepare restore target {target_file} for VM {pull_export.vm_name}",
+                )
+            chunks = _pull_download_chunks(
+                pod=restore_pod,
+                pull_export=pull_export,
+                disk_size_bytes=boot_disk.size_bytes,
+            )
+            _write_pull_chunks(
+                pod=restore_pod,
+                pull_export=pull_export,
+                target_file=target_file,
+                chunks=chunks,
+            )
+
+
+def _require_target_pvc_bound(target_pvc: PersistentVolumeClaim) -> None:
+    """Wait until the restore pod has bound the target PVC.
+
+    Raises:
+        CbtRestoreError: When the PVC is not Bound before the wait timeout. The original timeout is chained.
+    """
+    try:
+        target_pvc.wait_for_status(status=PersistentVolumeClaim.Status.BOUND, timeout=TIMEOUT_5MIN)
+    except TimeoutExpiredError as wait_error:
+        raise CbtRestoreError(f"Restore PVC {target_pvc.namespace}/{target_pvc.name} is not Bound") from wait_error
+
+
+def _pull_credential_volumes(
+    ca_config_map_name: str,
+    token_secret_name: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the mounts and volumes for the pull export CA and token."""
+    return (
+        [
+            {"name": CBT_PULL_CA_VOLUME_NAME, "mountPath": CBT_PULL_CA_MOUNT_PATH, "readOnly": True},
+            {"name": CBT_PULL_TOKEN_VOLUME_NAME, "mountPath": CBT_PULL_TOKEN_MOUNT_PATH, "readOnly": True},
+        ],
+        [
+            {"name": CBT_PULL_CA_VOLUME_NAME, "configMap": {"name": ca_config_map_name}},
+            {"name": CBT_PULL_TOKEN_VOLUME_NAME, "secret": {"secretName": token_secret_name}},
+        ],
+    )
 
 
 def _backup_pod_volumes(backup_pvc_name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -560,6 +786,93 @@ def restored_vm_handle(
         label=CBT_ENABLED_LABEL,
         generate_unique_name=False,
     )
+
+
+@contextmanager
+def deployed_restore_target_pvc(
+    vm_name: str,
+    virtual_size_bytes: int,
+    boot_disk: RestoredDiskStorageClassProperties,
+    namespace: str,
+    client: DynamicClient,
+) -> Generator[PersistentVolumeClaim]:
+    """Deploy the restore target PVC and delete it on exit.
+
+    Args:
+        vm_name: VM name recorded by the backup. Used in the claim name.
+        virtual_size_bytes: Guest-visible size of the backup image. Push restore passes the qcow2
+            virtual size. Pull restore passes the source PVC request.
+        boot_disk: Source boot disk. Its storage class, volume mode, and access mode are copied
+            onto the claim.
+        namespace: Namespace for the claim.
+        client: Client used to create the claim.
+
+    Yields:
+        PersistentVolumeClaim: Deployed restore target PVC.
+
+    Raises:
+        CbtRestoreError: When the PVC delete times out after the PVC was created.
+        ApiException: When PVC deletion is rejected after the PVC was created.
+    """
+    target_pvc = restore_target_pvc_handle(
+        vm_name=vm_name,
+        virtual_size_bytes=virtual_size_bytes,
+        storage_class=boot_disk.storage_class,
+        volume_mode=boot_disk.volume_mode,
+        access_mode=boot_disk.access_mode,
+        namespace=namespace,
+        client=client,
+    )
+    setup_failed = True
+    try:
+        LOGGER.info(f"Creating restore target PVC {target_pvc.name} for VM {vm_name}")
+        target_pvc.deploy()
+        setup_failed = False
+        yield target_pvc
+    finally:
+        delete_restore_target_pvc(pvc=target_pvc, preserve_setup_error=setup_failed)
+
+
+@contextmanager
+def running_restored_vm(
+    vm_name: str,
+    target_pvc: PersistentVolumeClaim,
+    namespace: str,
+    client: DynamicClient,
+) -> Generator[VirtualMachineForTests]:
+    """Deploy a restored VM, start it, and delete it on exit.
+
+    Restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``.
+
+    Args:
+        vm_name: VM name recorded by the backup. The source VM is already deleted.
+        target_pvc: PVC that holds the restored boot disk.
+        namespace: Namespace for the restored VM.
+        client: Client used to create the restored VM.
+
+    Yields:
+        VirtualMachineForTests: Running restored VM.
+
+    Raises:
+        CbtRestoreError: When the restored VM is still present after a successful start.
+        ApiException: When deletion is rejected after a successful start.
+        TimeoutExpiredError: When stopping the VM times out after a successful start.
+    """
+    restored_vm = restored_vm_handle(
+        vm_name=vm_name,
+        target_pvc=target_pvc,
+        namespace=namespace,
+        client=client,
+    )
+    setup_failed = True
+    try:
+        restored_vm.deploy()
+        LOGGER.info(f"Starting restored VM {restored_vm.name}")
+        running_vm(vm=restored_vm, ssh_timeout=TIMEOUT_5MIN)
+        setup_failed = False
+        yield restored_vm
+    finally:
+        delete_cbt_vm(vm=restored_vm, preserve_setup_error=setup_failed)
 
 
 def _files_for_backup(
@@ -719,15 +1032,19 @@ def _list_qcow2_files(pod: Pod) -> list[str]:
 
 
 @contextmanager
-def _push_restore_pod(
+def _restore_pod(
     pod_name: str,
     namespace: str,
     client: DynamicClient,
     volume_mounts: list[dict[str, Any]],
     volumes: list[dict[str, Any]],
     volume_devices: list[dict[str, Any]],
+    container_name: str = "cbt-push-restore",
+    pod_role: str = "push",
 ) -> Generator[Pod]:
-    """Start a pod that mounts the backup PVC and, when given, the restore target.
+    """Start the pod that writes the restored disk.
+
+    Push restore mounts the backup PVC. Pull restore mounts the export CA and token.
 
     Yields:
         Pod: Running restore pod.
@@ -738,7 +1055,7 @@ def _push_restore_pod(
     """
     container_spec: dict[str, Any] = {
         **POD_CONTAINER_SPEC,
-        "name": "cbt-push-restore",
+        "name": container_name,
         "volumeMounts": volume_mounts,
     }
     if volume_devices:
@@ -751,7 +1068,7 @@ def _push_restore_pod(
         volumes=volumes,
         security_context=CBT_RUNNER_POD_SECURITY_CONTEXT,
     ) as restore_pod:
-        LOGGER.info(f"Starting CBT push restore pod {pod_name} in {namespace}")
+        LOGGER.info(f"Starting CBT {pod_role} restore pod {pod_name} in {namespace}")
         try:
             restore_pod.wait_for_status(
                 status=Pod.Status.RUNNING,
@@ -764,6 +1081,399 @@ def _push_restore_pod(
             except NotFoundError:
                 status = "<pod not found>"
             raise CbtRestoreError(
-                f"CBT push restore pod {restore_pod.name} did not start: {wait_error}. status={status}"
+                f"CBT {pod_role} restore pod {restore_pod.name} did not start: {wait_error}. status={status}"
             ) from wait_error
         yield restore_pod
+
+
+def _pull_volume_export(
+    backup_name: str,
+    backup_status: dict[str, Any],
+    volume_name: str,
+) -> tuple[str, str, str]:
+    """Return the CA certificate, map URL, and data URL for one pull volume.
+
+    An in-cluster restore uses ``status.links.internal`` when the backup publishes it.
+    A backup that publishes only ``status.links.external`` has no in-cluster endpoint.
+    A backup with no links uses ``status.endpointCert`` and that volume's endpoints on ``includedVolumes``.
+
+    Raises:
+        CbtRestoreError: When the backup has no usable in-cluster export endpoint for the volume.
+    """
+    internal = _published_link(backup_name=backup_name, backup_status=backup_status, link_name="internal")
+    if internal is not None:
+        try:
+            cert = internal["cert"]
+            volumes = internal["volumes"]
+        except KeyError as missing_field:
+            raise CbtRestoreError(
+                f"Backup {backup_name} in-cluster pull endpoint is missing {missing_field}"
+            ) from missing_field
+        return _volume_endpoints(
+            backup_name=backup_name,
+            volumes=volumes,
+            volume_name=volume_name,
+            cert=cert,
+            endpoint_kind="in-cluster pull endpoint",
+        )
+    if _published_link(backup_name=backup_name, backup_status=backup_status, link_name="external") is not None:
+        raise CbtRestoreError(f"Backup {backup_name} has no in-cluster pull endpoint")
+    try:
+        cert = backup_status["endpointCert"]
+        volumes = backup_status["includedVolumes"]
+    except KeyError as missing_field:
+        raise CbtRestoreError(f"Backup {backup_name} has no pull export endpoint ({missing_field})") from missing_field
+    return _volume_endpoints(
+        backup_name=backup_name,
+        volumes=volumes,
+        volume_name=volume_name,
+        cert=cert,
+        endpoint_kind="pull export",
+    )
+
+
+def _published_link(backup_name: str, backup_status: dict[str, Any], link_name: str) -> dict[str, Any] | None:
+    """Return one export link object when the backup publishes it."""
+    if "links" not in backup_status or not isinstance(backup_status["links"], dict):
+        return None
+    links = backup_status["links"]
+    if link_name not in links or links[link_name] is None:
+        return None
+    link = links[link_name]
+    if not isinstance(link, dict):
+        raise CbtRestoreError(f"Backup {backup_name} {link_name} pull endpoint is not an object")
+    if not link:
+        return None
+    return link
+
+
+def _volume_endpoints(
+    backup_name: str,
+    volumes: Any,
+    volume_name: str,
+    cert: Any,
+    endpoint_kind: str,
+) -> tuple[str, str, str]:
+    """Return the map and data URLs for one volume."""
+    if not cert:
+        raise CbtRestoreError(f"Backup {backup_name} {endpoint_kind} has no CA certificate")
+    if not isinstance(volumes, list):
+        raise CbtRestoreError(f"Backup {backup_name} {endpoint_kind} volumes are not a list")
+    for volume in volumes:
+        if not isinstance(volume, dict):
+            raise CbtRestoreError(f"Backup {backup_name} {endpoint_kind} volume is not an object")
+        try:
+            linked_volume_name = volume["volumeName"]
+        except KeyError as missing_field:
+            raise CbtRestoreError(
+                f"Backup {backup_name} {endpoint_kind} volume is missing {missing_field}"
+            ) from missing_field
+        if linked_volume_name != volume_name:
+            continue
+        try:
+            map_endpoint = volume["mapEndpoint"]
+            data_endpoint = volume["dataEndpoint"]
+        except KeyError as missing_field:
+            raise CbtRestoreError(
+                f"Backup {backup_name} {endpoint_kind} for volume {volume_name} is missing {missing_field}"
+            ) from missing_field
+        if not map_endpoint or not data_endpoint:
+            raise CbtRestoreError(f"Backup {backup_name} volume {volume_name} has no {endpoint_kind} endpoint")
+        return str(cert), str(map_endpoint), str(data_endpoint)
+    raise CbtRestoreError(f"Backup {backup_name} has no {endpoint_kind} endpoint for volume {volume_name}")
+
+
+def _pull_download_chunks(
+    pod: Pod,
+    pull_export: PullFullBackupExport,
+    disk_size_bytes: int,
+) -> list[tuple[int, int]]:
+    """Return data-byte ranges to copy from a full pull export.
+
+    Unallocated extents (hole and zero) are skipped. The target is already zeros.
+
+    Raises:
+        CbtRestoreError: When the map does not advance, an extent is outside the disk,
+            or a full backup returns too little data.
+    """
+    if disk_size_bytes <= 0:
+        raise CbtRestoreError(f"Pull backup {pull_export.backup_name} disk size is {disk_size_bytes}")
+    data_extents: list[tuple[int, int]] = []
+    scan_offset = 0
+    while scan_offset < disk_size_bytes:
+        scan_length = min(CBT_PULL_MAP_SCAN_LIMIT_BYTES, disk_size_bytes - scan_offset)
+        map_text = _read_pull_export(
+            pod=pod,
+            endpoint=pull_export.map_endpoint,
+            offset=scan_offset,
+            length=scan_length,
+        )
+        map_payload = _pull_map_payload(map_text=map_text, backup_name=pull_export.backup_name, scan_offset=scan_offset)
+        page_extents, furthest_extent_end = _data_extents_from_map(
+            map_payload=map_payload,
+            backup_name=pull_export.backup_name,
+            disk_size_bytes=disk_size_bytes,
+        )
+        data_extents.extend(page_extents)
+        next_offset = _next_map_offset(
+            map_payload=map_payload,
+            backup_name=pull_export.backup_name,
+            scan_offset=scan_offset,
+            scan_length=scan_length,
+            extent_end=furthest_extent_end,
+        )
+        scan_offset = next_offset
+    total_bytes = sum(length for _, length in data_extents)
+    LOGGER.info(f"Pull map for backup {pull_export.backup_name}: {len(data_extents)} data extents, {total_bytes} bytes")
+    if total_bytes < CBT_PULL_FULL_BACKUP_MIN_BYTES:
+        raise CbtRestoreError(
+            f"Pull full backup {pull_export.backup_name} map has {total_bytes} data bytes, "
+            f"expected at least {CBT_PULL_FULL_BACKUP_MIN_BYTES}"
+        )
+    return _chunk_extents(
+        extents=_merge_contiguous_extents(extents=data_extents),
+        chunk_bytes=CBT_PULL_COLLECT_CHUNK_BYTES,
+    )
+
+
+def _pull_map_payload(map_text: str, backup_name: str, scan_offset: int) -> dict[str, Any]:
+    """Return one map page parsed as an object."""
+    try:
+        map_payload = loads(map_text)
+    except JSONDecodeError as error:
+        preview = map_text if len(map_text) <= 500 else map_text[:500]
+        raise CbtRestoreError(
+            f"Pull map for backup {backup_name} at offset {scan_offset} is not JSON: {preview}"
+        ) from error
+    if not isinstance(map_payload, dict):
+        raise CbtRestoreError(f"Pull map for backup {backup_name} at offset {scan_offset} is not an object")
+    return map_payload
+
+
+def _data_extents_from_map(
+    map_payload: dict[str, Any],
+    backup_name: str,
+    disk_size_bytes: int,
+) -> tuple[list[tuple[int, int]], int | None]:
+    """Return allocated extents from one map page and the end of its furthest extent.
+
+    The furthest end includes holes. A hole can extend past the requested window, and the
+    next request must start after it.
+
+    Returns:
+        tuple[list[tuple[int, int]], int | None]: Allocated extents, and the furthest extent
+            end. The end is None when the page lists no extents.
+    """
+    raw_extents = _present_value(mapping=map_payload, names=("extents", "regions"))
+    if raw_extents is None:
+        raise CbtRestoreError(f"Pull map for backup {backup_name} has no extents")
+    if not isinstance(raw_extents, list):
+        raise CbtRestoreError(f"Pull map for backup {backup_name} extents are not a list")
+    data_extents: list[tuple[int, int]] = []
+    furthest_end: int | None = None
+    for raw_extent in raw_extents:
+        if not isinstance(raw_extent, dict):
+            raise CbtRestoreError(f"Pull map extent for backup {backup_name} is not an object")
+        offset = _extent_int(raw_extent=raw_extent, names=("offset", "start", "Start"), backup_name=backup_name)
+        length = _extent_int(raw_extent=raw_extent, names=("length", "Length"), backup_name=backup_name)
+        if offset < 0 or length <= 0 or offset + length > disk_size_bytes:
+            raise CbtRestoreError(
+                f"Pull map extent offset={offset} length={length} is outside the {disk_size_bytes}-byte disk"
+            )
+        extent_end = offset + length
+        if furthest_end is None or extent_end > furthest_end:
+            furthest_end = extent_end
+        description = _present_value(mapping=raw_extent, names=("description", "Description"))
+        if not _extent_is_unallocated(description="" if description is None else str(description)):
+            data_extents.append((offset, length))
+    return data_extents, furthest_end
+
+
+def _present_value(mapping: dict[str, Any], names: tuple[str, ...]) -> Any:
+    """Return the first present value among ``names``."""
+    for name in names:
+        if name in mapping and mapping[name] is not None:
+            return mapping[name]
+    return None
+
+
+def _extent_int(raw_extent: dict[str, Any], names: tuple[str, ...], backup_name: str) -> int:
+    """Return the first present extent integer among ``names``."""
+    value = _present_value(mapping=raw_extent, names=names)
+    if value is None:
+        raise CbtRestoreError(f"Pull map extent for backup {backup_name} is missing {' or '.join(names)}")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as error:
+        raise CbtRestoreError(f"Pull map extent for backup {backup_name} has {' or '.join(names)}={value!r}") from error
+
+
+def _next_map_offset(
+    map_payload: dict[str, Any],
+    backup_name: str,
+    scan_offset: int,
+    scan_length: int,
+    extent_end: int | None,
+) -> int:
+    """Return the offset of the next map page.
+
+    ``next_offset`` is absent or null when this page finished the requested window.
+    A larger value is the next offset to request, including one past that window.
+    An extent that runs past both of those still moves the next request to its end,
+    so that tail is not fetched again.
+
+    Args:
+        map_payload: One parsed map page.
+        backup_name: Backup name used in errors.
+        scan_offset: Offset requested for this page.
+        scan_length: Length requested for this page.
+        extent_end: End of the furthest extent on this page, including holes.
+            None when the page lists no extents.
+    """
+    raw_next_offset = _present_value(mapping=map_payload, names=("next_offset", "nextOffset"))
+    if raw_next_offset is None:
+        next_offset = scan_offset + scan_length
+    else:
+        try:
+            next_offset = int(raw_next_offset)
+        except (TypeError, ValueError) as error:
+            raise CbtRestoreError(f"Pull map for backup {backup_name} has next_offset={raw_next_offset!r}") from error
+        if next_offset <= scan_offset:
+            raise CbtRestoreError(f"Pull map for backup {backup_name} did not advance from offset {scan_offset}")
+    if extent_end is not None and extent_end > next_offset:
+        return extent_end
+    return next_offset
+
+
+def _extent_is_unallocated(description: str) -> bool:
+    """Return whether every token in a map description is a hole or zero."""
+    tokens = [token.strip().lower() for token in description.split(",") if token.strip()]
+    return bool(tokens) and all(token in CBT_PULL_UNALLOCATED_EXTENT_TOKENS for token in tokens)
+
+
+def _merge_contiguous_extents(extents: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Join adjacent extents and reject overlaps."""
+    if not extents:
+        return []
+    ordered = sorted(extents)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for offset, length in ordered[1:]:
+        last_offset, last_length = merged[-1]
+        last_end = last_offset + last_length
+        if offset == last_end:
+            merged[-1] = (last_offset, last_length + length)
+            continue
+        if offset < last_end:
+            raise CbtRestoreError(f"Pull map extents overlap at offset {offset}")
+        merged.append((offset, length))
+    return merged
+
+
+def _chunk_extents(extents: list[tuple[int, int]], chunk_bytes: int) -> list[tuple[int, int]]:
+    """Split extents into reads no larger than ``chunk_bytes``."""
+    chunks: list[tuple[int, int]] = []
+    for offset, length in extents:
+        remaining = length
+        chunk_offset = offset
+        while remaining > 0:
+            chunk_length = min(chunk_bytes, remaining)
+            chunks.append((chunk_offset, chunk_length))
+            chunk_offset += chunk_length
+            remaining -= chunk_length
+    return chunks
+
+
+def _read_pull_export(pod: Pod, endpoint: str, offset: int, length: int) -> str:
+    """Return the body of one pull export request."""
+    command = (
+        "set -euo pipefail; "
+        f"{_pull_token_assignment()}; {_curl_export_command(endpoint=endpoint, offset=offset, length=length)}"
+    )
+    return _execute_on_restore_pod(
+        pod=pod,
+        command=["bash", "-c", command],
+        timeout=TIMEOUT_2MIN,
+        failure=f"Pull export request failed at offset {offset} length {length}",
+    )
+
+
+def _pull_token_assignment() -> str:
+    """Return a shell assignment that reads the mounted export token."""
+    return f"token=$(tr -d '[:space:]' < {quote(s=CBT_PULL_TOKEN_PATH)}); test -n \"$token\""
+
+
+def _curl_export_command(endpoint: str, offset: int, length: int) -> str:
+    """Return a curl command that appends the mounted token without embedding it here."""
+    joiner = "&" if "?" in endpoint else "?"
+    base = f"{endpoint}{joiner}x-kubevirt-export-token="
+    query = f"&offset={offset}&length={length}"
+    return (
+        f"curl -s -L --fail --show-error --cacert {quote(s=CBT_PULL_CA_CERT_PATH)} "
+        f'{quote(s=base)}"$token"{quote(s=query)}'
+    )
+
+
+def _write_pull_chunks(
+    pod: Pod,
+    pull_export: PullFullBackupExport,
+    target_file: str,
+    chunks: list[tuple[int, int]],
+) -> None:
+    """Write pull data chunks onto the target, a batch at a time."""
+    for batch_start in range(0, len(chunks), CBT_PULL_DOWNLOAD_BATCH_SIZE):
+        next_batch_start = batch_start + CBT_PULL_DOWNLOAD_BATCH_SIZE
+        batch = chunks[batch_start:next_batch_start]
+        batch_end = batch_start + len(batch)
+        LOGGER.info(
+            f"Downloading pull chunks {batch_start + 1}-{batch_end} of {len(chunks)} for VM {pull_export.vm_name}"
+        )
+        _execute_on_restore_pod(
+            pod=pod,
+            command=[
+                "bash",
+                "-c",
+                _pull_download_script(
+                    pull_export=pull_export,
+                    target_file=target_file,
+                    chunks=batch,
+                ),
+            ],
+            timeout=TIMEOUT_30MIN,
+            failure=(
+                f"Could not copy pull backup {pull_export.backup_name} onto {target_file} "
+                f"at chunks {batch_start + 1}-{batch_end}"
+            ),
+        )
+
+
+def _pull_download_script(
+    pull_export: PullFullBackupExport,
+    target_file: str,
+    chunks: list[tuple[int, int]],
+) -> str:
+    """Return a shell script that writes each data chunk at its disk offset.
+
+    The response is saved and its size is checked before it is written, so a short body fails here.
+    The saved chunk stays off the target filesystem. That filesystem's headroom is for the disk image.
+    """
+    quoted_chunk = quote(s="/tmp/cbt-pull-chunk")
+    quoted_target = quote(s=target_file)
+    lines = [
+        "set -euo pipefail",
+        _pull_token_assignment(),
+    ]
+    for offset, length in chunks:
+        curl_command = _curl_export_command(endpoint=pull_export.data_endpoint, offset=offset, length=length)
+        lines.append(
+            f"{curl_command} -o {quoted_chunk}\n"
+            f"received=$(wc -c < {quoted_chunk})\n"
+            f'if [ "$received" -ne {length} ]; then\n'
+            f'  echo "pull chunk at offset {offset} has $received bytes, expected {length}" >&2\n'
+            f"  exit 1\n"
+            f"fi\n"
+            f"dd if={quoted_chunk} of={quoted_target} bs=1M "
+            f"oflag=seek_bytes seek={offset} conv=notrunc status=none\n"
+            f"rm -f {quoted_chunk}"
+        )
+    lines.append("sync")
+    return "\n".join(lines)

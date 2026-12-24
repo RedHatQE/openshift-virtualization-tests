@@ -1,9 +1,8 @@
 """
 CBT (Changed Block Tracking) backup validation.
 
-The push-mode full backup test checks the boot volume and restored guest data.
-Pull-mode integrity is deferred. The other tests check that the backup completes
-or the export becomes ready.
+The push-mode and pull-mode full backup tests check the boot volume and restored guest data.
+The other tests check that the backup completes or the export becomes ready.
 
 STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -41,7 +40,7 @@ class TestFullBackup:
     Full backup validation for push and pull modes.
 
     Push mode checks that the backup records the boot disk, restores the VM, and checks guest data.
-    Pull mode checks that the backup export becomes ready.
+    Pull mode checks that the backup records the boot disk, restores the VM, and checks guest data.
 
     Preconditions:
         - Running VM with CBT enabled
@@ -88,22 +87,16 @@ class TestFullBackup:
         )
         assert_restored_rhel_vm_data(vm=restored_vm_from_push_chain)
 
-    @pytest.mark.parametrize(
-        "ready_pull_backup_chain",
-        [{"incremental_count": 0}],
-        indirect=True,
-    )
     def test_full_backup_pull_mode(
         self,
-        ready_pull_backup_chain,
+        ready_pull_full_backup,
+        pull_full_backup_status,
+        restored_vm_from_pull_backup,
     ):
         """
         Polarion: CNV-15996
 
-        Test that a full backup in pull mode becomes ready for export.
-
-        Pulling the export and validating backup integrity is deferred:
-        https://redhat.atlassian.net/browse/CNV-61552 # <skip-jira-utils-check>
+        Test that a full backup in pull mode records the boot disk and the VM can be restored from it.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -114,17 +107,20 @@ class TestFullBackup:
             1. Create a backup tracker for the VM
             2. Perform a full backup in pull mode
             3. Wait for the backup export to become ready
+            4. Copy the boot disk from the backup export
+            5. Delete the original VM
+            6. Start the restored VM
 
         Expected:
-            - Backup export is ready and includes the boot disk
+            - The backup records the boot disk, and the restored VM boots with the original test data
         """
-        backup_name, backup_status = ready_pull_backup_chain[0]
         assert_backup_status_includes_volumes(
-            backup_name=backup_name,
-            backup_status=backup_status,
+            backup_name=ready_pull_full_backup.name,
+            backup_status=pull_full_backup_status,
             expected_volume_names=[DV_DISK],
             expected_backup_type=CBT_BACKUP_TYPE_FULL,
         )
+        assert_restored_rhel_vm_data(vm=restored_vm_from_pull_backup)
 
 
 # Required at collection for storage_class_matrix__module__.
