@@ -94,7 +94,7 @@ For pod/container runs built with `--no-dev`:
   Git-commit dependency overrides installed at image build time (use `uv sync` or
   `uv sync --all-extras --all-groups` in local checkouts instead). Without `remote-pdb`, the remote debugging
   helpers raise `ImportError`.
-- Omit `-n 0` from the pytest command: `pytest-xdist` is an optional extra (`utilities-test`/`all`),
+- Omit `-n 0` from the pytest command: `pytest-xdist` is an optional extra (`utilities-test`),
   not part of `dev`, and is absent from `--no-dev` container images (and plain `uv sync` environments
   without extras) — passing `-n 0` fails with an unrecognized-argument error, and pytest already runs
   single-process without xdist. Keep `-n 0` only when `pytest-xdist` is installed.

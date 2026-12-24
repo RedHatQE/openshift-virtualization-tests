@@ -269,7 +269,7 @@ adapted to this repository.)
 Run with `-s` so the listening message is not swallowed by pytest output capture, and when `pytest-xdist` is
 installed, use a single worker (`-n 0`) when debugging — parallel xdist workers listen on distinct ports
 (`4444 +` worker index), but a debugger session per worker is rarely what you want. (`pytest-xdist` is an
-optional extra (`utilities-test`/`all`) and is absent from `--no-dev` container images and plain `uv sync`
+optional extra (`utilities-test`) and is absent from `--no-dev` container images and plain `uv sync`
 environments without extras; omit `-n 0` when it is not installed, as pytest already runs single-process.)
 
 ### Trigger 1 — breakpoint in code
@@ -313,7 +313,7 @@ the port:
 > dependency overrides installed at image build time. In a local checkout, install dev dependencies
 > with `uv sync` (or `uv sync --all-extras --all-groups`). Without `remote-pdb` installed, the remote debugging
 > helpers raise `ImportError`. Also omit `-n 0` in `--no-dev` container/pod runs: `pytest-xdist` is
-> an optional extra (`utilities-test`/`all`) and is absent there (pytest already runs single-process
+> an optional extra (`utilities-test`) and is absent there (pytest already runs single-process
 > without xdist).
 
 `oc port-forward` must stay alive while the client connects — run it in the background (or a
