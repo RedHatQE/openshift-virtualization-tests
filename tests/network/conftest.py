@@ -3,6 +3,7 @@ Pytest conftest file for CNV network tests
 """
 
 import logging
+from typing import Final
 
 import pytest
 from kubernetes.dynamic import DynamicClient
@@ -16,6 +17,7 @@ from timeout_sampler import TimeoutExpiredError
 from libs.net.cluster import ipv4_supported_cluster, ipv6_supported_cluster
 from utilities.constants.components import CLUSTER, CLUSTER_NETWORK_ADDONS_OPERATOR, VIRT_HANDLER
 from utilities.constants.namespaces import NamespacesNames
+from utilities.constants.virt import NODE_HUGE_PAGES_1GI_KEY
 from utilities.infra import (
     get_deployment_by_name,
     wait_for_pods_running,
@@ -27,6 +29,7 @@ from utilities.pytest_utils import exit_pytest_execution
 
 LOGGER = logging.getLogger(__name__)
 ISTIO_SYSTEM_DEFAULT_NS = "istio-system"
+MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS: Final[int] = 8
 
 
 def get_index_number():
@@ -146,12 +149,12 @@ def network_sanity(
     cluster_network_mtu,
     network_overhead,
     sriov_workers,
-    conformance_tests,
     nmstate_namespace,
     mtv_namespace_scope_session,
     sriov_namespace,
     sriov_node_policy,
     ovs_dpdk_dra_driver_namespace,
+    hugepages_gib_values,
 ):
     """
     Ensures the test cluster meets network requirements before executing tests.
@@ -161,33 +164,26 @@ def network_sanity(
     failure_msgs = []
     collected_tests = request.session.items
 
-    def _verify_multi_nic(_request):
-        marker_args = _request.config.getoption("-m")
-        # TODO: add multi_nic marker to tests that require multiple NICs
-        if marker_args and "single_nic" in marker_args and "not single_nic" not in marker_args:
-            LOGGER.info("Running only single-NIC network cases, no need to verify multi NIC support")
-            return
+    def _verify_multi_nic(_request, nmstate_healthy: bool) -> None:
+        if any(test.get_closest_marker("multi_nic") for test in collected_tests):
+            LOGGER.info("Verifying if the cluster has multiple NICs for network tests")
+            if not nmstate_healthy:
+                LOGGER.warning("Skipping multi-NIC verification because K-NMState is unavailable or unhealthy")
+                return
 
-        # TODO: network tests should be marked with multi_nic to allow explicit checks based on markers
-        if conformance_tests:
-            LOGGER.info(
-                "Running conformance tests which run only single-nic tests, no need to verify multi NIC support"
-            )
-            return
-
-        if any(test.get_closest_marker("ovs_dpdk") for test in collected_tests):
-            LOGGER.info("OVS-DPDK tests do not require multiple host NICs; skipping multi NIC verification")
-            return
-
-        LOGGER.info("Verifying if the cluster has multiple NICs for network tests")
-        # Lazily resolve hosts_common_available_ports only when needed
-        hosts_common_available_ports = _request.getfixturevalue(argname="hosts_common_available_ports")
-        if len(hosts_common_available_ports) <= 1:
-            failure_msgs.append(
-                f"Cluster lacks multiple NICs, only {hosts_common_available_ports} common available ports found"
-            )
-        else:
-            LOGGER.info(f"Validated network lane is running against a multinic-cluster: {hosts_common_available_ports}")
+            # Lazily resolve hosts_common_available_ports only when needed.
+            # NEVER add hosts_common_available_ports or nodes_available_nics to network_sanity's
+            # fixture signature: mark_multi_nic_tests inspects item.fixturenames, so adding them
+            # to this autouse=True fixture would mark every tests/network/ test as multi_nic.
+            hosts_common_available_ports = _request.getfixturevalue(argname="hosts_common_available_ports")
+            if len(hosts_common_available_ports) <= 1:
+                failure_msgs.append(
+                    f"Cluster lacks multiple NICs, only {hosts_common_available_ports} common available ports found"
+                )
+            else:
+                LOGGER.info(
+                    f"Validated network lane is running against a multinic-cluster: {hosts_common_available_ports}"
+                )
 
     def _verify_dpdk():
         if any(test.get_closest_marker("dpdk") for test in collected_tests):
@@ -202,18 +198,36 @@ def network_sanity(
                 LOGGER.info("Validated network lane is running against a DPDK-enabled cluster")
 
     def _verify_ovsdpdk() -> None:
-        if any(test.get_closest_marker("ovs_dpdk") for test in collected_tests):
-            LOGGER.info("Verifying if the cluster supports running OVS-DPDK tests")
-            if not ovs_dpdk_dra_driver_namespace.exists:
-                failure_msgs.append(
-                    f"OVS-DPDK DRA driver is not installed, the '{ovs_dpdk_dra_driver_namespace.name}' namespace "
-                    "does not exist"
-                )
-            else:
-                LOGGER.info(
-                    f"Validated network lane is running against an OVS-DPDK-enabled cluster "
-                    f"with '{ovs_dpdk_dra_driver_namespace.name}' namespace"
-                )
+        if not any(test.get_closest_marker("ovs_dpdk") for test in collected_tests):
+            return
+
+        LOGGER.info("Verifying if the cluster supports running OVS-DPDK tests")
+
+        if not ovs_dpdk_dra_driver_namespace.exists:
+            failure_msgs.append(
+                f"OVS-DPDK DRA driver is not installed, the '{ovs_dpdk_dra_driver_namespace.name}' namespace "
+                "does not exist"
+            )
+        else:
+            LOGGER.info(
+                f"Validated network lane is running against an OVS-DPDK-enabled cluster "
+                f"with '{ovs_dpdk_dra_driver_namespace.name}' namespace"
+            )
+
+        LOGGER.info(
+            f"Verifying all workers have at least {MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS}Gi allocatable "
+            f"{NODE_HUGE_PAGES_1GI_KEY} (GiB per node with hugepages: {hugepages_gib_values})"
+        )
+        if not hugepages_gib_values or min(hugepages_gib_values) < MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS:
+            failure_msgs.append(
+                f"OVS-DPDK needs at least {MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS}Gi {NODE_HUGE_PAGES_1GI_KEY} "
+                f"on each worker; allocatable per worker: {hugepages_gib_values}"
+            )
+        else:
+            LOGGER.info(
+                f"Validated all workers have at least {MIN_HUGEPAGES_GI_PER_WORKER_FOR_OVS_DPDK_VMS}Gi "
+                f"{NODE_HUGE_PAGES_1GI_KEY} for OVS-DPDK"
+            )
 
     def _verify_service_mesh():
         if any(test.get_closest_marker("service_mesh") for test in collected_tests):
@@ -271,12 +285,12 @@ def network_sanity(
             else:
                 LOGGER.info(f"Validated network lane is running against an {family} supported cluster")
 
-    def _verify_nmstate_running_pods(_admin_client, namespace):
+    def _verify_nmstate_running_pods(_admin_client, namespace) -> bool:
         if any(test.get_closest_marker("nmstate") for test in collected_tests):
             LOGGER.info("Verifying if the cluster supports running K-NMState dependent tests")
             if not namespace:
                 failure_msgs.append(f"Knmstate namespace '{NamespacesNames.OPENSHIFT_NMSTATE}' does not exist.")
-                return
+                return False
 
             LOGGER.info("Verifying all pods in nmstate namespace are running")
             try:
@@ -286,6 +300,8 @@ def network_sanity(
                 )
             except TimeoutExpiredError:
                 failure_msgs.append(f"Some pods are not running in nmstate namespace '{namespace.name}'")
+                return False
+        return True
 
     def _verify_mtv_installed():
         if any(test.get_closest_marker("mtv") for test in collected_tests):
@@ -300,7 +316,8 @@ def network_sanity(
                     f"'{mtv_namespace_scope_session.name}' namespace"
                 )
 
-    _verify_multi_nic(_request=request)
+    nmstate_healthy = _verify_nmstate_running_pods(_admin_client=admin_client, namespace=nmstate_namespace)
+    _verify_multi_nic(_request=request, nmstate_healthy=nmstate_healthy)
     _verify_dpdk()
     _verify_ovsdpdk()
     _verify_service_mesh()
@@ -308,7 +325,6 @@ def network_sanity(
     _verify_sriov()
     _verify_ip_family(family="ipv4", is_supported_in_cluster=ipv4_supported_cluster())
     _verify_ip_family(family="ipv6", is_supported_in_cluster=ipv6_supported_cluster())
-    _verify_nmstate_running_pods(_admin_client=admin_client, namespace=nmstate_namespace)
     _verify_mtv_installed()
 
     if failure_msgs:

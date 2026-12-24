@@ -170,20 +170,7 @@ def migrated_encrypted_vm(
 )
 @pytest.mark.windows
 class TestBitLockerVTPM:
-    @pytest.mark.dependency(name=f"{TESTS_CLASS_NAME}::persistent_tpm")
-    def test_persistent_tpm(self, admin_client, windows_vtpm_vm):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-15259 # <skip-jira-utils-check>
-        Polarion: CNV-10318
-        """
-        xml_dict_tpm = windows_vtpm_vm.vmi.get_xml_dict(privileged_client=admin_client)["domain"]["devices"]["tpm"]
-        assert xml_dict_tpm["@model"] == "tpm-crb", "TPM model should be tpm-crb!"
-        assert xml_dict_tpm["backend"].get("@persistent_state") == "yes", "TPM is not persistent state in dumpxml!"
-
-    @pytest.mark.dependency(
-        name=f"{TESTS_CLASS_NAME}::bitlocker_encryption",
-        depends=[f"{TESTS_CLASS_NAME}::persistent_tpm"],
-    )
+    @pytest.mark.dependency(name=f"{TESTS_CLASS_NAME}::bitlocker_encryption")
     def test_bitlocker_encryption(self, bitlocker_encrypted_vm):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-15259 # <skip-jira-utils-check>

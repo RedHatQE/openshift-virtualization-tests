@@ -194,7 +194,6 @@ def linux_bond_bridge_attached_vms(linux_bond_bridge_attached_vma, linux_bond_br
 
 class TestBondConnectivity:
     @pytest.mark.ipv4
-    @pytest.mark.polarion("CNV-3366")
     @pytest.mark.s390x
     def test_bond(
         self,
@@ -204,6 +203,10 @@ class TestBondConnectivity:
         linux_bridge_on_bond_worker_2,
         linux_bond_bridge_attached_vms,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/KNIP-770 # <skip-jira-utils-check>
+        Polarion: CNV-3366
+        """
         src_vm, dst_vm = linux_bond_bridge_attached_vms
         assert_ping_successful(
             src_vm=src_vm,

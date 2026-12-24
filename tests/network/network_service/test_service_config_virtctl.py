@@ -16,20 +16,17 @@ class TestServiceConfigurationViaVirtctl:
                 SERVICE_IP_FAMILY_POLICY_SINGLE_STACK,
                 SERVICE_IP_FAMILY_POLICY_SINGLE_STACK,
                 SERVICE_IP_FAMILY_POLICY_SINGLE_STACK,
-                marks=(pytest.mark.polarion("CNV-6454")),
             ),
             pytest.param(
                 SERVICE_IP_FAMILY_POLICY_PREFER_DUAL_STACK,
                 SERVICE_IP_FAMILY_POLICY_PREFER_DUAL_STACK,
                 SERVICE_IP_FAMILY_POLICY_PREFER_DUAL_STACK,
-                marks=(pytest.mark.polarion("CNV-6481")),
             ),
             pytest.param(
                 SERVICE_IP_FAMILY_POLICY_REQUIRE_DUAL_STACK,
                 SERVICE_IP_FAMILY_POLICY_REQUIRE_DUAL_STACK,
                 SERVICE_IP_FAMILY_POLICY_REQUIRE_DUAL_STACK,
                 marks=(
-                    pytest.mark.polarion("CNV-6482"),
                     pytest.mark.ipv4,
                     pytest.mark.ipv6,
                 ),
@@ -44,6 +41,12 @@ class TestServiceConfigurationViaVirtctl:
         virtctl_expose_service,
         ip_family_policy,
     ):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-8432 # <skip-jira-utils-check>
+        Polarion: CNV-6454
+        Polarion: CNV-6481
+        Polarion: CNV-6482
+        """
         assert_svc_ip_params(
             svc=virtctl_expose_service,
             expected_num_families_in_service=expected_num_families_in_service,

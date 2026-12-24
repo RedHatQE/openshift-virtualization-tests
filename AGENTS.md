@@ -149,10 +149,10 @@ and placeholder rules above for staged tests; its exact detection semantics
   - **Team markers are implicit** — `network`, `storage`, `virt`, `iuo`, `observability`, `infrastructure`, `data_protection`, and `chaos` are added automatically based on the test's directory location. Do NOT add them explicitly.
   - **`gating` marker** — marks tier2 tests that are part of the gating job. Apply when a test should block release promotion.
   - **`special_infra` marker REQUIRED for special hardware/configuration** — new tests that require non-standard cluster capabilities MUST include `@pytest.mark.special_infra` at module (`pytestmark`), class, or test level, in addition to the specific requirement marker. See `pytest.ini` marker definitions. This applies when the test uses any of:
-    - **Hardware requirements** (`pytest.ini`): `gpu`, `sriov`, `bgp`, `ibm_bare_metal`
-    - **Configuration requirements** (`pytest.ini`): `dpdk`, `swap`, `cpu_manager`, `numa`, `hugepages`, `jumbo_frame`, `rwx_default_storage`, `descheduler`
+    - **Hardware requirements** (`pytest.ini`): `gpu`, `sriov`, `ibm_bare_metal`
+    - **Configuration requirements** (`pytest.ini`): `dpdk`, `swap`, `cpu_manager`, `numa`, `hugepages`, `jumbo_frame`, `rwx_default_storage`, `descheduler`, `bgp`
     - **Resource requirements** (`pytest.ini`): `high_resource_vm`
-    - **Exempt** (do NOT require `special_infra`): `single_nic` (runs on minimal-NIC clusters), `remote_cluster`, `mixed_os_nodes`, `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`, `service_mesh`, `nmstate`)
+    - **Exempt** (do NOT require `special_infra`): `multi_nic` (standard CNV QE clusters are multi-NIC; added dynamically based on fixture dependencies), `single_nic` (legacy/deprecated; runs on minimal-NIC clusters), `vlan`, `remote_cluster`, `mixed_os_nodes`, `cclm`, and operator-only markers (`hpp`, `mtv`, `tekton`, `service_mesh`, `nmstate`)
 - **Each test verifies ONE aspect only** - single purpose, easy to understand
 - **Tests MUST be independent** - use `pytest-dependency` ONLY when test B requires side effects from test A (e.g., cluster-wide configuration).
   For resource dependencies, use shared fixtures instead. **When using `@pytest.mark.dependency`, a comment explaining WHY the dependency exists is REQUIRED.**
@@ -288,15 +288,14 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 ### Scripts Directory
 
 - Internal tooling and automation scripts live in `scripts/`. Each tool has its own subdirectory with an entry point, utilities, and tests. Scripts are standalone CLI tools, separate from the standard product test suite.
-- Test suites under `scripts/` (e.g. `scripts/reportportal/*/tests/*`) cover internal tooling. Script tests are exempt from product-test coverage and STD checks. Shared Python-basics checks still apply to changed files under `scripts/`.
+- Test suites under `scripts/` (e.g. `scripts/manual_tests_reporter/tests/*`) cover internal tooling. Script tests are exempt from product-test coverage and STD checks. Shared Python-basics checks still apply to changed files under `scripts/`.
 
 **Known script behaviors (do not "fix" these):**
 - **Dockerfiles** — Bitwarden Secrets CLI (`bws`) is installed unpinned via curl and requires `unzip`; this is intentional.
 - **`tox.ini` `verify-bugs-are-open-gh`** — uses `pyutils-jira` env vars (`JIRA_TOKEN`, `JIRA_USER`, `JIRA_CLOUD_ID`, `JIRA_SA_CLIENT_ID`, `JIRA_SA_CLIENT_SECRET`); these are distinct from the `PYTEST_JIRA_*` vars used by `utilities/jira.py`. Do not conflate the two.
 - **`.coderabbit.yaml`** — empty objects `code_generation: {}` and `issue_enrichment: {}` are required for schema validation; do not remove them.
 - **`scripts/coderabbit_retry/`** — idempotently retries rate-limited CodeRabbit reviews every 20 minutes, within a 15-minute workflow timeout, for eligible PRs updated in the last 2 days; it skips stale, conflicting, draft, WIP, and already-requested reviews.
-- **`scripts/reportportal/rp_utils/rp_client.py`** — uses contains-match semantics (`filter.cnt.attributeValue`) for bundle filtering; retry-upload intentionally lacks `polarion-testcase-id` preservation.
-- **`scripts/tests_analyzer/pytest_marker_analyzer.py`** — `conftest_resolved=True` records that a conftest dependency path was analyzed, preventing the conservative file-level fallback when no matching path remains.
+- **`scripts/tests_analyzer/pytest_marker_analyzer.py`** — `conftest_resolved=True` records that a conftest dependency path was analyzed, preventing the conservative file-level fallback when no matching path remains. Files and symbols whose only edits are non-behavioral (docstrings unless read at runtime, comments, blank lines, formatting) intentionally report no modified symbols via AST comparison (`ast.dump(include_attributes=False)`).
 
 ### Generated Documentation
 
@@ -398,6 +397,9 @@ uv run tox
 
 # Run utilities unit tests
 uv run tox -e utilities-unittests
+
+# Run manual tests reporter unit tests
+uv run tox -e manual-tests-reporter-unittests
 
 ```
 
