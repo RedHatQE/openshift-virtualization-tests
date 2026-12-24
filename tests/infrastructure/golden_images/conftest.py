@@ -1,15 +1,9 @@
-import logging
-
 import pytest
-import requests
 from ocp_resources.data_source import DataSource
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.storage_class import StorageClass
 
 from utilities.constants.images import OS_FLAVOR_FEDORA
-from utilities.constants.timeouts import TIMEOUT_30SEC
-
-LOGGER = logging.getLogger(__name__)
 
 
 @pytest.fixture()
@@ -31,19 +25,6 @@ def updated_default_storage_class_scope_function(
         }
     ):
         yield sc
-
-
-@pytest.fixture(scope="module")
-def latest_fedora_release_version():
-    response = requests.get(url="https://fedoraproject.org/releases.json", verify=False, timeout=TIMEOUT_30SEC)
-    response.raise_for_status()
-    response_json = response.json()
-    versions = {int(item["version"]) for item in response_json if item.get("version", "").isdigit()}
-    if not versions:
-        raise ValueError(f"No Fedora versions found in release json: {response_json}")
-    latest_fedora_version = str(max(versions))
-    LOGGER.info(f"Latest Fedora release: {latest_fedora_version}")
-    return latest_fedora_version
 
 
 @pytest.fixture(scope="module")
