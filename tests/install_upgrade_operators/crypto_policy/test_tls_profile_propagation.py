@@ -18,6 +18,7 @@ LOGGER = logging.getLogger(__name__)
 pytestmark = [pytest.mark.post_upgrade, pytest.mark.tier3]
 
 
+@pytest.mark.jira("CNV-103703", run=False)
 @pytest.mark.polarion("CNV-15973")
 @pytest.mark.usefixtures("modern_tls_profile_applied", "console_plugin_test_network_policy")
 def test_modern_profile_propagates_to_cnv_services(
