@@ -14,6 +14,7 @@ from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
     fetch_pid_from_linux_vm,
+    start_vm_and_wait_for_ssh_connectivity,
     vm_console_run_commands,
 )
 
@@ -45,8 +46,7 @@ def create_flat_overlay_vm(
         cloud_init_data=cloud_init_data,
         node_selector=get_node_selector_dict(node_selector=worker_node_hostname),
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
+        start_vm_and_wait_for_ssh_connectivity(vm=vm)
         yield vm
 
 
@@ -69,7 +69,7 @@ def get_vm_connection_reply(
     port,
 ):
     rc, out, _ = source_vm.ssh_exec.run_command(
-        command=shlex.split(f"echo -e ' GET http://{dst_ip}:{port} HTTP/1.0\n\n' | nc {dst_ip} {port} -d 1")
+        command=shlex.split(f"echo -e ' GET http://{dst_ip}:{port} HTTP/1.0\n\n' | nc -w 2 {dst_ip} {port}")
     )
     assert not rc, "Could not establish a netcat connection"
     return out.strip()
@@ -81,7 +81,7 @@ def start_nc_response_on_vm(flat_l2_port, vm, num_connections):
         commands=[
             (
                 f'for i in {{1..{num_connections}}}; do echo -e "{HTTP_SUCCESS_RESPONSE_STR}-$i\n\n" | nc '
-                f"-lp {flat_l2_port}; done &"
+                f"-l {flat_l2_port}; done &"
             )
         ],
         return_code_validation=False,

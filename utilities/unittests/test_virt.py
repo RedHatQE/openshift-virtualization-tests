@@ -320,3 +320,70 @@ class TestWaitForWindowsVm:
         with patch.object(target=virt, attribute="TimeoutSampler", return_value=iter([])):
             with raises(TimeoutExpiredError, match="did not report Caption containing '2025'"):
                 virt.wait_for_windows_vm(vm=mock_vm, version="2025", timeout=30)
+
+
+class TestWaitForCloudInitNetworkAddresses:
+    @staticmethod
+    def _build_vm(ethernets: dict, ip_address_output: str, rc: int = 0) -> MagicMock:
+        """Create a VM stub whose SSH command returns the given `ip -j address` output."""
+        vm = MagicMock()
+        vm.name = "test-vm"
+        vm.cloud_init_data = {"networkData": {"version": 2, "ethernets": ethernets}}
+        vm.ssh_exec.run_command.return_value = (rc, ip_address_output, "")
+        return vm
+
+    def test_returns_when_all_configured_addresses_present(self) -> None:
+        vm = self._build_vm(
+            ethernets={"eth1": {"addresses": ["172.16.0.2/24"]}},
+            ip_address_output='[{"ifname": "eth1", "addr_info": [{"local": "172.16.0.2"}]}]',
+        )
+        virt.wait_for_cloud_init_network_addresses(vm=vm)
+        vm.ssh_exec.run_command.assert_called_once()
+
+    @mark.parametrize(
+        "guest_iface_name",
+        ["eth0", "enp1s0"],
+    )
+    def test_alternative_primary_interface_names(self, guest_iface_name: str) -> None:
+        # _apply_ipv6_masquerade_cloud_init configures both eth0 and enp1s0 as alternative names
+        # for the same primary NIC; only the name the guest uses must be verified.
+        vm = self._build_vm(
+            ethernets={
+                "eth0": {"match": {"name": "eth0"}, "addresses": ["fd00:0:0::2"]},
+                "enp1s0": {"match": {"name": "enp1s0"}, "addresses": ["fd00:0:0::2"]},
+            },
+            ip_address_output=f'[{{"ifname": "{guest_iface_name}", "addr_info": [{{"local": "fd00::2"}}]}}]',
+        )
+        virt.wait_for_cloud_init_network_addresses(vm=vm)
+
+    def test_equivalent_ipv6_representations(self) -> None:
+        vm = self._build_vm(
+            ethernets={"eth1": {"addresses": ["fd00:0:0::2/64"]}},
+            ip_address_output='[{"ifname": "eth1", "addr_info": [{"local": "fd00::2"}]}]',
+        )
+        virt.wait_for_cloud_init_network_addresses(vm=vm)
+
+    def test_addressless_interfaces_do_not_trigger_a_wait(self) -> None:
+        vm = self._build_vm(
+            ethernets={"eth3": {"dhcp4": False}},
+            ip_address_output="[]",
+        )
+        virt.wait_for_cloud_init_network_addresses(vm=vm)
+        vm.ssh_exec.run_command.assert_not_called()
+
+    def test_missing_required_address_times_out(self) -> None:
+        vm = self._build_vm(
+            ethernets={"eth1": {"addresses": ["172.16.0.2/24"]}},
+            ip_address_output='[{"ifname": "eth1", "addr_info": []}]',
+        )
+        with patch.object(target=virt, attribute="TIMEOUT_2MIN", new=1):
+            with patch.object(target=virt, attribute="TIMEOUT_5SEC", new=1):
+                with raises(TimeoutExpiredError):
+                    virt.wait_for_cloud_init_network_addresses(vm=vm)
+
+    def test_nonzero_command_result_times_out(self) -> None:
+        vm = self._build_vm(ethernets={"eth1": {"addresses": ["172.16.0.2/24"]}}, ip_address_output="", rc=1)
+        with patch.object(target=virt, attribute="TIMEOUT_2MIN", new=1):
+            with patch.object(target=virt, attribute="TIMEOUT_5SEC", new=1):
+                with raises(TimeoutExpiredError):
+                    virt.wait_for_cloud_init_network_addresses(vm=vm)
