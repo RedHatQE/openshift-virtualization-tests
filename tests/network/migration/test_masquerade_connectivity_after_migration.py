@@ -4,10 +4,13 @@
 Network Migration - masquerade connectivity after migration
 """
 
+from __future__ import annotations
+
 import logging
+from collections.abc import Generator
+from typing import TYPE_CHECKING
 
 import pytest
-from timeout_sampler import TimeoutSampler
 
 from utilities.virt import (
     VirtualMachineForTests,
@@ -16,6 +19,9 @@ from utilities.virt import (
     vm_console_run_commands,
     wait_for_console,
 )
+
+if TYPE_CHECKING:
+    from kubernetes.dynamic import DynamicClient
 
 LOGGER = logging.getLogger(__name__)
 
@@ -57,22 +63,14 @@ def running_vm_for_migration(
 
 
 @pytest.fixture()
-def migrated_vmi(running_vm_for_migration):
-    LOGGER.info(f"Migrating {running_vm_for_migration.name}. Current node: {running_vm_for_migration.vmi.node.name}")
-
-    ip_before = running_vm_for_migration.vmi.interfaces[0]["ipAddress"]
-    migrated_vmi = migrate_vm_and_verify(vm=running_vm_for_migration, wait_for_migration_success=False)
-
-    for sample in TimeoutSampler(
-        wait_timeout=60,
-        sleep=1,
-        func=lambda: ip_before != running_vm_for_migration.vmi.interfaces[0]["ipAddress"],
-    ):
-        if sample:
-            break
+def migrated_vmi(admin_client: DynamicClient, running_vm_for_migration: VirtualMachineForTests) -> Generator[None]:
+    migrate_vm_and_verify(
+        vm=running_vm_for_migration,
+        client=admin_client,
+        wait_for_interfaces=False,
+    )
 
     yield
-    migrated_vmi.clean_up()
 
 
 @pytest.fixture(scope="module")
