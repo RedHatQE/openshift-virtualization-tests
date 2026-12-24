@@ -26,7 +26,7 @@ runcmd:
     PACKAGES="tcpdump qemu-guest-agent iperf3 nginx lldpad kernel-modules nmap dhcp-server dhcp-relay sshpass podman ethtool libibverbs stress-ng iotop fio"
     ARCH=$(uname -m)
     if [ "${ARCH}" != "s390x" ]; then
-      PACKAGES="$PACKAGES dmidecode dpdk"
+      PACKAGES="$PACKAGES dmidecode dpdk dpdk-tools"
     fi
     dnf install -y ${PACKAGES}
   - dnf autoremove
