@@ -52,8 +52,10 @@ from utilities.exceptions import MissingEnvironmentVariableError, StorageSanityE
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
 from utilities.pytest_utils import (
+    INI_MARKER_COUNT_KEY,
     _inject_failure_junit,
     assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
@@ -69,6 +71,7 @@ from utilities.pytest_utils import (
     get_cnv_version_explorer_url,
     get_matrix_params,
     get_tests_cluster_markers,
+    mark_multi_nic_tests,
     mark_nmstate_dependent_tests,
     patch_paramiko_for_fips,
     reorder_early_fixtures,
@@ -530,7 +533,9 @@ def mark_tests_by_team(item: Item) -> None:
             item.add_marker(marker=team)
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    config.stash[INI_MARKER_COUNT_KEY] = len(config.getini(name="markers"))
     patch_paramiko_for_fips()
 
     # test_deprecation_audit_logs should always run regardless the path that passed to pytest.
@@ -569,9 +574,10 @@ def pytest_collection_modifyitems(session, config, items):
     1. Adds test ID markers for Jira to user properties.
     2. Marks tests by team.
     3. Adds the tier2 marker for tests without an exclusion marker.
-    4. Filters upgrade tests based on the --upgrade option.
-    5. Dynamically mark NMState-dependent tests.
-    6. Auto-adds the quarantined marker for xfail-quarantined tests.
+    4. Auto-adds the quarantined marker for xfail-quarantined tests.
+    5. Filters upgrade tests based on the --upgrade option.
+    6. Dynamically marks NMState-dependent tests.
+    7. Dynamically marks multi-NIC tests.
 
     Args:
         session (pytest.Session): The pytest session object.
@@ -621,6 +627,7 @@ def pytest_collection_modifyitems(session, config, items):
     items[:] = filter_hpp_tests(items=items, config=config)
     items[:] = filter_ocs_tests(items=items, config=config)
     items[:] = mark_nmstate_dependent_tests(items=items)
+    items[:] = mark_multi_nic_tests(items=items)
 
 
 def pytest_report_teststatus(report, config):
@@ -839,6 +846,7 @@ def pytest_collection_finish(session):
     if session.config.getoption("--collect-tests-markers"):
         get_tests_cluster_markers(items=session.items, filepath=session.config.getoption("--tests-markers-file"))
         pytest.exit(reason="Run with --collect-tests-markers. no tests are executed", returncode=0)
+    attach_datadog_junit_markers(config=session.config, items=session.items)
 
 
 def pytest_sessionfinish(session, exitstatus):

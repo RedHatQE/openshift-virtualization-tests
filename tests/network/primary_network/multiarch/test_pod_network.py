@@ -23,9 +23,11 @@ class TestMultiArchPodNetwork:
         - VM on AMD64 node
     """
 
-    @pytest.mark.polarion("CNV-15968")
     def test_pod_network_connectivity_arm_to_amd(self, arm_vm, amd_vm):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Polarion: CNV-15968
+
         Test connectivity from VM on ARM architecture to VM on AMD over pod network.
 
         Steps:
@@ -36,9 +38,11 @@ class TestMultiArchPodNetwork:
         """
         ping_between_vms(source_vm=arm_vm, destination_vm=amd_vm)
 
-    @pytest.mark.polarion("CNV-15969")
     def test_pod_network_connectivity_amd_to_arm(self, arm_vm, amd_vm):
         """
+        Jira: https://redhat.atlassian.net/browse/CNV-76741 # <skip-jira-utils-check>
+        Polarion: CNV-15969
+
         Test connectivity from VM on AMD architecture to VM on ARM over pod network.
 
         Steps:

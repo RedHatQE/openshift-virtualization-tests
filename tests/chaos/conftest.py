@@ -411,4 +411,5 @@ def deleted_pod_by_name_prefix(admin_client, cnv_pod_deletion_test_matrix__class
         resource=pod_deletion_config["resource"],
         namespace=pod_deletion_config["namespace_name"],
         pod_prefix=pod_deletion_config["pod_prefix"],
+        client=admin_client,
     )

@@ -361,7 +361,7 @@ def rebooting_node(node, utility_pods):
     wait_for_node_status(node=node, status=True, wait_timeout=TIMEOUT_10MIN)
 
 
-def pod_deleting_process_recover(resources, namespace, pod_prefix):
+def pod_deleting_process_recover(resources, namespace, pod_prefix, client):
     """
     Wait for affected workloads to recover after pod deletion.
 
@@ -376,6 +376,8 @@ def pod_deleting_process_recover(resources, namespace, pod_prefix):
             Namespace in which the workloads reside.
         pod_prefix (str):
             Name prefix used to locate affected workloads.
+        client (DynamicClient):
+            Client used to list the workloads.
 
     Raises:
         ValueError:
@@ -400,6 +402,7 @@ def pod_deleting_process_recover(resources, namespace, pod_prefix):
             prefix=pod_prefix,
             namespace=namespace,
             api_resource_name=resource,
+            client=client,
         )
         if not resource_objs:
             LOGGER.info(f"No {resource.kind} found with prefix {pod_prefix} in namespace {namespace}")
