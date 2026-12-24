@@ -165,6 +165,33 @@ class TestPrimaryUdn:
         migrate_vm_and_verify(vm=server.vm, client=admin_client)
         assert is_tcp_connection(server=server, client=client)
 
+    @pytest.mark.manual
+    def test_udn_egress_after_migration(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-12202
+
+        Test that egress traffic from a VM on a primary UDN keeps flowing across a live migration.
+
+        Parametrize:
+            - ip_family:
+                - ipv4 [Markers: ipv4]
+
+        Preconditions:
+            - Running under-test VM with its primary interface attached to a primary UDN
+            - Ping from the under-test VM to a reachable egress destination outside the
+              cluster, for the parametrized IP family, getting replies
+
+        Steps:
+            1. Live-migrate the under-test VM and wait for the migration to complete
+            2. Check that the ping still gets replies
+
+        Expected:
+            - The egress traffic is not broken by the live migration
+        """
+
+    test_udn_egress_after_migration.__test__ = False
+
     def test_vm_to_pod_connectivity_on_udn(self, vma_udn, allowed_udn_pod):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
@@ -264,3 +291,35 @@ class TestPrimaryUdn:
         assert not namespaced_layer2_user_defined_network.delete(wait=True, timeout=20), (
             "UDN was deleted despite having a connected VM."
         )
+
+    @pytest.mark.manual
+    def test_tcp_connection_survives_udn_delete_attempt(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-16557
+
+        Test that a delete attempt on a primary UDN in use does not disrupt an active TCP
+        connection between its VMs.
+
+        The active connection and the delete attempt are produced by earlier tests in this class.
+        This test only verifies that the connection survives them.
+
+        Markers:
+            - order("last")
+
+        Preconditions:
+            - Running client VM and running server VM, each with its primary interface
+              attached to the primary UDN
+            - Active TCP connection between the VMs over the primary UDN, established
+              before the delete attempt
+            - Delete attempt on the primary UDN issued while the VMs are connected
+              (expected state: the UDN remains, marked for deletion, and the VMs stay connected)
+
+        Steps:
+            1. Check that the TCP connection is persistent.
+
+        Expected:
+            - The TCP connection established before the delete attempt is not broken.
+        """
+
+    test_tcp_connection_survives_udn_delete_attempt.__test__ = False
