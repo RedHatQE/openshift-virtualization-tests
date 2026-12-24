@@ -18,6 +18,7 @@ from utilities.virt import (
 if TYPE_CHECKING:
     from kubernetes.dynamic import DynamicClient
 
+
 @pytest.fixture(scope="module")
 def running_vm_static(
     unprivileged_client,
