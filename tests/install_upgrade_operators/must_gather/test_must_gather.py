@@ -181,7 +181,7 @@ class TestMustGatherCluster:
             must_gather_for_test,
             "namespaces/openshift/templates/openshift.yaml",
         )
-        with open(template_log, "r") as _file:
+        with open(template_log) as _file:
             data = _file.read()
         count_templates = data.count(f"kind: {template_resources[0].kind}")
         assert len(template_resources) == count_templates, (

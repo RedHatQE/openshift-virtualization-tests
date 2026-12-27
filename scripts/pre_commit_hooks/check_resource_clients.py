@@ -295,7 +295,7 @@ def _resource_closure(records: Collection[_ClassRecord]) -> frozenset[tuple[str,
 
 
 def discover_resource_classes(
-    repository_root: Path = Path("."),
+    repository_root: Path = Path(),
     *,
     source_reader: SourceReader | None = None,
     module_names: Collection[tuple[str, ...]] | None = None,
@@ -507,7 +507,7 @@ def check_resource_clients(
     source: str,
     added_lines: Collection[int] | None = None,
     resolve_name: NameResolver | None = None,
-    repository_root: Path = Path("."),
+    repository_root: Path = Path(),
     *,
     head_source: str | None = None,
     head_tree: Module | None = None,

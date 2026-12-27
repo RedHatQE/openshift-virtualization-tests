@@ -98,7 +98,7 @@ def checkup_image_url(csv_related_images_scope_session):
     )
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def checkup_configmap(checkups_namespace, admin_client):
     with ConfigMap(
         name="storage-checkup-config",
@@ -109,7 +109,7 @@ def checkup_configmap(checkups_namespace, admin_client):
         yield configmap
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def checkup_job(
     admin_client,
     request,
