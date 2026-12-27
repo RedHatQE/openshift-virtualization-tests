@@ -235,6 +235,36 @@ def live_migration_completed_at(
 
 
 @pytest.fixture()
+def vm_info_uid_before_recreation(prometheus, vm_for_info_metric_uid_lifecycle):
+    return get_metric_uid(
+        prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm_for_info_metric_uid_lifecycle.name)
+    )
+
+
+@pytest.fixture()
+def recreated_vm_with_same_name(unprivileged_client, vm_for_info_metric_uid_lifecycle, vm_info_uid_before_recreation):
+    """Delete the VM and yield a running replacement with the same name and namespace.
+
+    `vm_info_uid_before_recreation` is requested only so that pytest records the old uid before
+    the delete. The replacement uses teardown=False: vm_for_info_metric_uid_lifecycle deletes by
+    name and namespace at teardown, which removes the replacement too, and a second teardown
+    here would delete it twice.
+    """
+    vm = vm_for_info_metric_uid_lifecycle
+    vm.clean_up()
+    with VirtualMachineForTests(
+        client=unprivileged_client,
+        name=vm.name,
+        generate_unique_name=False,
+        namespace=vm.namespace,
+        body=fedora_vm_body(name=vm.name),
+        teardown=False,
+    ) as new_vm:
+        running_vm(vm=new_vm)
+        yield new_vm
+
+
+@pytest.fixture()
 def virt_up_metrics_values(request, prometheus):
     """Get value(int) from the 'up' recording rules(metrics)."""
     query_response = prometheus.query_sampler(

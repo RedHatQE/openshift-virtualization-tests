@@ -15,7 +15,7 @@ from tests.observability.metrics.utils import (
 )
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
 from utilities.monitoring import validate_metrics_value
-from utilities.virt import VirtualMachineForTests, fedora_vm_body, running_vm
+from utilities.virt import running_vm
 
 pytestmark = [pytest.mark.post_upgrade]
 
@@ -332,7 +332,7 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
 
     @pytest.mark.sno
     def test_vm_info_series_replaced_after_delete_and_recreate_with_same_name(
-        self, prometheus, unprivileged_client, vm_for_info_metric_uid_lifecycle
+        self, subtests, prometheus, vm_info_uid_before_recreation, recreated_vm_with_same_name
     ):
         """
         Test that deleting a virtual machine and recreating a new virtual machine with the same
@@ -343,49 +343,37 @@ class TestLinuxVMAndVMIInfoUidLifecycle:
 
         Preconditions:
             - Running Linux virtual machine, not shared with other tests in this module
+            - The virtual machine's kubevirt_vm_info uid label value recorded
+            - The virtual machine deleted, and a new virtual machine with the same name and
+              namespace created and started
 
         Steps:
-            1. Query kubevirt_vm_info for the virtual machine and record its uid label value
-            2. Delete the virtual machine
-            3. Create and start a new virtual machine with the same name and namespace as the
-               deleted virtual machine
-            4. Wait for kubevirt_vm_info for the virtual machine to update to the new series
-            5. Query kubevirt_vm_info for the virtual machine and record its uid label value
+            1. Wait for kubevirt_vm_info for the virtual machine to update to the new series
+            2. Query kubevirt_vm_info for the virtual machine and record its uid label value
 
         Expected:
-            - The kubevirt_vm_info uid label value from step 5 does not equal the value from
-              step 1, and no active kubevirt_vm_info series reports the uid value from step 1
+            - The kubevirt_vm_info uid label value from step 2 does not equal the value recorded
+              before the deletion, and no active kubevirt_vm_info series reports the value
+              recorded before the deletion
         """
-        vm = vm_for_info_metric_uid_lifecycle
-        old_uid = get_metric_uid(prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name))
-
-        vm.clean_up()
-        # teardown=False: the replacement VM keeps the same name/namespace as `vm`, so the
-        # vm_for_info_metric_uid_lifecycle fixture's own `vm.clean_up()` (name/namespace-based,
-        # not object-identity-based) deletes it at teardown; a second, local teardown here
-        # would double-delete.
-        with VirtualMachineForTests(
-            client=unprivileged_client,
-            name=vm.name,
-            generate_unique_name=False,
-            namespace=vm.namespace,
-            body=fedora_vm_body(name=vm.name),
-            teardown=False,
-        ) as new_vm:
-            running_vm(vm=new_vm)
-
-        new_uid = new_vm.instance.metadata.uid
+        new_uid = recreated_vm_with_same_name.instance.metadata.uid
         wait_for_metric_label_value(
             prometheus=prometheus,
-            metric_name=KUBEVIRT_VM_INFO.format(vm_name=vm.name),
+            metric_name=KUBEVIRT_VM_INFO.format(vm_name=recreated_vm_with_same_name.name),
             label="uid",
             expected_value=new_uid,
         )
 
-        assert new_uid != old_uid, f"kubevirt_vm_info uid unchanged after recreate: {new_uid} == {old_uid}"
-        validate_metrics_value(
-            prometheus=prometheus, metric_name=KUBEVIRT_VM_INFO_BY_UID.format(uid=old_uid), expected_value=0
-        )
+        with subtests.test(msg="kubevirt_vm_info uid differs from the deleted VM's uid"):
+            assert new_uid != vm_info_uid_before_recreation, (
+                f"kubevirt_vm_info uid unchanged after recreate: {new_uid} == {vm_info_uid_before_recreation}"
+            )
+        with subtests.test(msg="no kubevirt_vm_info series reports the deleted VM's uid"):
+            validate_metrics_value(
+                prometheus=prometheus,
+                metric_name=KUBEVIRT_VM_INFO_BY_UID.format(uid=vm_info_uid_before_recreation),
+                expected_value=0,
+            )
 
     def test_vm_and_vmi_info_uid_unchanged_across_live_migration(
         self,
