@@ -396,14 +396,16 @@ def assert_backup_status_includes_volumes(
 ) -> None:
     """Assert a previously captured backup status includes the expected volumes.
 
-    Inspects ``includedVolumes`` and, when requested, the optional ``type`` field.
-    Does not read a live backup resource.
+    Inspects ``includedVolumes``. When a backup type is requested, each expected volume
+    must record that type on the volume entry. KubeVirt reports Full or Incremental per
+    volume, and one backup can contain both. Does not read a live backup resource.
 
     Args:
         backup_name: Backup resource name used in assertion messages.
         backup_status: Previously captured backup status mapping, not a live resource.
         expected_volume_names: Volume names that must appear in ``includedVolumes``.
-        expected_backup_type: Expected ``status.type`` value. When omitted, type is not checked.
+        expected_backup_type: Expected ``includedVolumes`` type for each expected volume.
+            When omitted, volume type is not checked.
         allow_extra_volumes: When True, ``includedVolumes`` may contain additional names
             (for example persistent vTPM or EFI volumes on Windows VMs).
     """
@@ -423,8 +425,15 @@ def assert_backup_status_includes_volumes(
             f"expected {expected_volume_names}: {included_volumes}"
         )
     if expected_backup_type is not None:
-        assert backup_status["type"] == expected_backup_type, (
-            f"Backup {backup_name} type is {backup_status['type']!r}, expected {expected_backup_type!r}"
+        expected_volume_name_set = set(expected_volume_names)
+        actual_volume_types = {
+            volume["volumeName"]: volume.get("type")
+            for volume in included_volumes
+            if volume["volumeName"] in expected_volume_name_set
+        }
+        expected_volume_types = {volume_name: expected_backup_type for volume_name in expected_volume_names}
+        assert actual_volume_types == expected_volume_types, (
+            f"Backup {backup_name} volume types {actual_volume_types}, expected {expected_volume_types}"
         )
 
 

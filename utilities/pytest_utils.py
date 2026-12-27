@@ -1,5 +1,4 @@
 import getpass
-import hashlib
 import importlib
 import json
 import logging
@@ -11,9 +10,10 @@ import socket
 import sys
 import tempfile
 from collections import defaultdict
+from hashlib import md5
 from typing import TYPE_CHECKING, Any, cast
 
-import paramiko.pkey
+from paramiko import pkey
 
 if TYPE_CHECKING:
     from typing import TypedDict
@@ -66,7 +66,7 @@ from utilities.os_utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
-
+INI_MARKER_COUNT_KEY: pytest.StashKey[int] = pytest.StashKey()
 
 _failure_info: _FailureInfoDict | None = None
 
@@ -499,6 +499,50 @@ def get_tests_cluster_markers(items: list[pytest.Item], filepath: str | None = N
     return result
 
 
+def attach_datadog_junit_markers(
+    config: pytest.Config,
+    items: list[pytest.Item],
+) -> None:
+    """Attach test markers as Datadog JUnit XML properties when --junitxml is enabled.
+
+    Excludes pytest built-in/plugin markers (registered after pytest_configure) and repo plumbing,
+    ordering, and value-bearing ID markers, emitting sorted, deduplicated, idempotent
+    dd_tags[test.marker.<name>]="true" entries on item.user_properties.
+
+    Args:
+        config: Pytest configuration object.
+        items: Collected pytest items to annotate.
+    """
+    if not getattr(config.option, "xmlpath", None):
+        return
+
+    excluded_repo_markers = frozenset({
+        "data_collector_scope",
+        "early",
+        "first",
+        "incremental",
+        "jira",
+        "last",
+        "order",
+        "polarion",
+        "skip_must_gather_collection",
+    })
+    ini_marker_count = config.stash[INI_MARKER_COUNT_KEY]
+    plugin_markers = {
+        line.partition(":")[0].partition("(")[0].strip() for line in config.getini(name="markers")[ini_marker_count:]
+    }
+    excluded_markers = excluded_repo_markers | plugin_markers
+
+    for item in items:
+        existing_property_names = {prop_name for prop_name, _prop_value in item.user_properties}
+        for marker_name in sorted({marker.name for marker in item.iter_markers()} - excluded_markers):
+            property_name = f"dd_tags[test.marker.{marker_name}]"
+            if property_name not in existing_property_names:
+                item.user_properties.append((property_name, "true"))
+
+    LOGGER.info(f"Recorded Datadog JUnit XML marker properties for {len(items)} collected tests")
+
+
 def exit_pytest_execution(
     admin_client,
     log_message,
@@ -633,6 +677,29 @@ def mark_nmstate_dependent_tests(items: list[pytest.Item]) -> list[pytest.Item]:
     for item in items:
         if "nmstate_dependent_placeholder" in getattr(item, "fixturenames", []):
             item.add_marker(marker=pytest.mark.nmstate)
+
+    return items
+
+
+def mark_multi_nic_tests(items: list[pytest.Item]) -> list[pytest.Item]:
+    """
+    Dynamically mark tests that depend on multiple node NICs with the 'multi_nic' marker.
+
+    Tests are identified by checking if they depend (directly or indirectly) on the
+    nodes_available_nics fixture, which discovers available secondary NICs across worker
+    nodes (used by hosts_common_available_ports, bridge/localnet secondary-NIC fixtures,
+    etc.). This allows filtering tests using pytest markers (e.g., -m multi_nic or
+    -m "not multi_nic").
+
+    Args:
+        items: List of collected test items.
+
+    Returns:
+        List of collected test items.
+    """
+    for item in items:
+        if "nodes_available_nics" in getattr(item, "fixturenames", []):
+            item.add_marker(marker=pytest.mark.multi_nic)
 
     return items
 
@@ -1063,7 +1130,7 @@ def filter_post_test_alerts_tests(items: list[pytest.Item], config: pytest.Confi
     return items
 
 
-def _fips_safe_get_fingerprint(self: paramiko.pkey.PKey) -> bytes:
+def _fips_safe_get_fingerprint(self: pkey.PKey) -> bytes:
     """Return the key fingerprint from an MD5 digest FIPS-enabled systems accept.
 
     Args:
@@ -1072,7 +1139,7 @@ def _fips_safe_get_fingerprint(self: paramiko.pkey.PKey) -> bytes:
     Returns:
         bytes: The 16-byte MD5 digest of the public key blob.
     """
-    return hashlib.md5(self.asbytes(), usedforsecurity=False).digest()
+    return md5(self.asbytes(), usedforsecurity=False).digest()
 
 
 def patch_paramiko_for_fips() -> None:
@@ -1084,4 +1151,4 @@ def patch_paramiko_for_fips() -> None:
     """
     # The cast keeps the monkey-patch mypy-clean: its stubs declare get_fingerprint as a method,
     # so assigning to it directly is reported as method-assign.
-    cast(Any, paramiko.pkey.PKey).get_fingerprint = _fips_safe_get_fingerprint
+    cast(Any, pkey.PKey).get_fingerprint = _fips_safe_get_fingerprint

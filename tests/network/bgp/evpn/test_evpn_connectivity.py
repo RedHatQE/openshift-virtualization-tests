@@ -54,9 +54,11 @@ pytestmark = [
 ]
 
 
-@pytest.mark.polarion("CNV-15227")
 def test_connectivity_between_udn_vms(vm_evpn_target, vm_evpn_reference, subtests):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15227
+
     STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/EVPN.md
 
     Preconditions:
@@ -79,9 +81,11 @@ def test_connectivity_between_udn_vms(vm_evpn_target, vm_evpn_reference, subtest
                 assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-15228")
 def test_stretched_l2_connectivity_udn_vm_and_external_provider(external_l2_endpoint, vm_evpn_target, subtests):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15228
+
     STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/EVPN.md
 
     Preconditions:
@@ -100,7 +104,6 @@ def test_stretched_l2_connectivity_udn_vm_and_external_provider(external_l2_endp
                 assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-15229")
 def test_stretched_l2_connectivity_is_preserved_over_live_migration(
     admin_client: DynamicClient,
     evpn_stretched_l2_active_connections: list[tuple[EndpointTcpClient, TcpServer]],
@@ -108,6 +111,9 @@ def test_stretched_l2_connectivity_is_preserved_over_live_migration(
     subtests: pytest.Subtests,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15229
+
     STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/EVPN.md
 
     Preconditions:
@@ -127,9 +133,11 @@ def test_stretched_l2_connectivity_is_preserved_over_live_migration(
             assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-15230")
 def test_routed_l3_connectivity_udn_vm_and_external_provider(external_l3_endpoint, vm_evpn_target, subtests):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15230
+
     STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/EVPN.md
 
     Preconditions:
@@ -148,7 +156,6 @@ def test_routed_l3_connectivity_udn_vm_and_external_provider(external_l3_endpoin
                 assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-15231")
 def test_routed_l3_connectivity_is_preserved_over_live_migration(
     admin_client: DynamicClient,
     evpn_routed_l3_active_connections: list[tuple[EndpointTcpClient, TcpServer]],
@@ -156,6 +163,9 @@ def test_routed_l3_connectivity_is_preserved_over_live_migration(
     subtests: pytest.Subtests,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15231
+
     STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/EVPN.md
 
     Preconditions:
@@ -175,7 +185,6 @@ def test_routed_l3_connectivity_is_preserved_over_live_migration(
             assert is_tcp_connection(server=server, client=client)
 
 
-@pytest.mark.polarion("CNV-15232")
 def test_connectivity_after_udn_vm_cold_reboot(
     vm_evpn_target,
     vm_evpn_reference,
@@ -184,6 +193,9 @@ def test_connectivity_after_udn_vm_cold_reboot(
     subtests,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15232
+
     STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/EVPN.md
 
     Preconditions:
@@ -210,7 +222,6 @@ def test_connectivity_after_udn_vm_cold_reboot(
     )
 
 
-@pytest.mark.polarion("CNV-15233")
 @pytest.mark.order("last")
 def test_source_provider_migration(
     external_l2_endpoint,
@@ -221,6 +232,9 @@ def test_source_provider_migration(
     subtests,
 ):
     """
+    Jira: https://redhat.atlassian.net/browse/CNV-63123 # <skip-jira-utils-check>
+    Polarion: CNV-15233
+
     Scenario emulates a migration of an external workload (Source Provider) into the OCP cluster as a CUDN VM,
     while preserving its IP and MAC addresses, and maintaining connectivity.
 

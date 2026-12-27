@@ -2,11 +2,14 @@
 
 """Unit tests for pytest_utils module"""
 
+from ast import Attribute, Call, FunctionDef, Name, parse
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, mock_open, patch
 from xml.etree import ElementTree
 
-import paramiko
 import pytest
+from paramiko import RSAKey, pkey
 
 import utilities.constants
 
@@ -25,8 +28,10 @@ from utilities.constants.instance_types import (
 )
 from utilities.exceptions import MissingEnvironmentVariableError, UnsupportedCPUArchitectureError
 from utilities.pytest_utils import (
+    INI_MARKER_COUNT_KEY,
     _validate_storage_class_options,
     assert_incremental_classes_fully_collected,
+    attach_datadog_junit_markers,
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
@@ -46,6 +51,7 @@ from utilities.pytest_utils import (
     get_current_running_data,
     get_matrix_params,
     get_tests_cluster_markers,
+    mark_multi_nic_tests,
     mark_nmstate_dependent_tests,
     ocs_storage_class_in_matrix,
     remove_tests_from_list,
@@ -886,6 +892,116 @@ class TestMarkNmstateDependentTests:
 
         assert result is items
         item.add_marker.assert_not_called()
+
+
+class TestMarkMultiNicTests:
+    """Test cases for mark_multi_nic_tests function."""
+
+    def test_adds_multi_nic_marker_when_fixture_present(self) -> None:
+        """Items requesting nodes_available_nics receive the multi_nic marker."""
+        item = MagicMock()
+        item.fixturenames = ["some_fixture", "nodes_available_nics"]
+        items = [item]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
+
+    def test_no_marker_when_fixture_absent(self) -> None:
+        """Items without nodes_available_nics in fixturenames are not marked."""
+        item = MagicMock()
+        item.fixturenames = ["other_fixture"]
+        items = [item]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item.add_marker.assert_not_called()
+
+    def test_item_missing_fixturenames_unchanged(self) -> None:
+        """Items without a fixturenames attribute are handled cleanly and not marked."""
+        item = MagicMock(spec=["add_marker"])
+        items = [item]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item.add_marker.assert_not_called()
+
+    def test_marks_only_multi_nic_items_in_mixed_list(self) -> None:
+        """Only items depending on nodes_available_nics receive the multi_nic marker."""
+        item_multi_nic = MagicMock()
+        item_multi_nic.fixturenames = ["some_fixture", "nodes_available_nics"]
+
+        item_single_nic = MagicMock()
+        item_single_nic.fixturenames = ["other_fixture"]
+
+        items = [item_multi_nic, item_single_nic]
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+        item_multi_nic.add_marker.assert_called_once_with(marker=pytest.mark.multi_nic)
+        item_single_nic.add_marker.assert_not_called()
+
+    def test_empty_items_list_returns_empty_list(self) -> None:
+        """An empty items list is returned unchanged."""
+        items: list[pytest.Item] = []
+
+        result = mark_multi_nic_tests(items=items)
+
+        assert result == [], "Expected mark_multi_nic_tests to return an empty list"
+        assert result is items, "Expected mark_multi_nic_tests to return the original items list"
+
+    def test_secondary_nic_fixtures_depend_on_nodes_available_nics(self) -> None:
+        """Secondary-NIC fixtures must chain through nodes_available_nics to nmstate_dependent_placeholder."""
+        node_nics_path = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "network" / "node_nics.py"
+        module_tree = parse(source=node_nics_path.read_text(encoding="utf-8"), filename=str(node_nics_path))
+
+        fixture_params: dict[str, set[str]] = {}
+        for node in module_tree.body:
+            if not isinstance(node, FunctionDef):
+                continue
+            decorator_targets = [
+                decorator.func if isinstance(decorator, Call) else decorator for decorator in node.decorator_list
+            ]
+            is_fixture = any(
+                (
+                    isinstance(target, Attribute)
+                    and isinstance(target.value, Name)
+                    and target.value.id == "pytest"
+                    and target.attr == "fixture"
+                )
+                or (isinstance(target, Name) and target.id == "fixture")
+                for target in decorator_targets
+            )
+            if is_fixture:
+                all_args = (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+                fixture_params[node.name] = {arg.arg for arg in all_args}
+
+        assert "nodes_available_nics" in fixture_params, (
+            f"Expected 'nodes_available_nics' fixture in {node_nics_path}; "
+            "mark_multi_nic_tests relies on this fixture name"
+        )
+        assert "nodes_active_nics" in fixture_params["nodes_available_nics"], (
+            f"Expected 'nodes_available_nics' in {node_nics_path} to depend on 'nodes_active_nics'"
+        )
+        assert "nodes_active_nics" in fixture_params, (
+            f"Expected 'nodes_active_nics' fixture to be defined in {node_nics_path}"
+        )
+        assert "nmstate_dependent_placeholder" in fixture_params["nodes_active_nics"], (
+            f"Expected 'nodes_active_nics' in {node_nics_path} to depend on 'nmstate_dependent_placeholder' "
+            "so every multi_nic test also receives the nmstate marker"
+        )
+        for dependent_fixture in ("hosts_common_available_ports", "worker_nodes_ipv4_false_secondary_nics"):
+            assert dependent_fixture in fixture_params, (
+                f"Expected '{dependent_fixture}' fixture to be defined in {node_nics_path}"
+            )
+            assert "nodes_available_nics" in fixture_params[dependent_fixture], (
+                f"Expected fixture '{dependent_fixture}' in {node_nics_path} to depend on "
+                "'nodes_available_nics' so mark_multi_nic_tests marks its dependents"
+            )
 
 
 class TestStopIfRunInProgress:
@@ -3684,11 +3800,102 @@ class TestInjectFailureJunit:
 class TestPatchParamikoForFips:
     def test_get_fingerprint_returns_fips_safe_md5(self, monkeypatch):
         """patch_paramiko_for_fips patches get_fingerprint to call hashlib.md5 with usedforsecurity=False."""
-        monkeypatch.setattr(paramiko.pkey.PKey, "get_fingerprint", paramiko.pkey.PKey.get_fingerprint)
+        monkeypatch.setattr(pkey.PKey, "get_fingerprint", pkey.PKey.get_fingerprint)
         pytest_utils_module.patch_paramiko_for_fips()
-        key = paramiko.RSAKey.generate(bits=2048)
+        key = RSAKey.generate(bits=2048)
 
-        with patch("utilities.pytest_utils.hashlib.md5") as mock_md5:
+        with patch("utilities.pytest_utils.md5") as mock_md5:
             mock_md5.return_value.digest.return_value = b"\x00" * 16
             key.get_fingerprint()
             mock_md5.assert_called_once_with(key.asbytes(), usedforsecurity=False)
+
+
+class TestAttachDatadogJunitMarkers:
+    """Tests for attach_datadog_junit_markers."""
+
+    @pytest.mark.parametrize(
+        argnames="config_option",
+        argvalues=[SimpleNamespace(xmlpath=None), SimpleNamespace()],
+        ids=["xmlpath_none", "xmlpath_missing"],
+    )
+    def test_attach_noop_when_xmlpath_absent(self, config_option: SimpleNamespace) -> None:
+        """Does not attach marker properties when JUnit xmlpath is missing or None."""
+        config = SimpleNamespace(option=config_option)
+        item = SimpleNamespace(user_properties=[], iter_markers=lambda: [SimpleNamespace(name="network")])
+
+        attach_datadog_junit_markers(config=config, items=[item])
+
+        assert item.user_properties == [], f"Expected no properties without xmlpath, got {item.user_properties}"
+
+    @patch("utilities.pytest_utils.LOGGER")
+    def test_attach_annotates_sorted_deduplicated_preserves_existing_and_is_idempotent(
+        self,
+        mock_logger: MagicMock,
+    ) -> None:
+        """Attaches sorted deduplicated marker properties idempotently while preserving existing properties."""
+        ini_markers = [
+            "virt: virt tests",
+            "gating: gating tests",
+            "parametrize(argnames, argvalues): param",
+            "usefixtures(*names): fixtures",
+            "xfail(condition): expected fail",
+            "skip(reason=None): skip test",
+            "dependency: dep",
+        ]
+        config = SimpleNamespace(
+            option=SimpleNamespace(xmlpath="/tmp/junit.xml"),
+            stash={INI_MARKER_COUNT_KEY: 2},
+            getini=lambda name: ini_markers if name == "markers" else [],
+        )
+        unhashable_prop = ("metadata", {"nested": ["value"]})
+        annotated_markers = ("virt", "gating", "virt", "jira", "polarion", "parametrize", "usefixtures", "xfail")
+        annotated_item = SimpleNamespace(
+            user_properties=[unhashable_prop],
+            iter_markers=lambda: [SimpleNamespace(name=marker_name) for marker_name in annotated_markers],
+        )
+        excluded_only_item = SimpleNamespace(
+            user_properties=[],
+            iter_markers=lambda: [SimpleNamespace(name=marker_name) for marker_name in ("skip", "dependency", "order")],
+        )
+        collected_items = [annotated_item, excluded_only_item]
+
+        attach_datadog_junit_markers(config=config, items=collected_items)
+        attach_datadog_junit_markers(config=config, items=collected_items)
+
+        assert annotated_item.user_properties == [
+            unhashable_prop,
+            ("dd_tags[test.marker.gating]", "true"),
+            ("dd_tags[test.marker.virt]", "true"),
+        ], f"Unexpected user_properties on annotated item: {annotated_item.user_properties}"
+        assert excluded_only_item.user_properties == [], (
+            f"Expected excluded-only item to have no properties, got {excluded_only_item.user_properties}"
+        )
+        expected_summary = "Recorded Datadog JUnit XML marker properties for 2 collected tests"
+        assert mock_logger.info.call_args.args[0] == expected_summary, (
+            f"Unexpected summary info log: {mock_logger.info.call_args.args[0]}"
+        )
+
+    def test_attach_excludes_any_plugin_marker_registered_after_configure(self) -> None:
+        """Excludes any plugin marker registered after INI_MARKER_COUNT_KEY while emitting configured markers."""
+        ini_markers = [
+            "custom_project: from -c",
+            "custom_plugin(arg): added by plugin",
+        ]
+        config = SimpleNamespace(
+            option=SimpleNamespace(xmlpath="/tmp/junit.xml"),
+            stash={INI_MARKER_COUNT_KEY: 1},
+            getini=lambda name: ini_markers if name == "markers" else [],
+        )
+        item = SimpleNamespace(
+            user_properties=[],
+            iter_markers=lambda: [
+                SimpleNamespace(name="custom_project"),
+                SimpleNamespace(name="custom_plugin"),
+            ],
+        )
+
+        attach_datadog_junit_markers(config=config, items=[item])
+
+        assert item.user_properties == [("dd_tags[test.marker.custom_project]", "true")], (
+            f"Expected only configured marker to be emitted, got {item.user_properties}"
+        )

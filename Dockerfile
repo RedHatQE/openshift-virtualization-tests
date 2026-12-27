@@ -34,6 +34,9 @@ ENV LANG=C.UTF-8
 ENV CNV_TESTS_CONTAINER=Yes
 ENV UV_PYTHON=python3.14
 ENV UV_NO_SYNC=1
+# Fedora 44 dropped /etc/pki/tls/cert.pem and Jenkins agent pods mount config-trusted-cabundle
+# over /etc/pki/ca-trust/extracted/pem (hiding directory-hash), so point OpenSSL/Python at the mounted bundle.
+ENV SSL_CERT_FILE=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 
 WORKDIR ${TEST_DIR}
 ENV UV_CACHE_DIR=${TEST_DIR}/.cache

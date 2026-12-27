@@ -4,6 +4,7 @@ OVS-DPDK VM with two interfaces connectivity tests.
 Markers:
     - ovs_dpdk
     - special_infra
+    - hugepages
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 @pytest.mark.ovs_dpdk
 @pytest.mark.special_infra
+@pytest.mark.hugepages
 @pytest.mark.incremental
 @pytest.mark.parametrize(
     "ip_family",

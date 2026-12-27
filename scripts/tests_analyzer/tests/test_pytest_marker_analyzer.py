@@ -13,6 +13,7 @@ import difflib
 import json
 import textwrap
 from email.message import Message
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
@@ -110,6 +111,7 @@ from scripts.tests_analyzer.pytest_marker_analyzer import (
     _static_top_level_defined_names,
     _unchanged_import_binding_names,
     _unsafe_type_checking_guard_dumps,
+    checkout_pr,
     get_pr_file_diff,
     main,
     run_github_mode,
@@ -125,6 +127,7 @@ from scripts.tests_analyzer.tests.utils import (
     extract_conftest_from_git_repo,
     init_git_repo,
     measure_alias_propagation_reads,
+    raise_git_error,
     remove_repo_file_on_branch,
 )
 
@@ -5276,6 +5279,7 @@ class TestRunGithubModeCheckoutGithubPrInfo:
         mock_analyzer.marked_tests = ["test_something"]
         mock_analyzer.analyze_impact.return_value = MagicMock()
         mock_analyzer_cls.return_value = mock_analyzer
+        mock_subprocess_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         args = argparse.Namespace(
             repo="org/repo",
@@ -5329,7 +5333,10 @@ class TestRunGithubModeCheckoutGithubPrInfo:
 
         with (
             patch(target="scripts.tests_analyzer.pytest_marker_analyzer.cleanup_temp_dir"),
-            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.subprocess.run") as mock_subprocess_run,
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.subprocess.run",
+                return_value=MagicMock(returncode=0, stdout="", stderr=""),
+            ) as mock_subprocess_run,
             patch(target="scripts.tests_analyzer.pytest_marker_analyzer.checkout_pr"),
             patch(
                 target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_changed_files",
@@ -10663,6 +10670,219 @@ class TestAstEquivalenceAndConftestEdgeCases:
         assert mock_analyzer.analyze_impact.call_count == 1, (
             f"analyze_impact must still run after fetch failure, got {mock_analyzer.analyze_impact.call_count}"
         )
+
+    @pytest.mark.parametrize(
+        argnames=("github_token", "error_kind", "redacted_secrets"),
+        argvalues=[
+            pytest.param("fake-token", "ssl", (), id="ssl-verification-error"),
+            pytest.param(
+                "fake-token",
+                "url-with-at",
+                ("dummy-user", "part1", "part2"),
+                id="redacts-url-credentials-with-at",
+            ),
+            pytest.param(
+                "fake tok/en'1",
+                "token-with-special-chars",
+                ("fake tok/en'1",),
+                id="redacts-in-scope-token-with-special-chars",
+            ),
+            pytest.param(
+                "fake-token",
+                "at-in-query",
+                (),
+                id="preserves-at-in-url-query",
+            ),
+            pytest.param(
+                "fake-token",
+                "at-in-fragment",
+                (),
+                id="preserves-at-in-url-fragment",
+            ),
+        ],
+    )
+    def test_run_github_mode_logs_and_redacts_runtime_error(
+        self,
+        github_token: str,
+        error_kind: str,
+        redacted_secrets: tuple[str, ...],
+    ) -> None:
+        """run_github_mode returns (None, 1), includes error details in msg, and redacts credentials."""
+        dummy_user = "dummy-user"
+        at_creds = f"{dummy_user}:part1@part2"
+        token_creds = f"{dummy_user}:{github_token}"
+        redacted_token_creds = f"{dummy_user}:<redacted>"
+        cases = {
+            "ssl": (
+                "GitHub API request failed: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED]>",
+                "GitHub API request failed: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED]>",
+            ),
+            "url-with-at": (
+                f"Failed to fetch https://{at_creds}@example.com/org/repo.git",
+                "Failed to fetch https://<redacted>@example.com/org/repo.git",
+            ),
+            "token-with-special-chars": (
+                f"Auth failed for {github_token} on https://{token_creds}@example.com/org/repo.git",
+                f"Auth failed for <redacted> on https://{redacted_token_creds}@example.com/org/repo.git",
+            ),
+            "at-in-query": (
+                "Redirected to https://sso.example?account=ops@example.org",
+                "Redirected to https://sso.example?account=ops@example.org",
+            ),
+            "at-in-fragment": (
+                "Redirected to https://sso.example#ops@example.org",
+                "Redirected to https://sso.example#ops@example.org",
+            ),
+        }
+        error_message, expected_logged_error = cases[error_kind]
+        args = argparse.Namespace(
+            repo="org/repo",
+            pr=42,
+            github_token=github_token,
+            checkout=False,
+            workdir=None,
+            work_dir=None,
+            markers="smoke",
+        )
+
+        with (
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.cleanup_temp_dir"),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_info",
+                side_effect=RuntimeError(error_message),
+            ),
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.logger") as mock_logger,
+        ):
+            result, exit_code = run_github_mode(args=args)
+
+        assert (result, exit_code) == (None, 1), (
+            f"run_github_mode must return (None, 1) on RuntimeError, got {(result, exit_code)}"
+        )
+        assert mock_logger.error.call_count == 1, (
+            f"run_github_mode must log the RuntimeError once, got {mock_logger.error.call_count} calls"
+        )
+        error_kwargs = mock_logger.error.call_args.kwargs
+        assert error_kwargs["msg"] == f"GitHub API error: {expected_logged_error}", (
+            f"log message must include error details, got {error_kwargs['msg']!r}"
+        )
+        assert error_kwargs["extra"] == {"error": expected_logged_error}, (
+            f"log extra['error'] must match sanitized error, got {error_kwargs['extra']!r}"
+        )
+        rendered_log_calls = str(mock_logger.mock_calls)
+        for secret in redacted_secrets:
+            assert secret not in rendered_log_calls, (
+                f"raw credential {secret!r} must never appear in logger calls: {rendered_log_calls}"
+            )
+
+    @pytest.mark.parametrize(
+        argnames=("error_kind", "expected_prefix"),
+        argvalues=[
+            pytest.param("called-process-error", "Git operation failed:", id="called-process-error"),
+            pytest.param("timeout-expired", "Git operation timed out:", id="timeout-expired"),
+        ],
+    )
+    def test_checkout_pr_redacts_token_on_subprocess_error(
+        self,
+        tmp_path: Path,
+        error_kind: str,
+        expected_prefix: str,
+    ) -> None:
+        """checkout_pr redacts credentials from command and stderr in raised RuntimeError."""
+        dummy_user = "dummy-user"
+        dummy_token = "fake tok/en'1"
+        at_creds = f"{dummy_user}:part1@part2"
+        stderr_text = f"fatal: auth failed for {dummy_token} at https://{at_creds}@example.com/org/repo.git"
+
+        with (
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.subprocess.run",
+                side_effect=partial(raise_git_error, error_kind=error_kind, stderr_text=stderr_text),
+            ),
+            pytest.raises(expected_exception=RuntimeError) as exc_info,
+        ):
+            checkout_pr(repo="org/repo", pr_number=42, workdir=tmp_path, token=dummy_token)
+
+        full_error = str(exc_info.value)
+        error_lines = full_error.splitlines()
+        assert len(error_lines) == 2, f"expected command and stderr lines in RuntimeError, got {error_lines!r}"
+        assert error_lines[0].startswith(expected_prefix), (
+            f"RuntimeError must start with {expected_prefix!r}, got {error_lines[0]!r}"
+        )
+        assert "<redacted>" in error_lines[0], (
+            f"command portion of RuntimeError must contain redacted token, got {error_lines[0]!r}"
+        )
+        assert error_lines[1] == "fatal: auth failed for <redacted> at https://<redacted>@example.com/org/repo.git", (
+            f"stderr portion of RuntimeError must redact token and URL credentials, got {error_lines[1]!r}"
+        )
+        for secret in (dummy_token, dummy_user, "part1", "part2"):
+            assert secret not in full_error, f"raw secret {secret!r} must not appear in RuntimeError: {full_error!r}"
+
+    def test_run_github_mode_fetch_warning_redacts_credentials(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """run_github_mode redacts URL credentials and token from base-branch fetch_stderr warning."""
+        dummy_user = "dummy-user"
+        dummy_token = "fake tok/en'1"
+        at_creds = f"{dummy_user}:part1@part2"
+        fetch_stderr = f"fatal: fetch failed for {dummy_token} at https://{at_creds}@example.com/org/repo.git\n"
+        expected_result = MagicMock()
+        mock_analyzer = MagicMock()
+        mock_analyzer.marked_tests = {"tests/test_sample.py::test_sample": MagicMock()}
+        mock_analyzer.analyze_impact.return_value = expected_result
+
+        args = argparse.Namespace(
+            repo="org/repo",
+            pr=42,
+            github_token=dummy_token,
+            checkout=True,
+            workdir=tmp_path,
+            work_dir=None,
+            markers="smoke",
+        )
+
+        with (
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.cleanup_temp_dir"),
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.checkout_pr"),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_changed_files",
+                return_value=["some_file.py"],
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.get_pr_info",
+                return_value={"base_ref": "main", "head_ref": "feature-branch"},
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.run_command",
+                return_value=(False, "", fetch_stderr),
+            ),
+            patch(
+                target="scripts.tests_analyzer.pytest_marker_analyzer.MarkerTestAnalyzer",
+                return_value=mock_analyzer,
+            ),
+            patch(target="scripts.tests_analyzer.pytest_marker_analyzer.logger") as mock_logger,
+        ):
+            result, exit_code = run_github_mode(args=args)
+
+        assert (result, exit_code) == (expected_result, 0), (
+            f"run_github_mode must continue after fetch warning, got {(result, exit_code)}"
+        )
+        assert mock_logger.warning.call_count == 1, (
+            f"run_github_mode must log one warning on fetch failure, got {mock_logger.warning.call_count}"
+        )
+        warning_kwargs = mock_logger.warning.call_args.kwargs
+        assert warning_kwargs["msg"] == "Failed to fetch base branch", (
+            f"unexpected warning message: {warning_kwargs['msg']!r}"
+        )
+        assert warning_kwargs["extra"] == {
+            "base_branch": "main",
+            "stderr": "fatal: fetch failed for <redacted> at https://<redacted>@example.com/org/repo.git",
+        }, f"fetch warning extra must redact credentials, got {warning_kwargs['extra']!r}"
+        rendered_log_calls = str(mock_logger.mock_calls)
+        for secret in (dummy_token, dummy_user, "part1", "part2"):
+            assert secret not in rendered_log_calls, (
+                f"raw credential {secret!r} must never appear in logger calls: {rendered_log_calls}"
+            )
 
     @pytest.mark.parametrize(
         argnames=("old_source", "new_source"),

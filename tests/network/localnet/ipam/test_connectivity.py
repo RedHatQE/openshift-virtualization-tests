@@ -6,6 +6,7 @@ from tests.network.libs.localnet import LOCALNET_IPAM_INTERFACE
 
 
 @pytest.mark.ipv4
+@pytest.mark.vlan
 def test_tcp_connectivity_between_vms_with_localnet_ipam_nic(
     localnet_ipam_running_vms: tuple[BaseVirtualMachine, BaseVirtualMachine],
 ):

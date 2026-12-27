@@ -105,6 +105,14 @@ def nodes_active_nics(
 
 @pytest.fixture(scope="session")
 def nodes_available_nics(nodes_active_nics):
+    """Return available (unoccupied) physical NIC names per worker node.
+
+    Note:
+        `mark_multi_nic_tests` in `utilities/pytest_utils.py` depends on the
+        exact fixture name `nodes_available_nics` to dynamically attach
+        `@pytest.mark.multi_nic` during test collection. Do not rename this
+        fixture without updating `mark_multi_nic_tests`.
+    """
     return {node: nodes_active_nics[node]["available"] for node in nodes_active_nics.keys()}
 
 

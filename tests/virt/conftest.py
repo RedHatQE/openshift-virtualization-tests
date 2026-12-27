@@ -238,6 +238,7 @@ def nvidia_vgpu_manager_ds(admin_client):
         prefix=NVIDIA_VGPU_MANAGER_DS,
         namespace=NamespacesNames.NVIDIA_GPU_OPERATOR,
         api_resource_name=DaemonSet,
+        client=admin_client,
     )[0]
 
 

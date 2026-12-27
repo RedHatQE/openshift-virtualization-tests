@@ -5,6 +5,7 @@ from __future__ import annotations
 from ast import parse
 from collections.abc import Mapping
 from json import dumps
+from subprocess import CalledProcessError, TimeoutExpired
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -382,3 +383,22 @@ def capture_class_visible_bindings(
     ):
         symbol_map = build_symbol_map_fn(source=source)
     return symbol_map, captured_bindings
+
+
+def raise_git_error(cmd: list[str], error_kind: str, stderr_text: str, **_kwargs: Any) -> None:
+    """Raise a simulated git subprocess error for testing error handling.
+
+    Args:
+        cmd: Command arguments passed to ``subprocess.run``.
+        error_kind: Kind of subprocess error to raise; ``"called-process-error"``
+            raises ``CalledProcessError``, and any other value raises ``TimeoutExpired``.
+        stderr_text: Error text to attach to the raised subprocess exception.
+        **_kwargs: Additional keyword arguments accepted from ``subprocess.run``.
+
+    Raises:
+        CalledProcessError: When ``error_kind`` is ``"called-process-error"``.
+        TimeoutExpired: For any other ``error_kind`` value.
+    """
+    if error_kind == "called-process-error":
+        raise CalledProcessError(returncode=128, cmd=cmd, stderr=stderr_text)
+    raise TimeoutExpired(cmd=cmd, timeout=300, stderr=stderr_text.encode(encoding="utf-8"))
