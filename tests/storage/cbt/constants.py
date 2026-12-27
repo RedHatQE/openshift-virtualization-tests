@@ -29,8 +29,7 @@ CBT_PULL_CA_CERT_PATH: str = "/pull-ca/ca.crt"
 CBT_PULL_TOKEN_VOLUME_NAME: str = "pull-token"
 CBT_PULL_TOKEN_MOUNT_PATH: str = "/pull-token"
 CBT_PULL_TOKEN_PATH: str = "/pull-token/token"
-# One map request covers at most 1Gi. Data reads are capped so one request stays bounded.
-CBT_PULL_MAP_SCAN_LIMIT_BYTES: int = 1 << 30
+# Data reads are capped so one request stays bounded. Map requests omit the length.
 CBT_PULL_COLLECT_CHUNK_BYTES: int = 256 * 1024 * 1024
 CBT_PULL_DOWNLOAD_BATCH_SIZE: int = 32
 # A full pull map smaller than this did not return the boot disk.

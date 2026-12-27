@@ -48,7 +48,6 @@ from tests.storage.cbt.constants import (
     CBT_PULL_COLLECT_CHUNK_BYTES,
     CBT_PULL_DOWNLOAD_BATCH_SIZE,
     CBT_PULL_FULL_BACKUP_MIN_BYTES,
-    CBT_PULL_MAP_SCAN_LIMIT_BYTES,
     CBT_PULL_TOKEN_MOUNT_PATH,
     CBT_PULL_TOKEN_PATH,
     CBT_PULL_TOKEN_VOLUME_NAME,
@@ -95,22 +94,18 @@ CBT_RUNNER_POD_SECURITY_CONTEXT: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class RestoredDiskStorageClassProperties:
-    """Storage class, volume mode, access mode, and sizes of the source VM boot disk.
+    """Storage class, volume mode, access mode, and size of the source VM boot disk.
 
     The restored disk uses the storage class, volume mode, and access mode from that disk's PVC.
     ``size_bytes`` is the PVC storage request. The pull target claim uses it, so a Filesystem
-    claim keeps the room CDI added for the filesystem. Push restore sizes its target from the
-    qcow2 virtual size.
-    ``export_size_bytes`` is the exported disk. A Block export is the claim, so the two sizes
-    match. A Filesystem export is ``disk.img`` at the DataVolume storage request. CDI inflates
-    the PVC request above that image.
+    claim keeps the room CDI added for the filesystem. The pull copy size comes from the export
+    map, not from this request. Push restore sizes its target from the qcow2 virtual size.
     """
 
     storage_class: str
     volume_mode: str
     access_mode: str
     size_bytes: int
-    export_size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -437,23 +432,20 @@ def _full_volume_from_status(backup_name: str, backup_status: dict[str, Any]) ->
 
 
 def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskStorageClassProperties:
-    """Return the storage class, volume mode, access mode, and sizes of the source VM boot disk.
+    """Return the storage class, volume mode, access mode, and size of the source VM boot disk.
 
     The claim values come from that disk's PVC. The PVC must name its storage class, volume mode,
-    access mode, and storage request. A Filesystem export size comes from the DataVolume storage
-    request. CDI puts filesystem overhead on the PVC, and the export is the smaller ``disk.img``.
+    access mode, and storage request. The pull copy measures the exported disk from its map.
 
     Args:
         vm: Source VM whose boot disk claim is still present.
 
     Returns:
-        RestoredDiskStorageClassProperties: Storage class, volume mode, access mode, PVC request,
-            and exported image size.
+        RestoredDiskStorageClassProperties: Storage class, volume mode, access mode, and PVC request.
 
     Raises:
         CbtRestoreError: When the boot disk PVC has no storage class, volume mode, access mode, or storage
-            request, the storage request cannot be read, or a Filesystem image is larger than its PVC.
-            A lookup error is chained when one was raised.
+            request, or the storage request cannot be read. A lookup error is chained when one was raised.
     """
     pvc_name = vm.data_volume_template["metadata"]["name"]
     pvc = DataVolume(name=pvc_name, namespace=vm.namespace, client=vm.client).pvc
@@ -475,33 +467,12 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
         size_bytes = int(parse_quantity(quantity=size))
     except (TypeError, ValueError) as error:
         raise CbtRestoreError(f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has size {size!r}") from error
-    export_size_bytes = size_bytes
-    if volume_mode != PersistentVolumeClaim.VolumeMode.BLOCK:
-        export_size_bytes = _filesystem_image_size_bytes(vm=vm)
-        if export_size_bytes > size_bytes:
-            raise CbtRestoreError(
-                f"Source VM {vm.name} filesystem image is {export_size_bytes} bytes, "
-                f"larger than its {size_bytes}-byte PVC request"
-            )
     return RestoredDiskStorageClassProperties(
         storage_class=storage_class,
         volume_mode=volume_mode,
         access_mode=access_modes[0],
         size_bytes=size_bytes,
-        export_size_bytes=export_size_bytes,
     )
-
-
-def _filesystem_image_size_bytes(vm: VirtualMachineForTests) -> int:
-    """Return the DataVolume storage request, which is the exported ``disk.img`` size."""
-    try:
-        size = vm.data_volume_template["spec"]["storage"]["resources"]["requests"]["storage"]
-    except KeyError as missing_field:
-        raise CbtRestoreError(f"Source VM {vm.name} boot disk template has no {missing_field}") from missing_field
-    try:
-        return int(parse_quantity(quantity=size))
-    except (TypeError, ValueError) as error:
-        raise CbtRestoreError(f"Source VM {vm.name} boot disk template has size {size!r}") from error
 
 
 def _target_file(volume_mode: str) -> str:
@@ -646,8 +617,8 @@ def write_restored_pull_volume(
 
     Args:
         pull_export: Certificate and endpoints captured at ExportReady.
-        boot_disk: Source boot disk. Its volume mode selects the target path. Its export size bounds
-            the copy, and its PVC request sizes the target claim.
+        boot_disk: Source boot disk. Its volume mode selects the target path. Its PVC request sizes
+            the target claim. The copy size is the end of the export map.
         target_pvc: Empty claim that receives the raw disk.
         token_secret_name: Secret holding the pull export token.
         namespace: Namespace for the restore pod and CA config map.
@@ -657,8 +628,9 @@ def write_restored_pull_volume(
         Creates and deletes a CA config map and a restore pod.
 
     Raises:
-        CbtRestoreError: When the target PVC is not Bound before the wait timeout, or the export
-            cannot be copied. The original timeout or exec error is chained.
+        CbtRestoreError: When the target PVC is not Bound before the wait timeout, the export is
+            larger than the target claim, or the export cannot be copied. The original timeout or
+            exec error is chained.
     """
     target_file = _target_file(volume_mode=boot_disk.volume_mode)
     target_mounts, target_devices, target_volumes = _target_pod_volumes(
@@ -672,7 +644,7 @@ def write_restored_pull_volume(
     )
     LOGGER.info(
         f"Restoring pull volume {pull_export.volume_name} for VM {pull_export.vm_name}; "
-        f"export size {boot_disk.export_size_bytes} bytes, PVC request {boot_disk.size_bytes} bytes"
+        f"PVC request {boot_disk.size_bytes} bytes"
     )
     with ConfigMap(
         name=ca_config_map_name,
@@ -691,18 +663,21 @@ def write_restored_pull_volume(
             pod_role="pull",
         ) as restore_pod:
             _require_target_pvc_bound(target_pvc=target_pvc)
+            chunks, export_size_bytes = _pull_download_chunks(
+                pod=restore_pod,
+                pull_export=pull_export,
+                target_capacity_bytes=_restore_target_capacity_bytes(
+                    size_bytes=boot_disk.size_bytes,
+                    volume_mode=boot_disk.volume_mode,
+                ),
+            )
             if boot_disk.volume_mode != PersistentVolumeClaim.VolumeMode.BLOCK:
                 _execute_on_restore_pod(
                     pod=restore_pod,
-                    command=["truncate", "-s", str(boot_disk.export_size_bytes), target_file],
+                    command=["truncate", "-s", str(export_size_bytes), target_file],
                     timeout=TIMEOUT_2MIN,
                     failure=f"Could not prepare restore target {target_file} for VM {pull_export.vm_name}",
                 )
-            chunks = _pull_download_chunks(
-                pod=restore_pod,
-                pull_export=pull_export,
-                disk_size_bytes=boot_disk.export_size_bytes,
-            )
             _write_pull_chunks(
                 pod=restore_pod,
                 pull_export=pull_export,
@@ -1010,6 +985,14 @@ def _target_pvc_size(virtual_size_bytes: int, volume_mode: str) -> str:
     return f"{source_gib + headroom_gib}Gi"
 
 
+def _restore_target_capacity_bytes(size_bytes: int, volume_mode: str) -> int:
+    """Return the target claim size in bytes.
+
+    The claim is sized from the source PVC request. The exported disk must fit in it.
+    """
+    return int(parse_quantity(quantity=_target_pvc_size(virtual_size_bytes=size_bytes, volume_mode=volume_mode)))
+
+
 def _find_backup_files_command(name: str | None = None) -> list[str]:
     """Return a find command for regular files under the backup mount.
 
@@ -1219,53 +1202,68 @@ def _volume_endpoints(
 def _pull_download_chunks(
     pod: Pod,
     pull_export: PullFullBackupExport,
-    disk_size_bytes: int,
-) -> list[tuple[int, int]]:
-    """Return data-byte ranges to copy from a full pull export.
+    target_capacity_bytes: int,
+) -> tuple[list[tuple[int, int]], int]:
+    """Return data-byte ranges to copy from a full pull export, and the exported disk size.
 
-    Unallocated extents (hole and zero) are skipped. The target is already zeros.
+    Map requests omit the length. The export server then reads through the end of the disk and
+    pages with ``next_offset``. The exported size is the end of the furthest extent, including
+    holes. Unallocated extents are skipped. The target is already zeros.
 
     Raises:
-        CbtRestoreError: When the map does not advance, an extent is outside the disk,
-            or a full backup returns too little data.
+        CbtRestoreError: When the map does not advance, the export is empty or larger than the
+            target claim, or a full backup returns too little data.
     """
-    if disk_size_bytes <= 0:
-        raise CbtRestoreError(f"Pull backup {pull_export.backup_name} disk size is {disk_size_bytes}")
     data_extents: list[tuple[int, int]] = []
     scan_offset = 0
-    while scan_offset < disk_size_bytes:
-        scan_length = min(CBT_PULL_MAP_SCAN_LIMIT_BYTES, disk_size_bytes - scan_offset)
+    export_size_bytes = 0
+    while True:
         map_text = _read_pull_export(
             pod=pod,
             endpoint=pull_export.map_endpoint,
             offset=scan_offset,
-            length=scan_length,
+            length=None,
         )
         map_payload = _pull_map_payload(map_text=map_text, backup_name=pull_export.backup_name, scan_offset=scan_offset)
         page_extents, furthest_extent_end = _data_extents_from_map(
             map_payload=map_payload,
             backup_name=pull_export.backup_name,
-            disk_size_bytes=disk_size_bytes,
         )
         data_extents.extend(page_extents)
+        if furthest_extent_end is not None and furthest_extent_end > export_size_bytes:
+            export_size_bytes = furthest_extent_end
         next_offset = _next_map_offset(
             map_payload=map_payload,
             backup_name=pull_export.backup_name,
             scan_offset=scan_offset,
-            scan_length=scan_length,
             extent_end=furthest_extent_end,
         )
+        if next_offset is None:
+            break
         scan_offset = next_offset
+    if export_size_bytes <= 0:
+        raise CbtRestoreError(f"Pull backup {pull_export.backup_name} map did not reach the end of the export")
+    if export_size_bytes > target_capacity_bytes:
+        raise CbtRestoreError(
+            f"Pull backup {pull_export.backup_name} export is {export_size_bytes} bytes, "
+            f"larger than the {target_capacity_bytes}-byte target claim"
+        )
     total_bytes = sum(length for _, length in data_extents)
-    LOGGER.info(f"Pull map for backup {pull_export.backup_name}: {len(data_extents)} data extents, {total_bytes} bytes")
+    LOGGER.info(
+        f"Pull map for backup {pull_export.backup_name}: {len(data_extents)} data extents, "
+        f"{total_bytes} data bytes, export size {export_size_bytes} bytes"
+    )
     if total_bytes < CBT_PULL_FULL_BACKUP_MIN_BYTES:
         raise CbtRestoreError(
             f"Pull full backup {pull_export.backup_name} map has {total_bytes} data bytes, "
             f"expected at least {CBT_PULL_FULL_BACKUP_MIN_BYTES}"
         )
-    return _chunk_extents(
-        extents=_merge_contiguous_extents(extents=data_extents),
-        chunk_bytes=CBT_PULL_COLLECT_CHUNK_BYTES,
+    return (
+        _chunk_extents(
+            extents=_merge_contiguous_extents(extents=data_extents),
+            chunk_bytes=CBT_PULL_COLLECT_CHUNK_BYTES,
+        ),
+        export_size_bytes,
     )
 
 
@@ -1286,12 +1284,10 @@ def _pull_map_payload(map_text: str, backup_name: str, scan_offset: int) -> dict
 def _data_extents_from_map(
     map_payload: dict[str, Any],
     backup_name: str,
-    disk_size_bytes: int,
 ) -> tuple[list[tuple[int, int]], int | None]:
     """Return allocated extents from one map page and the end of its furthest extent.
 
-    The furthest end includes holes. A hole can extend past the requested window, and the
-    next request must start after it.
+    The furthest end includes holes. Once the map is complete, that end is the exported disk size.
 
     Returns:
         tuple[list[tuple[int, int]], int | None]: Allocated extents, and the furthest extent
@@ -1309,10 +1305,8 @@ def _data_extents_from_map(
             raise CbtRestoreError(f"Pull map extent for backup {backup_name} is not an object")
         offset = _extent_int(raw_extent=raw_extent, names=("offset", "start", "Start"), backup_name=backup_name)
         length = _extent_int(raw_extent=raw_extent, names=("length", "Length"), backup_name=backup_name)
-        if offset < 0 or length <= 0 or offset + length > disk_size_bytes:
-            raise CbtRestoreError(
-                f"Pull map extent offset={offset} length={length} is outside the {disk_size_bytes}-byte disk"
-            )
+        if offset < 0 or length <= 0:
+            raise CbtRestoreError(f"Pull map extent offset={offset} length={length} is outside the export")
         extent_end = offset + length
         if furthest_end is None or extent_end > furthest_end:
             furthest_end = extent_end
@@ -1345,34 +1339,30 @@ def _next_map_offset(
     map_payload: dict[str, Any],
     backup_name: str,
     scan_offset: int,
-    scan_length: int,
     extent_end: int | None,
-) -> int:
-    """Return the offset of the next map page.
+) -> int | None:
+    """Return the offset of the next map page, or None when the map is complete.
 
-    ``next_offset`` is absent or null when this page finished the requested window.
-    A larger value is the next offset to request, including one past that window.
-    An extent that runs past both of those still moves the next request to its end,
+    ``next_offset`` is absent or null when this page reached the end of the export.
+    An extent that runs past ``next_offset`` still moves the next request to its end,
     so that tail is not fetched again.
 
     Args:
         map_payload: One parsed map page.
         backup_name: Backup name used in errors.
         scan_offset: Offset requested for this page.
-        scan_length: Length requested for this page.
         extent_end: End of the furthest extent on this page, including holes.
             None when the page lists no extents.
     """
     raw_next_offset = _present_value(mapping=map_payload, names=("next_offset", "nextOffset"))
     if raw_next_offset is None:
-        next_offset = scan_offset + scan_length
-    else:
-        try:
-            next_offset = int(raw_next_offset)
-        except (TypeError, ValueError) as error:
-            raise CbtRestoreError(f"Pull map for backup {backup_name} has next_offset={raw_next_offset!r}") from error
-        if next_offset <= scan_offset:
-            raise CbtRestoreError(f"Pull map for backup {backup_name} did not advance from offset {scan_offset}")
+        return None
+    try:
+        next_offset = int(raw_next_offset)
+    except (TypeError, ValueError) as error:
+        raise CbtRestoreError(f"Pull map for backup {backup_name} has next_offset={raw_next_offset!r}") from error
+    if next_offset <= scan_offset:
+        raise CbtRestoreError(f"Pull map for backup {backup_name} did not advance from offset {scan_offset}")
     if extent_end is not None and extent_end > next_offset:
         return extent_end
     return next_offset
@@ -1416,17 +1406,24 @@ def _chunk_extents(extents: list[tuple[int, int]], chunk_bytes: int) -> list[tup
     return chunks
 
 
-def _read_pull_export(pod: Pod, endpoint: str, offset: int, length: int) -> str:
-    """Return the body of one pull export request."""
+def _read_pull_export(pod: Pod, endpoint: str, offset: int, length: int | None) -> str:
+    """Return the body of one pull export request.
+
+    ``length`` is omitted for a map request. The export server then reads through the end of the disk.
+    """
     command = (
         "set -euo pipefail; "
         f"{_pull_token_assignment()}; {_curl_export_command(endpoint=endpoint, offset=offset, length=length)}"
     )
+    if length is None:
+        failure = f"Pull map request failed at offset {offset}"
+    else:
+        failure = f"Pull export request failed at offset {offset} length {length}"
     return _execute_on_restore_pod(
         pod=pod,
         command=["bash", "-c", command],
         timeout=TIMEOUT_2MIN,
-        failure=f"Pull export request failed at offset {offset} length {length}",
+        failure=failure,
     )
 
 
@@ -1435,14 +1432,16 @@ def _pull_token_assignment() -> str:
     return f"token=$(tr -d '[:space:]' < {quote(s=CBT_PULL_TOKEN_PATH)}); test -n \"$token\""
 
 
-def _curl_export_command(endpoint: str, offset: int, length: int) -> str:
+def _curl_export_command(endpoint: str, offset: int, length: int | None) -> str:
     """Return a curl command that sends the mounted token as a request header.
 
     The pod shell writes the token into curl's config on stdin. The value stays out of the URL
-    and out of curl's arguments.
+    and out of curl's arguments. An omitted ``length`` asks the export server to read through
+    the end of the disk.
     """
     joiner = "&" if "?" in endpoint else "?"
-    url = f"{endpoint}{joiner}offset={offset}&length={length}"
+    query = f"offset={offset}" if length is None else f"offset={offset}&length={length}"
+    url = f"{endpoint}{joiner}{query}"
     return (
         'printf \'header = "x-kubevirt-export-token: %s"\\n\' "$token" | '
         f"curl -s -L --fail --show-error --cacert {quote(s=CBT_PULL_CA_CERT_PATH)} "

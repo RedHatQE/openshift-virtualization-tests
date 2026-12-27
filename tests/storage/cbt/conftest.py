@@ -541,10 +541,10 @@ def pull_source_vm_boot_disk_claim(
     vm_with_cbt_label: VirtualMachineForTests,
     ready_pull_full_backup: VirtualMachineBackup,
 ) -> RestoredDiskStorageClassProperties:
-    """Storage class, volume mode, access mode, PVC request, and exported image size of the source boot disk.
+    """Storage class, volume mode, access mode, and PVC request of the source boot disk.
 
-    Read while the source VM still exists. The target claim uses the PVC request. The copy uses the
-    exported image size, which is smaller than that request on a Filesystem disk.
+    Read while the source VM still exists. The target claim uses the PVC request. The copy size
+    comes from the export map.
     """
     LOGGER.info(
         f"Reading boot disk claim for VM {vm_with_cbt_label.name} after pull backup {ready_pull_full_backup.name}"
