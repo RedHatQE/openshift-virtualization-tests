@@ -7,7 +7,6 @@ Network Migration - masquerade connectivity after migration
 import logging
 
 import pytest
-from timeout_sampler import TimeoutSampler
 
 from utilities.virt import (
     VirtualMachineForTests,
@@ -58,21 +57,12 @@ def running_vm_for_migration(
 
 @pytest.fixture()
 def migrated_vmi(running_vm_for_migration):
-    LOGGER.info(f"Migrating {running_vm_for_migration.name}. Current node: {running_vm_for_migration.vmi.node.name}")
-
-    ip_before = running_vm_for_migration.vmi.interfaces[0]["ipAddress"]
-    migrated_vmi = migrate_vm_and_verify(vm=running_vm_for_migration, wait_for_migration_success=False)
-
-    for sample in TimeoutSampler(
-        wait_timeout=60,
-        sleep=1,
-        func=lambda: ip_before != running_vm_for_migration.vmi.interfaces[0]["ipAddress"],
-    ):
-        if sample:
-            break
+    migrate_vm_and_verify(
+        vm=running_vm_for_migration,
+        wait_for_interfaces=False,
+    )
 
     yield
-    migrated_vmi.clean_up()
 
 
 @pytest.fixture(scope="module")
