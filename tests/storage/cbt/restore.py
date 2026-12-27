@@ -95,17 +95,22 @@ CBT_RUNNER_POD_SECURITY_CONTEXT: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class RestoredDiskStorageClassProperties:
-    """Storage class, volume mode, access mode, and requested size of the source VM boot disk.
+    """Storage class, volume mode, access mode, and sizes of the source VM boot disk.
 
     The restored disk uses the storage class, volume mode, and access mode from that disk's PVC.
-    ``size_bytes`` is the PVC storage request. Push restore sizes its target from the qcow2
-    virtual size. Pull restore uses ``size_bytes`` because the export is that volume.
+    ``size_bytes`` is the PVC storage request. The pull target claim uses it, so a Filesystem
+    claim keeps the room CDI added for the filesystem. Push restore sizes its target from the
+    qcow2 virtual size.
+    ``export_size_bytes`` is the exported disk. A Block export is the claim, so the two sizes
+    match. A Filesystem export is ``disk.img`` at the DataVolume storage request. CDI inflates
+    the PVC request above that image.
     """
 
     storage_class: str
     volume_mode: str
     access_mode: str
     size_bytes: int
+    export_size_bytes: int
 
 
 @dataclass(frozen=True)
@@ -432,20 +437,23 @@ def _full_volume_from_status(backup_name: str, backup_status: dict[str, Any]) ->
 
 
 def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskStorageClassProperties:
-    """Return the storage class, volume mode, access mode, and requested size of the source VM boot disk.
+    """Return the storage class, volume mode, access mode, and sizes of the source VM boot disk.
 
-    The values come from that disk's PVC. The PVC must name its storage class, volume mode, access mode,
-    and storage request.
+    The claim values come from that disk's PVC. The PVC must name its storage class, volume mode,
+    access mode, and storage request. A Filesystem export size comes from the DataVolume storage
+    request. CDI puts filesystem overhead on the PVC, and the export is the smaller ``disk.img``.
 
     Args:
         vm: Source VM whose boot disk claim is still present.
 
     Returns:
-        RestoredDiskStorageClassProperties: Storage class, volume mode, access mode, and requested size.
+        RestoredDiskStorageClassProperties: Storage class, volume mode, access mode, PVC request,
+            and exported image size.
 
     Raises:
         CbtRestoreError: When the boot disk PVC has no storage class, volume mode, access mode, or storage
-            request, or the storage request cannot be read. A lookup error is chained when one was raised.
+            request, the storage request cannot be read, or a Filesystem image is larger than its PVC.
+            A lookup error is chained when one was raised.
     """
     pvc_name = vm.data_volume_template["metadata"]["name"]
     pvc = DataVolume(name=pvc_name, namespace=vm.namespace, client=vm.client).pvc
@@ -467,12 +475,33 @@ def read_source_vm_boot_disk_claim(vm: VirtualMachineForTests) -> RestoredDiskSt
         size_bytes = int(parse_quantity(quantity=size))
     except (TypeError, ValueError) as error:
         raise CbtRestoreError(f"Source VM boot disk PVC {vm.namespace}/{pvc_name} has size {size!r}") from error
+    export_size_bytes = size_bytes
+    if volume_mode != PersistentVolumeClaim.VolumeMode.BLOCK:
+        export_size_bytes = _filesystem_image_size_bytes(vm=vm)
+        if export_size_bytes > size_bytes:
+            raise CbtRestoreError(
+                f"Source VM {vm.name} filesystem image is {export_size_bytes} bytes, "
+                f"larger than its {size_bytes}-byte PVC request"
+            )
     return RestoredDiskStorageClassProperties(
         storage_class=storage_class,
         volume_mode=volume_mode,
         access_mode=access_modes[0],
         size_bytes=size_bytes,
+        export_size_bytes=export_size_bytes,
     )
+
+
+def _filesystem_image_size_bytes(vm: VirtualMachineForTests) -> int:
+    """Return the DataVolume storage request, which is the exported ``disk.img`` size."""
+    try:
+        size = vm.data_volume_template["spec"]["storage"]["resources"]["requests"]["storage"]
+    except KeyError as missing_field:
+        raise CbtRestoreError(f"Source VM {vm.name} boot disk template has no {missing_field}") from missing_field
+    try:
+        return int(parse_quantity(quantity=size))
+    except (TypeError, ValueError) as error:
+        raise CbtRestoreError(f"Source VM {vm.name} boot disk template has size {size!r}") from error
 
 
 def _target_file(volume_mode: str) -> str:
@@ -617,7 +646,8 @@ def write_restored_pull_volume(
 
     Args:
         pull_export: Certificate and endpoints captured at ExportReady.
-        boot_disk: Source boot disk. Its volume mode selects the target path and its size bounds the copy.
+        boot_disk: Source boot disk. Its volume mode selects the target path. Its export size bounds
+            the copy, and its PVC request sizes the target claim.
         target_pvc: Empty claim that receives the raw disk.
         token_secret_name: Secret holding the pull export token.
         namespace: Namespace for the restore pod and CA config map.
@@ -640,7 +670,10 @@ def write_restored_pull_volume(
         ca_config_map_name=ca_config_map_name,
         token_secret_name=token_secret_name,
     )
-    LOGGER.info(f"Restoring pull volume {pull_export.volume_name} for VM {pull_export.vm_name}")
+    LOGGER.info(
+        f"Restoring pull volume {pull_export.volume_name} for VM {pull_export.vm_name}; "
+        f"export size {boot_disk.export_size_bytes} bytes, PVC request {boot_disk.size_bytes} bytes"
+    )
     with ConfigMap(
         name=ca_config_map_name,
         namespace=namespace,
@@ -661,14 +694,14 @@ def write_restored_pull_volume(
             if boot_disk.volume_mode != PersistentVolumeClaim.VolumeMode.BLOCK:
                 _execute_on_restore_pod(
                     pod=restore_pod,
-                    command=["truncate", "-s", str(boot_disk.size_bytes), target_file],
+                    command=["truncate", "-s", str(boot_disk.export_size_bytes), target_file],
                     timeout=TIMEOUT_2MIN,
                     failure=f"Could not prepare restore target {target_file} for VM {pull_export.vm_name}",
                 )
             chunks = _pull_download_chunks(
                 pod=restore_pod,
                 pull_export=pull_export,
-                disk_size_bytes=boot_disk.size_bytes,
+                disk_size_bytes=boot_disk.export_size_bytes,
             )
             _write_pull_chunks(
                 pod=restore_pod,
@@ -1403,13 +1436,17 @@ def _pull_token_assignment() -> str:
 
 
 def _curl_export_command(endpoint: str, offset: int, length: int) -> str:
-    """Return a curl command that appends the mounted token without embedding it here."""
+    """Return a curl command that sends the mounted token as a request header.
+
+    The pod shell writes the token into curl's config on stdin. The value stays out of the URL
+    and out of curl's arguments.
+    """
     joiner = "&" if "?" in endpoint else "?"
-    base = f"{endpoint}{joiner}x-kubevirt-export-token="
-    query = f"&offset={offset}&length={length}"
+    url = f"{endpoint}{joiner}offset={offset}&length={length}"
     return (
+        'printf \'header = "x-kubevirt-export-token: %s"\\n\' "$token" | '
         f"curl -s -L --fail --show-error --cacert {quote(s=CBT_PULL_CA_CERT_PATH)} "
-        f'{quote(s=base)}"$token"{quote(s=query)}'
+        f"-K - {quote(s=url)}"
     )
 
 
