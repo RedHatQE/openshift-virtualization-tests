@@ -8,10 +8,12 @@ import ipaddress
 import logging
 import os
 import ssl
+from collections.abc import Generator
 from uuid import uuid4
 
 import pytest
 import shortuuid
+from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from ocp_resources.cdi import CDI
 from ocp_resources.config_map import ConfigMap
@@ -19,6 +21,7 @@ from ocp_resources.csi_driver import CSIDriver
 from ocp_resources.data_source import DataSource
 from ocp_resources.deployment import Deployment
 from ocp_resources.exceptions import ExecOnPodError
+from ocp_resources.namespace import Namespace
 from ocp_resources.route import Route
 from ocp_resources.secret import Secret
 from ocp_resources.virtual_machine_cluster_instancetype import (
@@ -192,6 +195,49 @@ def internal_http_service(cnv_tests_utilities_namespace, internal_http_deploymen
         name=internal_http_deployment.name, namespace=cnv_tests_utilities_namespace.name, client=admin_client
     ) as svc:
         yield svc
+
+
+@pytest.fixture(scope="session")
+def internal_http_route(
+    cnv_tests_utilities_namespace: Namespace,
+    internal_http_service: HttpService,
+    admin_client: DynamicClient,
+) -> Generator[Route]:
+    """Expose the internal HTTP server via an OpenShift Route so the test runner
+    (which runs outside the cluster) can download images from it for upload tests.
+
+    Args:
+        cnv_tests_utilities_namespace: Namespace where the internal HTTP server is deployed.
+        internal_http_service: Service exposing the internal HTTP server.
+        admin_client: Kubernetes dynamic client with cluster-admin privileges.
+
+    Yields:
+        Route: The created OpenShift Route. Deleted during teardown.
+    """
+    with Route(
+        name="internal-http",
+        namespace=cnv_tests_utilities_namespace.name,
+        client=admin_client,
+        kind_dict={
+            "apiVersion": "route.openshift.io/v1",
+            "kind": "Route",
+            "metadata": {
+                "name": "internal-http",
+                "namespace": cnv_tests_utilities_namespace.name,
+            },
+            "spec": {
+                "to": {
+                    "kind": "Service",
+                    "name": internal_http_service.name,
+                },
+                "port": {
+                    "targetPort": "http-no-auth",
+                },
+            },
+        },
+    ) as route:
+        route.wait()
+        yield route
 
 
 @pytest.fixture(scope="session")
