@@ -980,8 +980,10 @@ def pytest_exception_interact(node: Item | Collector, call: CallInfo[Any], repor
     # diagnostics are gathered before the session blocks waiting for a debugger connection. Skipped
     # when --pdb is active so the local terminal debugger takes precedence, and skipped
     # for BdbQuit so quitting a code breakpoint fails that test without opening another
-    # listener. A debugger quit ends the test session, matching pytest's native --pdb
-    # behavior. usepdb has a default because -p no:pdb removes the option.
+    # listener. A debugger quit ends the test session cleanly (matching pytest's native --pdb
+    # behavior), while a missing optional remote-pdb package exits non-zero to avoid both a pytest
+    # INTERNALERROR and a silent pass in --no-dev environments. usepdb has a default because
+    # -p no:pdb removes the option.
     if (
         remote_debugger_enabled()
         and not node.config.getoption("usepdb", default=False)
@@ -992,6 +994,8 @@ def pytest_exception_interact(node: Item | Collector, call: CallInfo[Any], repor
             remote_post_mortem(exception=call.excinfo.value)
         except bdb.BdbQuit:
             pytest.exit("Quitting remote debugger")
+        except ImportError as err:
+            pytest.exit(reason=str(err), returncode=1)
 
 
 @pytest.hookimpl(optionalhook=True)
