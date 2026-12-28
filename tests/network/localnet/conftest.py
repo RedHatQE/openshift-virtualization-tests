@@ -265,7 +265,7 @@ def cudn_localnet_ovs_bridge(
         yield cudn
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def vm_ovs_bridge_localnet_link_down(
     namespace_localnet_1: Namespace,
     ipv4_localnet_address_pool: Generator[IPv4Interface],
@@ -373,7 +373,7 @@ def vm_ovs_bridge_localnet_2(
         yield vm
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def ovs_bridge_localnet_running_vms_one_with_interface_down(
     vm_ovs_bridge_localnet_link_down: BaseVirtualMachine, vm_ovs_bridge_localnet_1: BaseVirtualMachine
 ) -> Generator[tuple[BaseVirtualMachine, BaseVirtualMachine]]:

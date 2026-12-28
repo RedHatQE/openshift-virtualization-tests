@@ -260,7 +260,7 @@ def running_vm_b(vm_b):
     )
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def restarted_vmi_a(vm_a):
     vm_a.stop(wait=True)
     vm_a.start(wait=True)
@@ -268,7 +268,7 @@ def restarted_vmi_a(vm_a):
     return vm_a
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def restarted_vmi_b(vm_b):
     vm_b.stop(wait=True)
     vm_b.start(wait=True)

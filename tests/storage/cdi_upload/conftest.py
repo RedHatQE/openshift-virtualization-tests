@@ -20,7 +20,7 @@ DEFAULT_DV_SIZE = Images.Cdi.DEFAULT_DV_SIZE
 LOCAL_PATH = f"/tmp/{Images.Cdi.QCOW2_IMG}"
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def upload_file_path(request, tmpdir):
     params = request.param if hasattr(request, "param") else {}
     remote_image_dir = params.get("remote_image_dir", Images.Cirros.DIR)

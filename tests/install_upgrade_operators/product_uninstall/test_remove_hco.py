@@ -175,7 +175,7 @@ def stopped_fedora_vm(hco_fedora_vm):
     hco_fedora_vm.start
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def removed_hco(admin_client, hco_namespace, hyperconverged_resource_scope_function):
     hyperconverged_resource_scope_function.delete(wait=True, timeout=TIMEOUT_10MIN)
     delete_cdi_configmap_and_secret(hco_namespace_name=hco_namespace.name, admin_client=admin_client)
@@ -190,7 +190,7 @@ def removed_hco(admin_client, hco_namespace, hyperconverged_resource_scope_funct
         )
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def recreated_hco(
     admin_client,
     hco_namespace,

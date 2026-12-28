@@ -501,7 +501,7 @@ class TestCollectManualTests:
         assert abs_result == "custom_suite/network/test_fallback.py", f"Unexpected absolute fallback: {abs_result!r}"
 
         monkeypatch.chdir(path=suite_dir)
-        rel_result = _repo_relative_path(test_file=Path("network/test_fallback.py"), tests_dir=Path("."))
+        rel_result = _repo_relative_path(test_file=Path("network/test_fallback.py"), tests_dir=Path())
         assert rel_result == "custom_suite/network/test_fallback.py", f"Unexpected relative fallback: {rel_result!r}"
 
     def test_repo_relative_path_fallback_for_external_symlink(self, tmp_path: Path) -> None:

@@ -237,7 +237,7 @@ def must_gather_vm_scope_class(
         yield vm
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def resource_type(admin_client, request):
     resource_type = request.param
     if not next(resource_type.get(client=admin_client), None):
@@ -245,7 +245,7 @@ def resource_type(admin_client, request):
     return resource_type
 
 
-@pytest.fixture(scope="function")
+@pytest.fixture()
 def config_map_by_name(admin_client, request):
     cm_name, cm_namespace = request.param
     return ConfigMap(name=cm_name, namespace=cm_namespace, client=admin_client)
@@ -254,8 +254,7 @@ def config_map_by_name(admin_client, request):
 @pytest.fixture(scope="class")
 def config_maps_file(hco_namespace, collected_cluster_must_gather):
     with open(
-        f"{collected_cluster_must_gather}/namespaces/{hco_namespace.name}/core/configmaps.yaml",
-        "r",
+        f"{collected_cluster_must_gather}/namespaces/{hco_namespace.name}/core/configmaps.yaml"
     ) as config_map_file:
         return yaml.safe_load(config_map_file)
 

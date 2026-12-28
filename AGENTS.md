@@ -213,7 +213,7 @@ When reviewing quarantine PRs, verify the **quarantine mechanism matches the fai
 4. **Ordering REQUIRED**: pytest native fixtures first, then session-scoped, then module/class/function scoped
 5. **Fixtures should return/yield the resource** - even setup fixtures should yield the created object so tests can inspect it if needed.
 6. **Fixture scope rules**:
-   - Use `scope="function"` (default) - for setup requiring test isolation
+   - Omit `scope` (defaults to function scope; Ruff `PT003` rejects explicit `scope="function"`) - for setup requiring test isolation
    - Use `scope="class"` - for setup shared across test class
    - Use `scope="module"` - for expensive setup in a test module
    - Use `scope="session"` - for setup that persists the entire test run (e.g., storage class, namespace)
