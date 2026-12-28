@@ -279,7 +279,7 @@ def vm_with_cpu_spec(namespace, unprivileged_client, is_s390x_cluster):
 
 
 @pytest.fixture()
-def vm_with_panic_device(namespace: Namespace, unprivileged_client: DynamicClient) -> Generator[VirtualMachineForTests]:
+def vm_with_panic_device(unprivileged_client: DynamicClient, namespace: Namespace) -> Generator[VirtualMachineForTests]:
     """Creates and starts a Linux virtual machine configured with an ISA panic device.
 
     Yields:
