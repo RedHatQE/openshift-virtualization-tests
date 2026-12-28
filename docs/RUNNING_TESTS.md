@@ -79,7 +79,7 @@ To skip specific storage checks, pass `--cluster-sanity-skip-storage-check`.
 To skip virt specific checks, pass `--skip-virt-sanity-check`.
 To skip tests which require access to internal images, pass `--skip-artifactory-check`.
 
-Note: when an image is not mirrored to the `cnv-qe-images` namespace (or the `ImageRegistry` capability is unavailable, or the mirror's manifest/metadata architectures do not include the requested architecture), image resolution falls back to a digest-pinned external Quay image via `oc image info`. On disconnected clusters, populate/mirror `cnv-qe-images` to avoid the external-registry dependency.
+Note: when an image is not mirrored to the `validation-os-images` namespace (or the `ImageRegistry` capability is unavailable, RBAC forbids the `ImageStreamTag` read, or the mirror's manifest/metadata architectures do not include the requested architecture), image resolution falls back to a digest-pinned external Quay image via `oc image info`. On disconnected clusters, populating/mirroring `validation-os-images` to avoid the external-registry dependency must also configure `system:image-puller` and `imagestreamtags` `get` RBAC in `validation-os-images` (see [Internal registry resolution](ARCHITECTURE_SUPPORT.md#internal-registry-resolution)).
 
 
 ### Custom global_config to override the matrix value

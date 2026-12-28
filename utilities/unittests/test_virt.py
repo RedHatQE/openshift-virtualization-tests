@@ -94,7 +94,9 @@ class TestDeschedulerExclusion:
 class TestFedoraVmBody:
     """Test cases for utilities.virt.fedora_vm_body."""
 
-    RESOLVED_IMAGE = "image-registry.openshift-image-registry.svc:5000/cnv-qe-images/qe-cnv-tests-fedora@sha256:abc123"
+    RESOLVED_IMAGE = (
+        "image-registry.openshift-image-registry.svc:5000/validation-os-images/qe-cnv-tests-fedora@sha256:abc123"
+    )
 
     @mark.parametrize(
         argnames=("cluster_type", "cpu_arch", "expected_source_image", "expect_arch_field"),

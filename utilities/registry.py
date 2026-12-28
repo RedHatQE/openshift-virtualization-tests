@@ -3,9 +3,8 @@ import logging
 import shlex
 from functools import cache
 from json import JSONDecodeError
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.exceptions import ForbiddenError, NotFoundError, ResourceNotFoundError
 from ocp_resources.imagestreamtag import ImageStreamTag
 from pyhelper_utils.shell import run_command
@@ -15,6 +14,9 @@ import utilities.infra
 from utilities.constants.architecture import LINUX_AMD_64
 from utilities.constants.namespaces import NamespacesNames
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_5SEC
+
+if TYPE_CHECKING:
+    from kubernetes.dynamic import DynamicClient
 
 LOGGER = logging.getLogger(__name__)
 
@@ -83,7 +85,7 @@ def get_internal_registry_image(
     image: str,
     client: DynamicClient,
     architecture: str | None = None,
-    namespace: str = NamespacesNames.CNV_QE_IMAGES,
+    namespace: str = NamespacesNames.VALIDATION_OS_IMAGES,
 ) -> str | None:
     """Look up a mirrored ImageStreamTag in the cluster internal registry.
 
@@ -123,7 +125,7 @@ def get_internal_registry_image(
             namespace=namespace,
             ensure_exists=True,
         ).instance
-    # Degrade gracefully when RBAC or ImageRegistry capability prevents reading cnv-qe-images.
+    # Degrade gracefully when RBAC or ImageRegistry capability prevents reading validation-os-images.
     except (NotFoundError, ResourceNotFoundError, NotImplementedError, ForbiddenError) as err:
         LOGGER.warning(
             f"Internal registry ImageStreamTag {namespace}/{name_and_tag} is unavailable ({err}); "
@@ -203,6 +205,6 @@ def resolve_container_image(image: str, architecture: str, client: DynamicClient
         pull_secret=pull_secret,
         architecture=architecture,
     )
-    if not (digest := image_info.get("digest")):
+    if not isinstance(image_info, dict) or not (digest := image_info.get("digest")):
         raise ValueError(f"Image info for {image_ref} is missing required 'digest' field")
     return f"{image_ref}@{digest}"

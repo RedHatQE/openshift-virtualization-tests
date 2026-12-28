@@ -1589,7 +1589,7 @@ def fedora_vm_body(name: str) -> dict[str, Any]:
     """
     image = getattr(ArchImages, py_config["cpu_arch"].upper()).Fedora.FEDORA_CONTAINER_IMAGE
     # fedora_vm_body has no client parameter, so cache_admin_client() is used for the
-    # cross-namespace cnv-qe-images ImageStreamTag lookup.
+    # cross-namespace validation-os-images ImageStreamTag lookup.
     # TODO: pass client explicitly to fedora_vm_body and remove cache_admin_client().
     resolved_image = utilities.registry.resolve_container_image(
         image=image,

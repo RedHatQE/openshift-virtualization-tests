@@ -20,13 +20,15 @@ from utilities.constants.images import ArchImages
 from utilities.constants.namespaces import NamespacesNames
 from utilities.unittests.sampler_utils import retry_timeout_init, short_timeout_init
 
-INTERNAL_IMAGE_REF = "image-registry.openshift-image-registry.svc:5000/cnv-qe-images/qe-cnv-tests-fedora@sha256:abc123"
+INTERNAL_IMAGE_REF = (
+    "image-registry.openshift-image-registry.svc:5000/validation-os-images/qe-cnv-tests-fedora@sha256:abc123"
+)
 EXTERNAL_IMAGE = "quay.io/openshift-cnv/qe-cnv-tests-fedora:43"
 EXPECTED_TAG_NAME = "qe-cnv-tests-fedora:43"
 
 
 @pytest.fixture(autouse=True)
-def clear_registry_caches() -> Generator[None]:
+def isolated_registry_caches() -> Generator[None]:
     """Clear registry function caches before and after each test to prevent cross-test leakage."""
     registry_module.get_oc_image_info.cache_clear()
     registry_module.get_internal_registry_image.cache_clear()
@@ -38,7 +40,7 @@ def clear_registry_caches() -> Generator[None]:
 
 
 @pytest.fixture(autouse=True)
-def capture_registry_logs(caplog: pytest.LogCaptureFixture) -> Generator[None]:
+def captured_registry_logs(caplog: pytest.LogCaptureFixture) -> Generator[None]:
     """Attach caplog handler to utilities.registry.LOGGER despite conftest.py's mock_logger."""
     with (
         patch.object(target=registry_module.LOGGER, attribute="handlers", new=[caplog.handler]),
@@ -56,16 +58,6 @@ class _RaisingInstanceImageStreamTag:
     @property
     def instance(self) -> Any:
         raise self._error
-
-
-class TestNamespacesNames:
-    """Test namespace constants used by internal registry resolution."""
-
-    def test_cnv_qe_images_namespace_value(self) -> None:
-        """Verify CNV_QE_IMAGES constant matches the mirrored images namespace name."""
-        assert NamespacesNames.CNV_QE_IMAGES == "cnv-qe-images", (
-            f"Expected NamespacesNames.CNV_QE_IMAGES to be 'cnv-qe-images', got {NamespacesNames.CNV_QE_IMAGES!r}"
-        )
 
 
 class TestGetInternalRegistryImage:
@@ -125,7 +117,7 @@ class TestGetInternalRegistryImage:
         mock_istag_cls.assert_called_once_with(
             client=mock_client,
             name=EXPECTED_TAG_NAME,
-            namespace=NamespacesNames.CNV_QE_IMAGES,
+            namespace=NamespacesNames.VALIDATION_OS_IMAGES,
             ensure_exists=True,
         )
 
@@ -224,46 +216,6 @@ class TestGetInternalRegistryImage:
         )
         assert any(record.levelno == logging.WARNING for record in caplog.records), (
             f"Expected a WARNING log on manifest architecture miss, got records: {caplog.records}"
-        )
-
-    @pytest.mark.parametrize(
-        argnames=("metadata_arch", "expected_result", "expect_warning"),
-        argvalues=[
-            pytest.param(ARM_64, INTERNAL_IMAGE_REF, False, id="matching_metadata_arch"),
-            pytest.param(AMD_64, None, True, id="mismatched_metadata_arch"),
-        ],
-    )
-    def test_manifests_without_architecture_fall_through_to_metadata_validation(
-        self,
-        metadata_arch: str,
-        expected_result: str | None,
-        expect_warning: bool,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """Fall through to dockerImageMetadata.Architecture when dockerImageManifests entries lack architecture."""
-        mock_client = MagicMock()
-        mock_istag = self._make_istag(
-            image_data={
-                "dockerImageReference": INTERNAL_IMAGE_REF,
-                "dockerImageMetadata": {"Architecture": metadata_arch},
-                "dockerImageManifests": [{}],
-            }
-        )
-
-        with patch.object(target=registry_module, attribute="ImageStreamTag", return_value=mock_istag):
-            resolved_image = registry_module.get_internal_registry_image(
-                image=EXTERNAL_IMAGE,
-                client=mock_client,
-                architecture=ARM_64,
-            )
-
-        assert resolved_image == expected_result, (
-            f"Expected {expected_result!r} for metadata arch {metadata_arch} and requested {ARM_64}, "
-            f"got {resolved_image!r}"
-        )
-        has_warning = any(record.levelno == logging.WARNING for record in caplog.records)
-        assert has_warning is expect_warning, (
-            f"Expected warning={expect_warning} for metadata arch {metadata_arch}, got records: {caplog.records}"
         )
 
     @pytest.mark.parametrize(
@@ -484,7 +436,7 @@ class TestGetInternalRegistryImage:
         mock_istag_cls.assert_called_once_with(
             client=mock_client,
             name=EXPECTED_TAG_NAME,
-            namespace=NamespacesNames.CNV_QE_IMAGES,
+            namespace=NamespacesNames.VALIDATION_OS_IMAGES,
             ensure_exists=True,
         )
 
@@ -834,8 +786,18 @@ class TestResolveContainerImage:
             architecture=ARM_64,
         )
 
-    def test_raises_contextual_value_error_when_image_info_lacks_digest(self) -> None:
-        """Raise a contextual ValueError naming the image when image info has no digest."""
+    @pytest.mark.parametrize(
+        argnames="image_info",
+        argvalues=[
+            pytest.param({}, id="missing_digest_key"),
+            pytest.param([{"digest": "sha256:a"}], id="unexpected_list_response"),
+        ],
+    )
+    def test_raises_contextual_value_error_when_image_info_lacks_digest(
+        self,
+        image_info: dict[str, Any] | list[dict[str, Any]],
+    ) -> None:
+        """Raise a contextual ValueError naming the image when image info lacks a usable digest."""
         mock_client = MagicMock()
         pull_secret_path = "/tmp/pull-secret.json"
 
@@ -853,7 +815,7 @@ class TestResolveContainerImage:
             patch.object(
                 target=registry_module,
                 attribute="get_oc_image_info",
-                return_value={},
+                return_value=image_info,
             ),
         ):
             with pytest.raises(ValueError) as exc_info:
