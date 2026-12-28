@@ -160,10 +160,12 @@ class TestSharedDiskOwnership:
                 - the first cluster member VM [Polarion: CNV-16873, CNV-16881]
                 - the first cluster member VM, after it live-migrated to another worker node
                   [Polarion: CNV-11984, CNV-15971, CNV-12040]
-                - the second cluster member VM, after the first was shut down
-                  [Polarion: CNV-16873, CNV-11984]
-                - the second cluster member VM, after the first was paused
-                  [Polarion: CNV-16881, CNV-15971]
+                - the second cluster member VM, after the first was shut down [Polarion: CNV-16873]
+                - the second cluster member VM, after the first live-migrated and was then shut down
+                  [Polarion: CNV-11984]
+                - the second cluster member VM, after the first was paused [Polarion: CNV-16881]
+                - the second cluster member VM, after the first live-migrated and was then paused
+                  [Polarion: CNV-15971]
                 - the second cluster member VM, after the first one's worker node failed
                   [Polarion: CNV-16877]
                 - the first cluster member VM, after the second one's worker node failed
@@ -229,9 +231,12 @@ class TestSharedDiskOwnership:
 
         Parametrize:
             - owner_down:
-                - shut down [Polarion: CNV-16873, CNV-11984, CNV-12040, CNV-15264]
-                - paused [Polarion: CNV-16881, CNV-15971]
-                - restarted [Polarion: CNV-12039]
+                - shut down [Polarion: CNV-16873]
+                - shut down, after it live-migrated to another worker node
+                  [Polarion: CNV-11984, CNV-12040, CNV-15264]
+                - paused [Polarion: CNV-16881]
+                - paused, after it live-migrated to another worker node [Polarion: CNV-15971]
+                - restarted, after it live-migrated to another worker node [Polarion: CNV-12039]
 
         Preconditions:
             - The Windows Server failover cluster, with the first cluster member VM owning the
@@ -259,8 +264,10 @@ class TestSharedDiskOwnership:
 
         Parametrize:
             - comes_back:
-                - started again after a shutdown [Polarion: CNV-16873, CNV-11984]
-                - unpaused [Polarion: CNV-16881, CNV-15971]
+                - started again after a shutdown [Polarion: CNV-16873]
+                - started again after it live-migrated and was then shut down [Polarion: CNV-11984]
+                - unpaused [Polarion: CNV-16881]
+                - unpaused after it live-migrated and was then paused [Polarion: CNV-15971]
 
         Preconditions:
             - The Windows Server failover cluster, with the shared disk failed over to the second
@@ -291,8 +298,10 @@ class TestSharedDiskOwnership:
 
         Parametrize:
             - comes_back:
-                - started again after a shutdown [Polarion: CNV-16873, CNV-11984]
-                - unpaused [Polarion: CNV-16881, CNV-15971]
+                - started again after a shutdown [Polarion: CNV-16873]
+                - started again after it live-migrated and was then shut down [Polarion: CNV-11984]
+                - unpaused [Polarion: CNV-16881]
+                - unpaused after it live-migrated and was then paused [Polarion: CNV-15971]
                 - its failed worker node is back [Polarion: CNV-16877]
 
         Preconditions:
@@ -669,6 +678,8 @@ class TestLiveMigration:
 
         Preconditions:
             - The Windows Server failover cluster
+            - The worker node hosting the first cluster member VM is not available for the second
+              one to be scheduled on
 
         Steps:
             1. Live-migrate the second cluster member VM to the worker node hosting the first
