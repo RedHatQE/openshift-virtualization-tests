@@ -5112,7 +5112,7 @@ class TestFetchOldFileSourceRevision:
 class TestCheckConftestPathwayEmptyCleanClassification:
     """An empty-and-clean classification must resolve the conftest pathway as safe."""
 
-    @pytest.fixture(scope="function")
+    @pytest.fixture()
     def pathway_builder(self, tmp_path: Path) -> Callable[[SymbolClassification], Pathway]:
         """Build a conftest pathway that opaquely imports a changed module.
 
