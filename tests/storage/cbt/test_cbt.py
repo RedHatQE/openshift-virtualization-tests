@@ -1,8 +1,9 @@
 """
 CBT (Changed Block Tracking) backup validation.
 
-The push-mode and pull-mode full backup tests check the boot volume and restored guest data.
-The other tests check that the backup completes or the export becomes ready.
+The push-mode full and incremental backup tests check the boot volume and restored guest data.
+The pull-mode full backup test does the same. The other tests check that the backup completes
+or the export becomes ready.
 
 STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -132,7 +133,11 @@ class TestFullBackup:
 )
 class TestIncrementalBackup:
     """
-    Incremental backup validation for push and pull modes (backup success only).
+    Incremental backup validation for push and pull modes.
+
+    Push mode checks that the incremental backup records the boot disk, restores the VM from the
+    full and incremental backups, and checks the original guest data and the incremental guest data.
+    Pull mode checks that the backup export becomes ready.
 
     Preconditions:
         - Running VM with CBT enabled
@@ -148,11 +153,13 @@ class TestIncrementalBackup:
     def test_incremental_backup_push_mode(
         self,
         completed_push_backup_chain,
+        restored_vm_from_push_chain,
     ):
         """
         Polarion: CNV-15998
 
-        Test that an incremental backup in push mode completes successfully.
+        Test that an incremental backup in push mode records the boot disk and the VM can be restored
+        from the full and incremental backups.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -164,9 +171,13 @@ class TestIncrementalBackup:
             1. Write new test data to VM
             2. Perform an incremental backup in push mode
             3. Wait for the backup to complete
+            4. Delete the original VM
+            5. Restore the VM disk from the full and incremental backups
+            6. Start the restored VM
 
         Expected:
-            - Incremental backup completes and includes the boot disk
+            - The incremental backup records the boot disk, and the restored VM boots with the original
+              test data and the data written before the incremental backup
         """
         incremental_backup = completed_push_backup_chain[-1]
         assert_backup_status_includes_volumes(
@@ -175,6 +186,7 @@ class TestIncrementalBackup:
             expected_volume_names=[DV_DISK],
             expected_backup_type=CBT_BACKUP_TYPE_INCREMENTAL,
         )
+        assert_restored_rhel_vm_data(vm=restored_vm_from_push_chain, incremental_indexes=[1])
 
     @pytest.mark.parametrize(
         "ready_pull_backup_chain",
@@ -223,7 +235,11 @@ class TestIncrementalBackup:
 )
 class TestMultipleIncrementalBackups:
     """
-    Multiple sequential incremental backups validation (backup success only).
+    Multiple sequential incremental backups validation.
+
+    Push mode checks that every backup records the boot disk, restores the VM from the full
+    backup and the incremental backups, and checks the original guest data and each incremental
+    guest file. Pull mode checks that every backup export becomes ready.
 
     Preconditions:
         - Running VM with CBT enabled
@@ -238,12 +254,13 @@ class TestMultipleIncrementalBackups:
     def test_multiple_incremental_backups_push_mode(
         self,
         completed_push_backup_chain,
+        restored_vm_from_push_chain,
     ):
         """
         Polarion: CNV-16002
 
-        Test that a full backup followed by multiple sequential incremental backups all complete
-        successfully in push mode.
+        Test that a full backup followed by multiple sequential incremental backups records the
+        boot disk and the VM can be restored from that chain.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -255,10 +272,14 @@ class TestMultipleIncrementalBackups:
             2. Write new test data to VM, perform an incremental backup in push mode, and wait
                until it completes
             3. Repeat step 2 two more times
+            4. Delete the original VM
+            5. Restore the VM disk from the full backup and the incremental backups
+            6. Start the restored VM
 
         Expected:
-            - Every backup in the chain completes and includes the boot disk, with the first
-              backup typed Full and every following backup typed Incremental
+            - Every backup records the boot disk, with the first typed Full and every following
+              backup typed Incremental, and the restored VM boots with the original test data and
+              the data written before each incremental backup
         """
         expected_chain_length = 1 + CBT_BACKUP_CHAIN_INCREMENTAL_COUNT
         assert len(completed_push_backup_chain) == expected_chain_length, (
@@ -273,6 +294,10 @@ class TestMultipleIncrementalBackups:
                 expected_volume_names=[DV_DISK],
                 expected_backup_type=expected_backup_type,
             )
+        assert_restored_rhel_vm_data(
+            vm=restored_vm_from_push_chain,
+            incremental_indexes=list(range(1, CBT_BACKUP_CHAIN_INCREMENTAL_COUNT + 1)),
+        )
 
     @pytest.mark.parametrize(
         "ready_pull_backup_chain",

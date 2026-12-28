@@ -27,6 +27,7 @@ from tests.storage.cbt.constants import (
     CBT_DATA_DISK_SIZE,
     CBT_DATA_DISK_TEST_DATA,
     CBT_ENABLED_LABEL,
+    CBT_INCREMENTAL_TEST_DATA_FILE,
     CBT_TEST_DATA,
     CBT_WINDOWS_BOOT_DISK_TEST_DATA_FILE,
     CBT_WINDOWS_INCREMENTAL_TEST_DATA_FILE,
@@ -361,6 +362,9 @@ def incremental_test_data(index: int) -> str:
 def incremental_test_data_file(index: int, vm: VirtualMachineForTests) -> str:
     """Guest file path written before the Nth (1-indexed) incremental backup in a backup chain.
 
+    Linux writes under ``/var/tmp`` so the file is on the boot disk and still present after
+    the restored VM boots.
+
     Args:
         index: 1-indexed backup number in the incremental backup chain.
         vm: Virtual machine instance used to choose the guest OS path.
@@ -370,7 +374,7 @@ def incremental_test_data_file(index: int, vm: VirtualMachineForTests) -> str:
     """
     if is_windows_cbt_vm(vm=vm):
         return CBT_WINDOWS_INCREMENTAL_TEST_DATA_FILE.format(index=index)
-    return f"/tmp/cbt-incremental-{index}-test-data.txt"
+    return CBT_INCREMENTAL_TEST_DATA_FILE.format(index=index)
 
 
 def cbt_backup_wait_timeout(vm: VirtualMachineForTests) -> int:

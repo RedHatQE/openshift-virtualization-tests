@@ -20,7 +20,7 @@ from tests.storage.cbt.restore import (
     deployed_restore_target_pvc,
     read_pull_backup_status,
     read_pull_full_backup_export,
-    read_push_full_backup_image,
+    read_push_backup_chain,
     read_source_vm_boot_disk_claim,
     require_vm_deleted,
     running_restored_vm,
@@ -351,15 +351,16 @@ def push_full_backup_image(
     completed_push_backup_chain: list[VirtualMachineBackup],
     push_backup_pvc: PersistentVolumeClaim,
 ) -> PushFullBackupImage:
-    """Full push backup image selected for restore.
+    """Push backup image selected for restore.
 
-    The source VM is already deleted. The image is read from the backup PVC.
+    The source VM is already deleted. A full backup uses the original push image reader.
+    An incremental chain keeps that full image and adds each newer qcow2.
 
     Returns:
-        PushFullBackupImage: VM name, volume, qcow2 path, and virtual size.
+        PushFullBackupImage: VM name, volume, full qcow2, and any incremental qcow2 paths.
     """
     LOGGER.info(f"Reading push backup image for deleted source VM {deleted_cbt_source_vm.name}")
-    return read_push_full_backup_image(
+    return read_push_backup_chain(
         backups=completed_push_backup_chain,
         backup_pvc_name=push_backup_pvc.name,
         namespace=namespace.name,
@@ -420,6 +421,7 @@ def restored_push_disk(
         target_pvc=restore_target_pvc,
         backup_pvc_name=push_backup_pvc.name,
         qcow2_file=push_full_backup_image.qcow2_file,
+        incremental_qcow2_files=push_full_backup_image.incremental_qcow2_files,
         namespace=namespace.name,
         client=unprivileged_client,
     )
@@ -433,7 +435,7 @@ def restored_vm_from_push_chain(
     push_full_backup_image: PushFullBackupImage,
     restored_push_disk: PersistentVolumeClaim,
 ) -> Generator[VirtualMachineForTests]:
-    """Running VM restored from the completed push-mode full backup.
+    """Running VM restored from the completed push-mode backup chain.
 
     Push restore assumes a RHEL source VM matching the Linux path of ``cbt_enabled_vm``:
     ``U1_SMALL``, the RHEL 9 preference, and the RHEL OS flavor.
