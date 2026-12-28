@@ -231,50 +231,54 @@ def read_push_backup_chain(
     namespace: str,
     client: DynamicClient,
 ) -> PushFullBackupImage:
-    """Select a push chain by reading the full image with the original push restore.
+    """Select a push chain. A single backup uses the original full-image reader.
 
-    A chain of one backup is that full image. A longer chain keeps the same full image and
-    records each incremental qcow2 so the original convert can run after those files are rebased.
+    A longer chain is listed in one inspect pod. Incremental files are later rebased onto the
+    full qcow2 so the original convert can run.
 
     Args:
         backups: Completed push backups, full backup first.
         backup_pvc_name: PVC that holds the qcow2 files.
         namespace: Namespace of the backup and its tracker.
-        client: Client used to read the backup tracker and start the inspect pods.
+        client: Client used to read the backup tracker and start the inspect pod.
 
     Returns:
-        PushFullBackupImage: Full image from the original reader, plus any incremental qcow2 paths.
+        PushFullBackupImage: Full image, plus any incremental qcow2 paths.
 
     Side effects:
-        Starts the original inspect pod, and a second pod when the chain has an incremental backup.
+        Starts one inspect pod that mounts the backup PVC, then deletes that pod.
 
     Raises:
         CbtRestoreError: When the chain is empty, the full image cannot be read, an incremental backup
-            is not the same volume, or an incremental qcow2 cannot be selected. The original error is chained.
+            is not the same volume, or a qcow2 cannot be selected. The original error is chained.
     """
     if not backups:
         raise CbtRestoreError("Push restore expects at least one backup")
-    full_image = read_push_full_backup_image(
-        backups=[backups[0]],
+    if len(backups) == 1:
+        return read_push_full_backup_image(
+            backups=backups,
+            backup_pvc_name=backup_pvc_name,
+            namespace=namespace,
+            client=client,
+        )
+    vm_name = _backed_up_vm_name(backup=backups[0], namespace=namespace, client=client)
+    volume_name = _full_backup_volume_name(backup=backups[0])
+    for backup in backups[1:]:
+        _require_same_incremental_volume(backup=backup, volume_name=volume_name)
+    qcow2_file, incremental_qcow2_files, virtual_size_bytes = _inspect_push_backup_chain(
+        vm_name=vm_name,
+        volume_name=volume_name,
+        backups=backups,
         backup_pvc_name=backup_pvc_name,
         namespace=namespace,
         client=client,
     )
-    if len(backups) == 1:
-        return full_image
     return PushFullBackupImage(
-        vm_name=full_image.vm_name,
-        volume_name=full_image.volume_name,
-        qcow2_file=full_image.qcow2_file,
-        virtual_size_bytes=full_image.virtual_size_bytes,
-        incremental_qcow2_files=_incremental_qcow2_files(
-            vm_name=full_image.vm_name,
-            volume_name=full_image.volume_name,
-            backups=backups[1:],
-            backup_pvc_name=backup_pvc_name,
-            namespace=namespace,
-            client=client,
-        ),
+        vm_name=vm_name,
+        volume_name=volume_name,
+        qcow2_file=qcow2_file,
+        virtual_size_bytes=virtual_size_bytes,
+        incremental_qcow2_files=incremental_qcow2_files,
     )
 
 
@@ -603,6 +607,49 @@ def _inspect_backup_qcow2(
         )
 
 
+def _inspect_push_backup_chain(
+    vm_name: str,
+    volume_name: str,
+    backups: list[VirtualMachineBackup],
+    backup_pvc_name: str,
+    namespace: str,
+    client: DynamicClient,
+) -> tuple[str, tuple[str, ...], int]:
+    """Return the full qcow2, the incremental qcow2 paths, and the full image virtual size.
+
+    Raises:
+        CbtRestoreError: When a backup has no checkpoint name, or a qcow2 cannot be selected.
+            The original lookup error is chained.
+    """
+    backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
+    LOGGER.info(f"Reading backup qcow2 chain for volume {volume_name} of VM {vm_name}")
+    with _restore_pod(
+        pod_name=f"cbt-info-{vm_name}",
+        namespace=namespace,
+        client=client,
+        volume_mounts=backup_mounts,
+        volume_devices=[],
+        volumes=backup_volumes,
+    ) as inspect_pod:
+        listed_qcow2_files = _list_qcow2_files(pod=inspect_pod)
+        selected_qcow2_files = tuple(
+            _select_volume_qcow2(
+                qcow2_files=listed_qcow2_files,
+                vm_name=vm_name,
+                backup_name=backup.name,
+                checkpoint_name=_checkpoint_name(backup=backup),
+                volume_name=volume_name,
+            )
+            for backup in backups
+        )
+        virtual_size_bytes = _qcow2_virtual_size_bytes(
+            pod=inspect_pod,
+            qcow2_file=selected_qcow2_files[0],
+            backup_pvc_name=backup_pvc_name,
+        )
+    return selected_qcow2_files[0], selected_qcow2_files[1:], virtual_size_bytes
+
+
 def write_restored_push_volume(
     vm_name: str,
     volume_name: str,
@@ -617,9 +664,9 @@ def write_restored_push_volume(
     """Write the push qcow2 onto the target PVC with the original convert and compare.
 
     A full backup converts ``qcow2_file`` directly. Incremental files have no backing file, so
-    they are copied and rebased onto that full image first. The same convert and compare then
-    write the resulting image. The restore pod consumes the target PVC, so the Bound wait runs
-    after that pod exists. A WaitForFirstConsumer storage class does not bind until then.
+    each one is copied and rebased onto the previous image. The full qcow2 stays on the backup
+    mount. The restore pod consumes the target PVC, so the Bound wait runs after that pod exists.
+    A WaitForFirstConsumer storage class does not bind until then.
 
     Args:
         vm_name: VM name recorded by the backup.
@@ -661,7 +708,8 @@ def write_restored_push_volume(
         if incremental_qcow2_files:
             source_qcow2 = _rebase_push_qcow2_chain(
                 pod=restore_pod,
-                qcow2_files=(qcow2_file, *incremental_qcow2_files),
+                qcow2_file=qcow2_file,
+                incremental_qcow2_files=incremental_qcow2_files,
             )
         LOGGER.info(f"Converting {source_qcow2} onto {target_file}")
         _execute_on_restore_pod(
@@ -685,11 +733,16 @@ def write_restored_push_volume(
         )
 
 
-def _rebase_push_qcow2_chain(pod: Pod, qcow2_files: tuple[str, ...]) -> str:
-    """Copy a qcow2 chain onto writable storage and point each image at the previous one.
+def _rebase_push_qcow2_chain(
+    pod: Pod,
+    qcow2_file: str,
+    incremental_qcow2_files: tuple[str, ...],
+) -> str:
+    """Copy each incremental qcow2 and point it at the previous image.
 
-    The backup mount is read-only. ``qemu-img rebase -u`` sets the backing path without
-    rewriting the image. The original push convert then reads the newest image.
+    The backup mount is read-only, so only the incremental files are copied. The full qcow2
+    stays on that mount. ``qemu-img rebase -u`` sets the backing path without rewriting the
+    image. The original push convert then reads the newest image.
 
     Returns:
         str: Path of the newest rebased image.
@@ -697,18 +750,15 @@ def _rebase_push_qcow2_chain(pod: Pod, qcow2_files: tuple[str, ...]) -> str:
     Raises:
         CbtRestoreError: When a copy or rebase fails. The original command error is chained.
     """
-    work_files: list[str] = []
-    for file_index, qcow2_file in enumerate(qcow2_files):
-        work_file = f"{CBT_RESTORE_WORK_MOUNT_PATH}/{file_index}-{Path(qcow2_file).name}"
+    base_image = qcow2_file
+    for file_index, incremental_qcow2_file in enumerate(incremental_qcow2_files):
+        work_file = f"{CBT_RESTORE_WORK_MOUNT_PATH}/{file_index}-{Path(incremental_qcow2_file).name}"
         _execute_on_restore_pod(
             pod=pod,
-            command=["cp", "--sparse=always", qcow2_file, work_file],
+            command=["cp", "--sparse=always", incremental_qcow2_file, work_file],
             timeout=TIMEOUT_30MIN,
-            failure=f"Could not copy {qcow2_file} to {work_file}",
+            failure=f"Could not copy {incremental_qcow2_file} to {work_file}",
         )
-        work_files.append(work_file)
-    base_image = work_files[0]
-    for work_file in work_files[1:]:
         LOGGER.info(f"Rebasing {work_file} onto {base_image}")
         _execute_on_restore_pod(
             pod=pod,
@@ -718,44 +768,6 @@ def _rebase_push_qcow2_chain(pod: Pod, qcow2_files: tuple[str, ...]) -> str:
         )
         base_image = work_file
     return base_image
-
-
-def _incremental_qcow2_files(
-    vm_name: str,
-    volume_name: str,
-    backups: list[VirtualMachineBackup],
-    backup_pvc_name: str,
-    namespace: str,
-    client: DynamicClient,
-) -> tuple[str, ...]:
-    """Return one incremental qcow2 path per backup, oldest first.
-
-    Raises:
-        CbtRestoreError: When a backup is not that incremental volume, or its qcow2 cannot be selected.
-            The original lookup error is chained.
-    """
-    for backup in backups:
-        _require_same_incremental_volume(backup=backup, volume_name=volume_name)
-    backup_mounts, backup_volumes = _backup_pod_volumes(backup_pvc_name=backup_pvc_name)
-    with _restore_pod(
-        pod_name=f"cbt-incr-{vm_name}",
-        namespace=namespace,
-        client=client,
-        volume_mounts=backup_mounts,
-        volume_devices=[],
-        volumes=backup_volumes,
-    ) as inspect_pod:
-        listed_qcow2_files = _list_qcow2_files(pod=inspect_pod)
-        return tuple(
-            _select_volume_qcow2(
-                qcow2_files=listed_qcow2_files,
-                vm_name=vm_name,
-                backup_name=backup.name,
-                checkpoint_name=_checkpoint_name(backup=backup),
-                volume_name=volume_name,
-            )
-            for backup in backups
-        )
 
 
 def _require_same_incremental_volume(backup: VirtualMachineBackup, volume_name: str) -> None:

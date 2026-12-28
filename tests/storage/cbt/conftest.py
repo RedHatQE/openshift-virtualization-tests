@@ -258,9 +258,12 @@ def completed_push_backup_chain(
     request.param (dict):
         incremental_count: Number of incremental backups to perform after the full backup.
             Use 0 for a full-backup-only chain.
+        live_migrate: When True, live-migrate the VM after the full backup and before the
+            incremental backups. Omit it for a chain with no migration.
 
     Side effects:
-        Writes new test data to the VM before each incremental backup.
+        Writes new test data to the VM before each incremental backup. Live-migrates the VM
+        when ``live_migrate`` is True.
 
     Returns:
         list[VirtualMachineBackup]: Every backup in the chain, in order (full backup first,
@@ -282,6 +285,11 @@ def completed_push_backup_chain(
         )
         wait_for_push_backup_complete(backup=full_backup, wait_timeout=backup_wait_timeout)
         backups.append(full_backup)
+        if request.param.get("live_migrate"):
+            live_migrate_cbt_vm(
+                vm=vm_with_cbt_label,
+                client=request.getfixturevalue(argname="admin_client"),
+            )
         for incremental_index in range(1, incremental_count + 1):
             write_cbt_guest_file(
                 vm=vm_with_cbt_label,
@@ -304,31 +312,16 @@ def completed_push_backup_chain(
 
 
 @pytest.fixture()
-def push_backups_for_restore(request: pytest.FixtureRequest) -> list[VirtualMachineBackup]:
-    """Push backups read by the restore fixtures.
-
-    The default chain is ``completed_push_backup_chain``. Parametrize this fixture with another
-    fixture name when the backups come from a different setup, such as a chain taken after live
-    migration.
-
-    Returns:
-        list[VirtualMachineBackup]: Full backup first, then each incremental backup.
-    """
-    source_fixture = getattr(request, "param", "completed_push_backup_chain")
-    return request.getfixturevalue(argname=source_fixture)
-
-
-@pytest.fixture()
 def source_vm_boot_disk_claim(
     vm_with_cbt_label: VirtualMachineForTests,
-    push_backups_for_restore: list[VirtualMachineBackup],
+    completed_push_backup_chain: list[VirtualMachineBackup],
 ) -> RestoredDiskStorageClassProperties:
     """Storage class, volume mode, and access mode of the source VM boot disk.
 
     Read while the source VM still exists. The restored disk uses these values.
     """
     LOGGER.info(
-        f"Reading boot disk claim for VM {vm_with_cbt_label.name} after backup {push_backups_for_restore[0].name}"
+        f"Reading boot disk claim for VM {vm_with_cbt_label.name} after backup {completed_push_backup_chain[0].name}"
     )
     return read_source_vm_boot_disk_claim(vm=vm_with_cbt_label)
 
@@ -336,7 +329,7 @@ def source_vm_boot_disk_claim(
 @pytest.fixture()
 def deleted_cbt_source_vm(
     vm_with_cbt_label: VirtualMachineForTests,
-    push_backups_for_restore: list[VirtualMachineBackup],
+    completed_push_backup_chain: list[VirtualMachineBackup],
     source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
 ) -> Generator[VirtualMachineForTests]:
     """Source VM removed after the push backup, so the restored VM can reuse its name.
@@ -350,7 +343,7 @@ def deleted_cbt_source_vm(
         CbtRestoreError: When the source VM or its instance is still present after deletion.
     """
     LOGGER.info(
-        f"Deleting source VM {vm_with_cbt_label.name} after push backup {push_backups_for_restore[0].name}; "
+        f"Deleting source VM {vm_with_cbt_label.name} after push backup {completed_push_backup_chain[0].name}; "
         f"boot disk volume mode is {source_vm_boot_disk_claim.volume_mode}"
     )
     vm_with_cbt_label.clean_up(wait=True)
@@ -363,7 +356,7 @@ def push_full_backup_image(
     unprivileged_client: DynamicClient,
     namespace: Namespace,
     deleted_cbt_source_vm: VirtualMachineForTests,
-    push_backups_for_restore: list[VirtualMachineBackup],
+    completed_push_backup_chain: list[VirtualMachineBackup],
     push_backup_pvc: PersistentVolumeClaim,
 ) -> PushFullBackupImage:
     """Push backup image selected for restore.
@@ -376,7 +369,7 @@ def push_full_backup_image(
     """
     LOGGER.info(f"Reading push backup image for deleted source VM {deleted_cbt_source_vm.name}")
     return read_push_backup_chain(
-        backups=push_backups_for_restore,
+        backups=completed_push_backup_chain,
         backup_pvc_name=push_backup_pvc.name,
         namespace=namespace.name,
         client=unprivileged_client,
@@ -768,54 +761,6 @@ def ready_pull_backup_chain(
             namespace=namespace.name,
             client=unprivileged_client,
         )
-
-
-@pytest.fixture()
-def completed_push_backup_after_live_migration(
-    unprivileged_client,
-    namespace,
-    vm_with_cbt_label,
-    push_backup_pvc,
-    backup_tracker_source,
-    unique_suffix,
-    admin_client,
-):
-    """Full push-mode backup, live-migrate the VM, then one incremental push-mode backup.
-
-    Returns:
-        list[VirtualMachineBackup]: The full backup followed by the post-migration incremental backup.
-    """
-    backup_wait_timeout = cbt_backup_wait_timeout(vm=vm_with_cbt_label)
-    with ExitStack() as stack:
-        full_backup = stack.enter_context(
-            cm=cbt_push_backup(
-                name=f"full-push-{unique_suffix}",
-                namespace=namespace.name,
-                client=unprivileged_client,
-                pvc_name=push_backup_pvc.name,
-                source=backup_tracker_source,
-                force_full_backup=True,
-            )
-        )
-        wait_for_push_backup_complete(backup=full_backup, wait_timeout=backup_wait_timeout)
-        live_migrate_cbt_vm(vm=vm_with_cbt_label, client=admin_client)
-        write_cbt_guest_file(
-            vm=vm_with_cbt_label,
-            filename=incremental_test_data_file(index=1, vm=vm_with_cbt_label),
-            content=incremental_test_data(index=1),
-        )
-        incremental_backup = stack.enter_context(
-            cm=cbt_push_backup(
-                name=f"incr1-push-{unique_suffix}",
-                namespace=namespace.name,
-                client=unprivileged_client,
-                pvc_name=push_backup_pvc.name,
-                source=backup_tracker_source,
-                force_full_backup=False,
-            )
-        )
-        wait_for_push_backup_complete(backup=incremental_backup, wait_timeout=backup_wait_timeout)
-        yield [full_backup, incremental_backup]
 
 
 @pytest.fixture()

@@ -1,7 +1,8 @@
 """
 CBT (Changed Block Tracking) backup validation.
 
-The push-mode full and incremental backup tests check the boot volume and restored guest data.
+The push-mode full backup, the single incremental backup, the multiple incremental backups,
+and the incremental backup after live migration check the boot volume and restored guest data.
 The pull-mode full backup test does the same. The other tests check that the backup completes
 or the export becomes ready.
 
@@ -469,15 +470,14 @@ class TestBackupAfterLiveMigration:
         - Full backup completed before migration
     """
 
-    # Restore reads push_backups_for_restore. This chain is the one taken around live migration.
     @pytest.mark.parametrize(
-        "push_backups_for_restore",
-        ["completed_push_backup_after_live_migration"],
+        "completed_push_backup_chain",
+        [{"incremental_count": 1, "live_migrate": True}],
         indirect=True,
     )
     def test_incremental_backup_after_live_migration_push_mode(
         self,
-        completed_push_backup_after_live_migration,
+        completed_push_backup_chain,
         restored_vm_from_push_chain,
     ):
         """
@@ -508,7 +508,7 @@ class TestBackupAfterLiveMigration:
             - The incremental backup records the boot disk, and the restored VM boots with the original
               test data and the data written after migration
         """
-        incremental_backup = completed_push_backup_after_live_migration[-1]
+        incremental_backup = completed_push_backup_chain[-1]
         assert_backup_status_includes_volumes(
             backup_name=incremental_backup.name,
             backup_status=incremental_backup.instance.to_dict()["status"],
