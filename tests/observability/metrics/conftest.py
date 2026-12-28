@@ -93,7 +93,7 @@ from utilities.virt import (
     get_data_volume_template_dict_with_default_storage_class,
     get_or_create_golden_image_data_source,
     running_vm,
-    windows_vm_from_golden_image,
+    vm_instance_from_template,
 )
 from utilities.vnc_utils import VNCConnection
 
@@ -330,20 +330,25 @@ def windows_vm_with_panic_devices(
     Yields:
         VirtualMachineForTests: the running virtual machine.
     """
-    yield from windows_vm_from_golden_image(
+    with vm_instance_from_template(
+        request={
+            "vm_name": request.param["vm_name"],
+            "template_labels": py_config["latest_windows_os_dict"]["template_labels"],
+            "vm_dict": {
+                "spec": {
+                    "template": {"spec": {"domain": {"devices": {"panicDevices": request.param["panic_devices"]}}}}
+                }
+            },
+            "ssh": False,
+            "guest_agent": False,
+        },
         unprivileged_client=unprivileged_client,
         namespace=namespace,
         data_volume_template=get_data_volume_template_dict_with_default_storage_class(
             data_source=windows_golden_image_data_source
         ),
-        vm_name=request.param["vm_name"],
-        template_labels=py_config["latest_windows_os_dict"]["template_labels"],
-        vm_dict={
-            "spec": {"template": {"spec": {"domain": {"devices": {"panicDevices": request.param["panic_devices"]}}}}}
-        },
-        ssh=False,
-        guest_agent=False,
-    )
+    ) as vm:
+        yield vm
 
 
 @pytest.fixture(scope="class")
