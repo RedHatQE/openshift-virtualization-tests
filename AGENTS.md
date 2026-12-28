@@ -341,6 +341,7 @@ This is a test suite - internal APIs have NO backward compatibility requirements
 
 ### PR Discipline
 
+- **Test execution plans** — when responding to a test execution plan request from `openshift-virtualization-qe-bot-3` for changes that affect session or collection code or runtime behavior mocked by unit tests, include concrete real-cluster pytest commands for the error or fix path and the happy path. Prefer lightweight tests or collection-only checks where suitable.
 - **Keep PRs focused** — each PR addresses ONE topic. Out-of-scope improvements go in a separate PR. Lint cleanup PRs (e.g. pre-commit hook bumps) should NOT be asked to fix pre-existing code patterns outside the diff; address those in dedicated follow-up PRs.
 - **PR title must reflect the actual change** — not a side effect. If the title says "skip artifactory" but the change is "switch to DataSource", fix the title.
 - **PR description must include motivation** — explain WHY the change is needed, not just what changed.
