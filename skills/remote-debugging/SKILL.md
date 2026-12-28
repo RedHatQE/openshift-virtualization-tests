@@ -19,7 +19,11 @@ hit, or a test failed with post-mortem debugging enabled).
 1. **Place the breakpoint**: add `remote_breakpoint()` (from `utilities/debug.py`) at the line
    of interest in test/utility/conftest code. It is temporary, uncommitted code — remove it
    when the debugging session is done.
-2. **Tell the user to run**: `CNV_REMOTE_PDB=1 uv run pytest <args> -s -n 0`.
+2. **Tell the user to run**: `CNV_REMOTE_PDB=1 uv run pytest <args> -s` (add `-n 0` only when
+   `pytest-xdist` is installed in that invocation, e.g. with `--extra utilities-test`,
+   `--all-extras`, or `--no-sync` when the environment was already synced with extras — omit
+   it in `--no-dev` containers and plain `uv run`
+   environments; see the pod/container note below).
 3. **Watch for the hit**: poll the run's output for the line
    `RemotePdb session open at <host>:<port>, waiting for connection ...` — it means the
    breakpoint was reached and the process is blocked. Its host and port are the attach
@@ -34,7 +38,7 @@ blocks after must-gather collection — go straight to watching for the session-
 ## How the debugger works
 
 - Enabled per run with `CNV_REMOTE_PDB=1` (plus `-s` so the listening message is not captured,
-  `-n 0` for a single worker). Without the env var everything is a no-op.
+  `-n 0` for a single worker when pytest-xdist is installed). Without the env var everything is a no-op.
 - Listener binds `127.0.0.1:4444` by default. Overrides: `REMOTE_PDB_PORT`; `REMOTE_PDB_HOST`
   must resolve to loopback (non-loopback is rejected). With pytest-xdist, worker `gwN` listens on
   `base + N` (gw1 → 4445).
@@ -85,8 +89,21 @@ CLIENT_PID=$!
 echo "bt" > "$FIFO"; sleep 1.5; cat "$OUT"
 ```
 
-For pod runs, forward the port first — pass the pod's namespace, or `oc port-forward`
-searches only your current namespace and will not find the pod:
+For pod/container runs built with `--no-dev`:
+
+- `remote-pdb` is in the `dev` dependency group and is omitted from `--no-dev` container images.
+  Verify it is installed (`uv pip show remote-pdb`) and install it with `uv pip install remote-pdb`
+  before setting `CNV_REMOTE_PDB=1` — avoid `uv sync` in containers because it can overwrite
+  Git-commit dependency overrides installed at image build time (use `uv sync` or
+  `uv sync --all-extras --all-groups` in local checkouts instead). Without `remote-pdb`, the remote debugging
+  helpers raise `ImportError`.
+- Omit `-n 0` from the pytest command: `pytest-xdist` is an optional extra (`utilities-test`),
+  not part of `dev`, and is absent from `--no-dev` container images (and plain `uv sync` environments
+  without extras) — passing `-n 0` fails with an unrecognized-argument error, and pytest already runs
+  single-process without xdist. Keep `-n 0` only when `pytest-xdist` is installed.
+
+Once `remote-pdb` is installed, forward the port first — pass the pod's namespace, or
+`oc port-forward` searches only your current namespace and will not find the pod:
 
 ```bash
 oc port-forward -n "$pod_namespace" "pod/$pod_name" "$port:$port" &
@@ -144,3 +161,8 @@ matching process, not just this client. Remove the private client directory (`rm
 - An abrupt disconnect behaves like `q` (EOF → pdb `set_quit`), it does not hang the run.
 - If nothing connects, confirm the run actually has `CNV_REMOTE_PDB=1` — both helpers are
   silent no-ops without it, and the run finishes normally.
+- `remote-pdb` is in the `dev` dependency group (omitted from `--no-dev` container images).
+  If a run fails or exits with an `ImportError` mentioning `remote-pdb` and the `dev` group,
+  check `uv pip show remote-pdb` and install it with `uv pip install remote-pdb` in containers
+  (avoid `uv sync` in containers, which can overwrite build-time Git-commit dependency overrides)
+  or `uv sync` / `uv sync --all-extras --all-groups` in local checkouts before retrying with `CNV_REMOTE_PDB=1`.
