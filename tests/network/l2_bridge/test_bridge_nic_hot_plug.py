@@ -173,7 +173,7 @@ def hot_plugged_interface_name_on_vm_created_with_secondary_interface(
     return hot_plugged_interface_name
 
 
-@pytest.fixture()
+@pytest.fixture(scope="class")
 def hot_plugged_second_interface_with_address(
     index_number,
     running_vm_with_secondary_and_hot_plugged_interfaces,
