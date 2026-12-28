@@ -304,16 +304,31 @@ def completed_push_backup_chain(
 
 
 @pytest.fixture()
+def push_backups_for_restore(request: pytest.FixtureRequest) -> list[VirtualMachineBackup]:
+    """Push backups read by the restore fixtures.
+
+    The default chain is ``completed_push_backup_chain``. Parametrize this fixture with another
+    fixture name when the backups come from a different setup, such as a chain taken after live
+    migration.
+
+    Returns:
+        list[VirtualMachineBackup]: Full backup first, then each incremental backup.
+    """
+    source_fixture = getattr(request, "param", "completed_push_backup_chain")
+    return request.getfixturevalue(argname=source_fixture)
+
+
+@pytest.fixture()
 def source_vm_boot_disk_claim(
     vm_with_cbt_label: VirtualMachineForTests,
-    completed_push_backup_chain: list[VirtualMachineBackup],
+    push_backups_for_restore: list[VirtualMachineBackup],
 ) -> RestoredDiskStorageClassProperties:
     """Storage class, volume mode, and access mode of the source VM boot disk.
 
     Read while the source VM still exists. The restored disk uses these values.
     """
     LOGGER.info(
-        f"Reading boot disk claim for VM {vm_with_cbt_label.name} after backup {completed_push_backup_chain[0].name}"
+        f"Reading boot disk claim for VM {vm_with_cbt_label.name} after backup {push_backups_for_restore[0].name}"
     )
     return read_source_vm_boot_disk_claim(vm=vm_with_cbt_label)
 
@@ -321,7 +336,7 @@ def source_vm_boot_disk_claim(
 @pytest.fixture()
 def deleted_cbt_source_vm(
     vm_with_cbt_label: VirtualMachineForTests,
-    completed_push_backup_chain: list[VirtualMachineBackup],
+    push_backups_for_restore: list[VirtualMachineBackup],
     source_vm_boot_disk_claim: RestoredDiskStorageClassProperties,
 ) -> Generator[VirtualMachineForTests]:
     """Source VM removed after the push backup, so the restored VM can reuse its name.
@@ -335,7 +350,7 @@ def deleted_cbt_source_vm(
         CbtRestoreError: When the source VM or its instance is still present after deletion.
     """
     LOGGER.info(
-        f"Deleting source VM {vm_with_cbt_label.name} after push backup {completed_push_backup_chain[0].name}; "
+        f"Deleting source VM {vm_with_cbt_label.name} after push backup {push_backups_for_restore[0].name}; "
         f"boot disk volume mode is {source_vm_boot_disk_claim.volume_mode}"
     )
     vm_with_cbt_label.clean_up(wait=True)
@@ -348,7 +363,7 @@ def push_full_backup_image(
     unprivileged_client: DynamicClient,
     namespace: Namespace,
     deleted_cbt_source_vm: VirtualMachineForTests,
-    completed_push_backup_chain: list[VirtualMachineBackup],
+    push_backups_for_restore: list[VirtualMachineBackup],
     push_backup_pvc: PersistentVolumeClaim,
 ) -> PushFullBackupImage:
     """Push backup image selected for restore.
@@ -361,7 +376,7 @@ def push_full_backup_image(
     """
     LOGGER.info(f"Reading push backup image for deleted source VM {deleted_cbt_source_vm.name}")
     return read_push_backup_chain(
-        backups=completed_push_backup_chain,
+        backups=push_backups_for_restore,
         backup_pvc_name=push_backup_pvc.name,
         namespace=namespace.name,
         client=unprivileged_client,

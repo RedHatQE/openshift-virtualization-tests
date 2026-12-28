@@ -455,7 +455,11 @@ class TestMultipleDiskBackup:
 )
 class TestBackupAfterLiveMigration:
     """
-    Incremental backup after VM live migration (backup success only).
+    Incremental backup after VM live migration.
+
+    Push mode checks that the post-migration incremental backup records the boot disk, restores
+    the VM from the full and incremental backups, and checks the original guest data and the data
+    written after migration. Pull mode checks that the backup export becomes ready.
 
     Preconditions:
         - Running VM with CBT enabled
@@ -465,14 +469,22 @@ class TestBackupAfterLiveMigration:
         - Full backup completed before migration
     """
 
+    # Restore reads push_backups_for_restore. This chain is the one taken around live migration.
+    @pytest.mark.parametrize(
+        "push_backups_for_restore",
+        ["completed_push_backup_after_live_migration"],
+        indirect=True,
+    )
     def test_incremental_backup_after_live_migration_push_mode(
         self,
         completed_push_backup_after_live_migration,
+        restored_vm_from_push_chain,
     ):
         """
         Polarion: CNV-16005
 
-        Test that an incremental backup in push mode completes successfully after live migration.
+        Test that an incremental backup in push mode after live migration records the boot disk and
+        the VM can be restored from the full and incremental backups.
 
         STP: https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-storage/cbt/cbt.md
 
@@ -488,9 +500,13 @@ class TestBackupAfterLiveMigration:
             3. Write new test data to VM
             4. Perform an incremental backup in push mode
             5. Wait for the backup to complete
+            6. Delete the original VM
+            7. Restore the VM disk from the full and incremental backups
+            8. Start the restored VM
 
         Expected:
-            - Incremental backup completes and includes the boot disk
+            - The incremental backup records the boot disk, and the restored VM boots with the original
+              test data and the data written after migration
         """
         incremental_backup = completed_push_backup_after_live_migration[-1]
         assert_backup_status_includes_volumes(
@@ -499,6 +515,7 @@ class TestBackupAfterLiveMigration:
             expected_volume_names=[DV_DISK],
             expected_backup_type=CBT_BACKUP_TYPE_INCREMENTAL,
         )
+        assert_restored_rhel_vm_data(vm=restored_vm_from_push_chain, incremental_indexes=[1])
 
     def test_incremental_backup_after_live_migration_pull_mode(
         self,
