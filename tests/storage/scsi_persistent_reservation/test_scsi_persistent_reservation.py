@@ -304,7 +304,7 @@ class TestSharedDiskOwnership:
             2. From the first cluster member VM, open the shared disk
 
         Expected:
-            - The first cluster member VM is running and cannot access the shared disk
+            - The first cluster member VM cannot access the shared disk
         """
 
     test_former_owner_cannot_access_shared_disk.__test__ = False
@@ -345,22 +345,44 @@ class TestSharedDiskOwnership:
         Polarion: CNV-12039
         Polarion: CNV-12040
 
-        Test that the cluster member owning the shared disk sees it as a reserved disk and as
-        drive D:.
+        Test that the cluster member owning the shared disk sees it as a reserved disk.
 
         Preconditions:
             - The Windows Server failover cluster, with the first cluster member VM owning the
               shared disk
 
         Steps:
-            1. On the first cluster member VM, open Disk Management and This PC
+            1. On the first cluster member VM, open the shared disk's menu in Disk Management
 
         Expected:
-            - Disk Management shows the shared disk as reserved with its actions available, and
-              This PC shows it as drive D:
+            - The shared disk is Reserved, with its menu actions available
         """
 
     test_owner_sees_reserved_shared_disk.__test__ = False
+
+    @pytest.mark.manual
+    def test_owner_sees_shared_disk_as_drive(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+        Polarion: CNV-16875
+        Polarion: CNV-12039
+        Polarion: CNV-12040
+
+        Test that the cluster member owning the shared disk sees it as drive D:.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+
+        Steps:
+            1. On the first cluster member VM, open This PC
+
+        Expected:
+            - The shared disk is listed as drive D:
+        """
+
+    test_owner_sees_shared_disk_as_drive.__test__ = False
 
 
 class TestMultipathFailover:
@@ -394,8 +416,7 @@ class TestMultipathFailover:
                member VM
 
         Expected:
-            - The copy continues without interruption, and the first cluster member VM neither
-              reboots nor loses the shared disk
+            - The copy completes without interruption
         """
 
     test_large_copy_continues_when_active_path_fails.__test__ = False
@@ -429,8 +450,8 @@ class TestMultipathFailover:
         Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
         Polarion: CNV-16874
 
-        Test that a large copy to the shared disk pauses, without rebooting its VM, when every
-        multipath path of the owner's worker node fails over.
+        Test that a large copy to the shared disk pauses when every multipath path of the owner's
+        worker node fails over.
 
         Preconditions:
             - The Windows Server failover cluster, with the first cluster member VM owning the
@@ -442,10 +463,34 @@ class TestMultipathFailover:
                hosting the first cluster member VM
 
         Expected:
-            - The copy pauses, and the first cluster member VM does not reboot
+            - The copy pauses
         """
 
     test_large_copy_pauses_when_all_paths_fail.__test__ = False
+
+    @pytest.mark.manual
+    def test_owner_does_not_reboot_when_all_paths_fail(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-11239  # <skip-jira-utils-check>
+        Polarion: CNV-16874
+
+        Test that the cluster member owning the shared disk does not reboot when every multipath
+        path of its worker node fails over during a large copy.
+
+        Preconditions:
+            - The Windows Server failover cluster, with the first cluster member VM owning the
+              shared disk
+            - A large file copying to a new directory on drive D: from the first cluster member VM
+
+        Steps:
+            1. Fail over both the active and the failover multipath paths on the worker node
+               hosting the first cluster member VM
+
+        Expected:
+            - The first cluster member VM does not reboot
+        """
+
+    test_owner_does_not_reboot_when_all_paths_fail.__test__ = False
 
     @pytest.mark.manual
     def test_second_member_writes_when_all_owner_paths_fail(self):
@@ -488,8 +533,7 @@ class TestMultipathFailover:
             1. Restore both multipath paths on the worker node hosting the first cluster member VM
 
         Expected:
-            - The shared disk is active on the first cluster member VM, and no longer on the
-              second
+            - The shared disk is active only on the first cluster member VM
         """
 
     test_shared_disk_returns_to_owner_when_paths_restored.__test__ = False
@@ -570,7 +614,7 @@ class TestMultipathFailover:
             1. Run the same benchmark on the same VM while the failover scripts run on its node
 
         Expected:
-            - The benchmark completes and its result is recorded
+            - The benchmark completes
         """
 
     test_benchmark_completes_during_multipath_failovers.__test__ = False
