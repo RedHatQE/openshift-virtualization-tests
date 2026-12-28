@@ -7,7 +7,6 @@ from tests.observability.metrics.constants import (
 from tests.observability.metrics.utils import (
     assert_vm_metric_labels,
     compare_kubevirt_vmi_info_metric_with_vm_info,
-    validate_vmi_info_has_panic_device,
 )
 from utilities.constants.monitoring import KUBEVIRT_HCO_HYPERCONVERGED_CR_EXISTS
 from utilities.monitoring import validate_metrics_value
@@ -157,11 +156,14 @@ class TestVMIMetricsLinuxVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
-        validate_vmi_info_has_panic_device(
+        compare_kubevirt_vmi_info_metric_with_vm_info(
             prometheus=prometheus,
-            vm_name=vm_with_panic_device.name,
-            namespace=vm_with_panic_device.namespace,
-            has_panic_device=True,
+            query=KUBEVIRT_VMI_INFO.format(vm_name=vm_with_panic_device.name),
+            expected_value="1",
+            values_to_compare={
+                "namespace": vm_with_panic_device.namespace,
+                "has_panic_device": "true",
+            },
         )
 
 
@@ -219,11 +221,14 @@ class TestVMIMetricsWindowsVms:
         assert not windows_vm_with_panic_devices.instance.spec.template.spec.domain.devices.panicDevices, (
             f"VM {windows_vm_with_panic_devices.name} unexpectedly has panic devices configured"
         )
-        validate_vmi_info_has_panic_device(
+        compare_kubevirt_vmi_info_metric_with_vm_info(
             prometheus=prometheus,
-            vm_name=windows_vm_with_panic_devices.name,
-            namespace=windows_vm_with_panic_devices.namespace,
-            has_panic_device=False,
+            query=KUBEVIRT_VMI_INFO.format(vm_name=windows_vm_with_panic_devices.name),
+            expected_value="1",
+            values_to_compare={
+                "namespace": windows_vm_with_panic_devices.namespace,
+                "has_panic_device": "false",
+            },
         )
 
     @pytest.mark.parametrize(
@@ -249,11 +254,14 @@ class TestVMIMetricsWindowsVms:
         Expected:
             - The has_panic_device label on kubevirt_vmi_info equals "true"
         """
-        validate_vmi_info_has_panic_device(
+        compare_kubevirt_vmi_info_metric_with_vm_info(
             prometheus=prometheus,
-            vm_name=windows_vm_with_panic_devices.name,
-            namespace=windows_vm_with_panic_devices.namespace,
-            has_panic_device=True,
+            query=KUBEVIRT_VMI_INFO.format(vm_name=windows_vm_with_panic_devices.name),
+            expected_value="1",
+            values_to_compare={
+                "namespace": windows_vm_with_panic_devices.namespace,
+                "has_panic_device": "true",
+            },
         )
 
 
