@@ -178,8 +178,8 @@ class TestPrimaryUdn:
 
         Preconditions:
             - Running under-test VM with its primary interface attached to a primary UDN
-            - Ping from the under-test VM to a reachable egress destination outside the
-              cluster, getting replies
+            - Ping from the under-test VM to an egress destination outside the cluster
+              (8.8.8.8), getting replies
 
         Steps:
             1. Live-migrate the under-test VM and wait for the migration to complete
@@ -304,7 +304,6 @@ class TestPrimaryUdn:
         This test only verifies that the connection survives them.
 
         Markers:
-            - order("last")
             - ipv4
 
         Preconditions:
@@ -312,7 +311,6 @@ class TestPrimaryUdn:
               attached to the primary UDN
             - Active TCP connection between the VMs over the primary UDN
             - Delete attempt on the primary UDN issued while the VMs are connected
-              (expected state: the UDN remains, marked for deletion, and the VMs stay connected)
 
         Steps:
             1. Check that the TCP connection is persistent.

@@ -101,10 +101,10 @@ def test_migration_recovery_preserves_connectivity():
         - ipv4
 
     Preconditions:
-        - Under-test VM on an OVN localnet secondary network, pinned to a target node, after a live
+        - Running under-test VM on an OVN localnet secondary network, pinned to a target node, after a live
           migration to that node was forced to fail
-        - Connectivity reference VM on the same OVN localnet secondary network
-        - Verified connectivity between the VMs over the localnet secondary network
+        - Running reference VM on the same OVN localnet secondary network
+        - The connection between the VMs over the localnet secondary network is successful
 
     Steps:
         1. Migrate the under-test VM to the same target node as the failed migration and wait for the
