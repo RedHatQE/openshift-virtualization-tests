@@ -445,5 +445,5 @@ def peer_authentication_service_mesh_deployment(
 def vmi_http_server(vm_fedora_with_service_mesh_annotation):
     vm_console_run_commands(
         vm=vm_fedora_with_service_mesh_annotation,
-        commands=[f'while true ; do  echo -e "HTTP/1.1 200 OK\n\n $(date)" | nc -l -p {SERVICE_MESH_PORT}  ; done &'],
+        commands=[f'while true ; do  echo -e "HTTP/1.1 200 OK\n\n $(date)" | nc -l {SERVICE_MESH_PORT}  ; done &'],
     )
