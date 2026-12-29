@@ -24,14 +24,6 @@ pytestmark = [pytest.mark.post_upgrade, pytest.mark.sno]
 
 
 def start_vm_with_cluster_preference(admin_client, client, preference_name, namespace_name):
-    """Create and start a VM using a cluster preference.
-
-    Args:
-        admin_client: Kubernetes admin client for image resolution.
-        client: Kubernetes client for VM operations.
-        preference_name: Name of the cluster preference to apply.
-        namespace_name: Name of the namespace where the VM is created.
-    """
     cluster_preference = VirtualMachineClusterPreference(client=client, name=preference_name)
 
     memory_guest, sockets, cores, threads = extract_resources_from_cluster_preference_spec(

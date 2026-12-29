@@ -1579,14 +1579,6 @@ def vm_console_run_commands(
 
 
 def fedora_vm_body(name: str) -> dict[str, Any]:
-    """Build a Fedora VM manifest dictionary with a resolved container image.
-
-    Args:
-        name: Name of the VirtualMachine resource.
-
-    Returns:
-        Dictionary representing the VirtualMachine manifest.
-    """
     image = getattr(ArchImages, py_config["cpu_arch"].upper()).Fedora.FEDORA_CONTAINER_IMAGE
     # fedora_vm_body has no client parameter, so cache_admin_client() is used for the
     # cross-namespace validation-os-images ImageStreamTag lookup.

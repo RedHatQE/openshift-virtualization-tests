@@ -31,11 +31,11 @@ EXPECTED_TAG_NAME = "qe-cnv-tests-fedora:43"
 def isolated_registry_caches() -> Generator[None]:
     """Clear registry function caches before and after each test to prevent cross-test leakage."""
     registry_module.get_oc_image_info.cache_clear()
-    registry_module.get_internal_registry_image.cache_clear()
+    registry_module._get_internal_registry_image.cache_clear()
     registry_module.resolve_container_image.cache_clear()
     yield
     registry_module.get_oc_image_info.cache_clear()
-    registry_module.get_internal_registry_image.cache_clear()
+    registry_module._get_internal_registry_image.cache_clear()
     registry_module.resolve_container_image.cache_clear()
 
 
@@ -61,7 +61,7 @@ class _RaisingInstanceImageStreamTag:
 
 
 class TestGetInternalRegistryImage:
-    """Test cases for get_internal_registry_image."""
+    """Test cases for _get_internal_registry_image."""
 
     @staticmethod
     def _make_istag(image_data: dict[str, Any] | None) -> MagicMock:
@@ -72,18 +72,16 @@ class TestGetInternalRegistryImage:
         return mock_istag
 
     @pytest.mark.parametrize(
-        argnames=("image", "architecture", "image_arch"),
+        argnames=("architecture", "image_arch"),
         argvalues=[
-            pytest.param(EXTERNAL_IMAGE, AMD_64, AMD_64, id="matching_arch"),
-            pytest.param(f"docker://{EXTERNAL_IMAGE}", AMD_64, AMD_64, id="docker_prefix_stripped"),
-            pytest.param(EXTERNAL_IMAGE, LINUX_AMD_64, AMD_64, id="platform_prefix_arch"),
-            pytest.param(EXTERNAL_IMAGE, f"linux/{ARM_64}/v8", ARM_64, id="three_part_oci_platform"),
-            pytest.param(EXTERNAL_IMAGE, None, AMD_64, id="no_arch_requested"),
+            pytest.param(AMD_64, AMD_64, id="matching_arch"),
+            pytest.param(LINUX_AMD_64, AMD_64, id="platform_prefix_arch"),
+            pytest.param(f"linux/{ARM_64}/v8", ARM_64, id="three_part_oci_platform"),
+            pytest.param(None, AMD_64, id="no_arch_requested"),
         ],
     )
     def test_returns_internal_image_reference_on_match(
         self,
-        image: str,
         architecture: str | None,
         image_arch: str,
         caplog: pytest.LogCaptureFixture,
@@ -102,8 +100,8 @@ class TestGetInternalRegistryImage:
             attribute="ImageStreamTag",
             return_value=mock_istag,
         ) as mock_istag_cls:
-            resolved_image = registry_module.get_internal_registry_image(
-                image=image,
+            resolved_image = registry_module._get_internal_registry_image(
+                image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=architecture,
             )
@@ -167,7 +165,7 @@ class TestGetInternalRegistryImage:
         )
 
         with patch.object(target=registry_module, attribute="ImageStreamTag", return_value=mock_istag):
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=requested_arch,
@@ -205,7 +203,7 @@ class TestGetInternalRegistryImage:
         )
 
         with patch.object(target=registry_module, attribute="ImageStreamTag", return_value=mock_istag):
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=ARM_64,
@@ -243,7 +241,7 @@ class TestGetInternalRegistryImage:
         )
 
         with patch.object(target=registry_module, attribute="ImageStreamTag", return_value=mock_istag):
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=ARM_64,
@@ -277,7 +275,7 @@ class TestGetInternalRegistryImage:
         )
 
         with patch.object(target=registry_module, attribute="ImageStreamTag", return_value=mock_istag):
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=requested_arch,
@@ -326,7 +324,7 @@ class TestGetInternalRegistryImage:
         )
 
         with patch.object(target=registry_module, attribute="ImageStreamTag", **patch_kwargs):
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=AMD_64,
@@ -358,7 +356,7 @@ class TestGetInternalRegistryImage:
         mock_istag = self._make_istag(image_data=image_data)
 
         with patch.object(target=registry_module, attribute="ImageStreamTag", return_value=mock_istag):
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=AMD_64,
@@ -372,24 +370,22 @@ class TestGetInternalRegistryImage:
     @pytest.mark.parametrize(
         argnames="invalid_image",
         argvalues=[
-            pytest.param("quay.io/org/repo@sha256:abc", id="digest_pinned"),
-            pytest.param("docker://quay.io/org/repo@sha256:abc", id="docker_prefixed_digest_pinned"),
             pytest.param("quay.io/org/repo", id="untagged"),
             pytest.param(":43", id="missing_repo_name"),
             pytest.param("quay.io/org/repo:", id="empty_tag"),
             pytest.param("quay.io/org/repo:a:b", id="extra_colon_in_tag"),
         ],
     )
-    def test_invalid_or_digest_pinned_image_skips_lookup_and_logs_warning(
+    def test_invalid_image_skips_lookup_and_logs_warning(
         self,
         invalid_image: str,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Log WARNING and return None without calling ImageStreamTag for digest-pinned, untagged, or malformed refs."""
+        """Log WARNING and return None without calling ImageStreamTag for untagged or malformed refs."""
         mock_client = MagicMock()
 
         with patch.object(target=registry_module, attribute="ImageStreamTag") as mock_istag_cls:
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=invalid_image,
                 client=mock_client,
                 architecture=AMD_64,
@@ -416,12 +412,12 @@ class TestGetInternalRegistryImage:
             attribute="ImageStreamTag",
             return_value=mock_istag,
         ) as mock_istag_cls:
-            first_result = registry_module.get_internal_registry_image(
+            first_result = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=AMD_64,
             )
-            second_result = registry_module.get_internal_registry_image(
+            second_result = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=AMD_64,
@@ -456,7 +452,7 @@ class TestGetInternalRegistryImage:
             attribute="ImageStreamTag",
             return_value=mock_istag,
         ) as mock_istag_cls:
-            resolved_image = registry_module.get_internal_registry_image(
+            resolved_image = registry_module._get_internal_registry_image(
                 image=EXTERNAL_IMAGE,
                 client=mock_client,
                 architecture=AMD_64,
@@ -633,7 +629,7 @@ class TestResolveContainerImage:
         with (
             patch.object(
                 target=registry_module,
-                attribute="get_internal_registry_image",
+                attribute="_get_internal_registry_image",
                 return_value=INTERNAL_IMAGE_REF,
             ) as mock_internal_lookup,
             patch.object(
@@ -671,7 +667,7 @@ class TestResolveContainerImage:
         with (
             patch.object(
                 target=registry_module,
-                attribute="get_internal_registry_image",
+                attribute="_get_internal_registry_image",
                 return_value=None,
             ) as mock_internal_lookup,
             patch.object(
@@ -707,15 +703,22 @@ class TestResolveContainerImage:
             architecture=ARM_64,
         )
 
-    def test_returns_digest_pinned_image_unchanged_without_lookups(self) -> None:
-        """Return an already digest-pinned image without internal lookup or external image-info fallback."""
+    @pytest.mark.parametrize(
+        argnames="digest_pinned_image",
+        argvalues=[
+            pytest.param("quay.io/org/repo@sha256:abc", id="digest_pinned"),
+            pytest.param("docker://quay.io/org/repo@sha256:abc", id="docker_prefixed_digest_pinned"),
+        ],
+    )
+    def test_returns_digest_pinned_image_unchanged_without_lookups(self, digest_pinned_image: str) -> None:
+        """Return a normalized digest-pinned image without internal lookup or external image-info fallback."""
         mock_client = MagicMock()
-        digest_pinned_image = "quay.io/org/repo@sha256:abc"
+        expected_image = "quay.io/org/repo@sha256:abc"
 
         with (
             patch.object(
                 target=registry_module,
-                attribute="get_internal_registry_image",
+                attribute="_get_internal_registry_image",
             ) as mock_internal_lookup,
             patch.object(
                 target=registry_module.utilities.infra,
@@ -732,9 +735,7 @@ class TestResolveContainerImage:
                 client=mock_client,
             )
 
-        assert resolved_image == digest_pinned_image, (
-            f"Expected digest-pinned image {digest_pinned_image}, got {resolved_image}"
-        )
+        assert resolved_image == expected_image, f"Expected digest-pinned image {expected_image}, got {resolved_image}"
         mock_internal_lookup.assert_not_called()
         mock_pull_secret.assert_not_called()
         mock_oc_image_info.assert_not_called()
@@ -750,7 +751,7 @@ class TestResolveContainerImage:
         with (
             patch.object(
                 target=registry_module,
-                attribute="get_internal_registry_image",
+                attribute="_get_internal_registry_image",
                 return_value=None,
             ) as mock_internal_lookup,
             patch.object(
@@ -804,7 +805,7 @@ class TestResolveContainerImage:
         with (
             patch.object(
                 target=registry_module,
-                attribute="get_internal_registry_image",
+                attribute="_get_internal_registry_image",
                 return_value=None,
             ),
             patch.object(
@@ -830,12 +831,12 @@ class TestResolveContainerImage:
         assert "digest" in error_message.lower(), f"Expected error to mention the missing digest, got: {error_message}"
 
     def test_memoizes_repeated_calls_with_same_arguments(self) -> None:
-        """Call get_internal_registry_image only once across repeated calls with identical arguments."""
+        """Call _get_internal_registry_image only once across repeated calls with identical arguments."""
         mock_client = MagicMock()
 
         with patch.object(
             target=registry_module,
-            attribute="get_internal_registry_image",
+            attribute="_get_internal_registry_image",
             return_value=INTERNAL_IMAGE_REF,
         ) as mock_internal_lookup:
             first_result = registry_module.resolve_container_image(

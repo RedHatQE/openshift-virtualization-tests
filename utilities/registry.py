@@ -80,8 +80,48 @@ def get_oc_image_info(image: str, pull_secret: str | None = None, architecture: 
         raise
 
 
+def _parse_imagestream_tag_name(image_ref: str) -> str | None:
+    name_and_tag = image_ref.rsplit(sep="/", maxsplit=1)[-1]
+    repo_name, _, tag = name_and_tag.partition(":")
+    if not repo_name or not tag or ":" in tag:
+        LOGGER.warning(f"Skipping internal registry lookup for untagged or invalid image reference {image_ref}")
+        return None
+
+    return name_and_tag
+
+
+def _matches_target_architecture(image_data: dict[str, Any], architecture: str, istag_ref: str) -> bool:
+    arch_parts = architecture.split("/")
+    target_arch = arch_parts[1] if len(arch_parts) >= 2 else arch_parts[0]
+
+    if manifest_arches := {
+        manifest.get("architecture")
+        for manifest in image_data.get("dockerImageManifests") or []
+        if manifest.get("architecture")
+    }:
+        if target_arch not in manifest_arches:
+            LOGGER.warning(
+                f"ImageStreamTag {istag_ref} manifest architectures "
+                f"{sorted(manifest_arches)} do not include requested {target_arch}; "
+                f"falling back to external image"
+            )
+            return False
+    elif (
+        (image_arch := (image_data.get("dockerImageMetadata") or {}).get("Architecture"))
+        and image_arch not in ARCH_AGNOSTIC_ARCHITECTURES
+        and image_arch != target_arch
+    ):
+        LOGGER.warning(
+            f"ImageStreamTag {istag_ref} architecture {image_arch} "
+            f"does not match requested {target_arch}; falling back to external image"
+        )
+        return False
+
+    return True
+
+
 @cache
-def get_internal_registry_image(
+def _get_internal_registry_image(
     image: str,
     client: DynamicClient,
     architecture: str | None = None,
@@ -89,34 +129,13 @@ def get_internal_registry_image(
 ) -> str | None:
     """Look up a mirrored ImageStreamTag in the cluster internal registry.
 
+    Expects a normalized, unpinned ``image`` reference from ``resolve_container_image``.
     Results (including ``None``) are cached per argument tuple for the process lifetime.
-
-    Args:
-        image: External container image reference (e.g. ``quay.io/repo/image:tag``).
-        client: OpenShift/Kubernetes dynamic client.
-        architecture: Optional target CPU architecture (e.g. ``amd64`` or ``linux/amd64``).
-        namespace: Namespace containing mirrored ImageStreamTags.
-
-    Returns:
-        Internal registry ``dockerImageReference`` if found and matching, otherwise ``None``.
     """
-    # resolve_container_image already normalizes; keep this strip/digest branch for direct callers.
-    image_ref = image.removeprefix("docker://")
-    if "@" in image_ref:
-        LOGGER.warning(f"Skipping internal registry lookup for digest-pinned image {image}")
+    if not (name_and_tag := _parse_imagestream_tag_name(image_ref=image)):
         return None
 
-    name_and_tag = image_ref.rsplit(sep="/", maxsplit=1)[-1]
-    repo_name, _, tag = name_and_tag.partition(":")
-    if not repo_name or not tag or ":" in tag:
-        LOGGER.warning(f"Skipping internal registry lookup for untagged or invalid image reference {image}")
-        return None
-
-    if architecture:
-        arch_parts = architecture.split("/")
-        target_arch: str | None = arch_parts[1] if len(arch_parts) >= 2 else arch_parts[0]
-    else:
-        target_arch = None
+    istag_ref = f"{namespace}/{name_and_tag}"
 
     try:
         istag_instance = ImageStreamTag(
@@ -128,44 +147,24 @@ def get_internal_registry_image(
     # Degrade gracefully when RBAC or ImageRegistry capability prevents reading validation-os-images.
     except (NotFoundError, ResourceNotFoundError, NotImplementedError, ForbiddenError) as err:
         LOGGER.warning(
-            f"Internal registry ImageStreamTag {namespace}/{name_and_tag} is unavailable ({err}); "
-            f"falling back to external image"
+            f"Internal registry ImageStreamTag {istag_ref} is unavailable ({err}); falling back to external image"
         )
         return None
 
     image_data = istag_instance.image or {}
 
-    if target_arch:
-        if manifest_arches := {
-            manifest.get("architecture")
-            for manifest in image_data.get("dockerImageManifests") or []
-            if manifest.get("architecture")
-        }:
-            if target_arch not in manifest_arches:
-                LOGGER.warning(
-                    f"ImageStreamTag {namespace}/{name_and_tag} manifest architectures "
-                    f"{sorted(manifest_arches)} do not include requested {target_arch}; "
-                    f"falling back to external image"
-                )
-                return None
-        elif (
-            (image_arch := (image_data.get("dockerImageMetadata") or {}).get("Architecture"))
-            and image_arch not in ARCH_AGNOSTIC_ARCHITECTURES
-            and image_arch != target_arch
-        ):
-            LOGGER.warning(
-                f"ImageStreamTag {namespace}/{name_and_tag} architecture {image_arch} "
-                f"does not match requested {target_arch}; falling back to external image"
-            )
-            return None
-
-    if not (docker_image_ref := image_data.get("dockerImageReference")):
-        LOGGER.warning(
-            f"ImageStreamTag {namespace}/{name_and_tag} is missing dockerImageReference; falling back to external image"
-        )
+    if architecture and not _matches_target_architecture(
+        image_data=image_data,
+        architecture=architecture,
+        istag_ref=istag_ref,
+    ):
         return None
 
-    LOGGER.info(f"Using internal registry image {docker_image_ref} for {namespace}/{name_and_tag}")
+    if not (docker_image_ref := image_data.get("dockerImageReference")):
+        LOGGER.warning(f"ImageStreamTag {istag_ref} is missing dockerImageReference; falling back to external image")
+        return None
+
+    LOGGER.info(f"Using internal registry image {docker_image_ref} for {istag_ref}")
     return docker_image_ref
 
 
@@ -196,7 +195,7 @@ def resolve_container_image(image: str, architecture: str, client: DynamicClient
     if "@" in image_ref:
         return image_ref
 
-    if resolved_image := get_internal_registry_image(image=image_ref, client=client, architecture=architecture):
+    if resolved_image := _get_internal_registry_image(image=image_ref, client=client, architecture=architecture):
         return resolved_image
 
     pull_secret = utilities.infra.generate_openshift_pull_secret_file()

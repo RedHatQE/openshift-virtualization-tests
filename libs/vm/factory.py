@@ -33,15 +33,6 @@ def fedora_vm(
 
 
 def fedora_image(client: DynamicClient, arch: str | None = None) -> str:
-    """Resolve the Fedora containerdisk image from the internal registry or digest-pinned external fallback.
-
-    Args:
-        client: OpenShift/Kubernetes dynamic client.
-        arch: Optional target CPU architecture; defaults to ``py_config["cpu_arch"]``.
-
-    Returns:
-        Internal registry image reference if available, otherwise digest-pinned external image.
-    """
     images = getattr(ArchImages, arch.upper()) if arch else constants_module.Images
 
     return resolve_container_image(
