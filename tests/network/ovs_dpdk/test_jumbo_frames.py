@@ -2,7 +2,7 @@
 OVS-DPDK jumbo frame connectivity tests.
 
 Preconditions:
-    - OvsDpdkResourcePolicy exposes an OVS bridge with MTU 9000
+    - Cluster hardware MTU supports jumbo frames
     - Running reference VM with a ResourceClaimTemplate-backed OVS-DPDK network device
     - Running under-test VM with a ResourceClaimTemplate-backed OVS-DPDK network device
 
@@ -24,8 +24,8 @@ def test_connectivity_no_fragmentation():
     Test that jumbo-frame traffic from the under-test VM to the reference VM succeeds without
     fragmentation.
 
-    Jumbo TCP on the OVS-DPDK interface uses maximum segment size from the policy MTU, and the
-    maximum segment size used on the connection is that same jumbo size.
+    Jumbo TCP on the OVS-DPDK interface uses maximum segment size from cluster hardware MTU,
+    and the maximum segment size used on the connection is that same jumbo size.
     The supported guest image consistently sends TCP with do-not-fragment set, so a successful
     jumbo TCP session between the under-test VM and the reference VM over the OVS-DPDK network
     is sufficient to confirm jumbo connectivity without a separate fragmentation test.
