@@ -23,6 +23,11 @@
     the default file in case you need an example is found at openshift-virtualization-tests/tests/scale/scale_params.yaml
     - run the test using pytest (uv run pytest -m scale -o log_cli=true -s)
 
+    Windows coverage is controlled by the `win` entries in `scale_params.yaml`, not by a module-level
+    `windows` marker. `-m "scale and not windows"` still selects this module; for a Linux-only run,
+    set both `win.ocs` and `win.nfs` `vms_per_batch` / `number_of_batches` to `0` (or use a custom
+    params file via `--scale-params-file`).
+
 ### Test parameter
 
     "vms" - defines the amount of VMs to run, and the configruation.
