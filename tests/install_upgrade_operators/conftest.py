@@ -293,10 +293,15 @@ def jira_75721_open():
 
 
 @pytest.fixture()
-def expected_value(request, is_s390x_cluster):
-    if request.param == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES and is_s390x_cluster:
-        return request.param | S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
-    return request.param
+def expected_value(request, is_s390x_cluster, hyperconverged_resource_scope_session):
+    expected = request.param.copy()
+    if request.param == EXPECTED_KUBEVIRT_HARDCODED_FEATUREGATES:
+        if is_s390x_cluster:
+            expected |= S390X_SPECIFIC_KUBEVIRT_FEATUREGATES
+        hco_fgs = hyperconverged_resource_scope_session.instance.to_dict()["spec"].get("featureGates", {})
+        if hco_fgs.get("declarativeHotplugVolumes", False):
+            expected = (expected - {"HotplugVolumes"}) | {"DeclarativeHotplugVolumes"}
+    return expected
 
 
 @pytest.fixture(scope="session")
