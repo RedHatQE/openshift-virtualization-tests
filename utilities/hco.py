@@ -353,7 +353,7 @@ def get_installed_hco_csv(admin_client, hco_namespace):
 _OLM_V1_API_VERSION = "olm.operatorframework.io/v1"
 
 
-def _get_olm_v1_cluster_resource(admin_client, kind, name):
+def _get_olm_v1_cluster_resource(admin_client: DynamicClient, kind: str, name: str) -> ResourceInstance | None:
     """Return a cluster-scoped OLM v1 object, or None if the API/object is absent."""
     try:
         return admin_client.resources.get(api_version=_OLM_V1_API_VERSION, kind=kind).get(name=name)
@@ -361,7 +361,7 @@ def _get_olm_v1_cluster_resource(admin_client, kind, name):
         return None
 
 
-def is_cnv_installed_via_olm_v1(admin_client):
+def is_cnv_installed_via_olm_v1(admin_client: DynamicClient) -> bool:
     """True when CNV is managed by OLM v1 ClusterExtension (no Subscription/CSV)."""
     return (
         _get_olm_v1_cluster_resource(
@@ -373,7 +373,7 @@ def is_cnv_installed_via_olm_v1(admin_client):
     )
 
 
-def get_hco_cluster_catalog_image(admin_client, catalog_name=HCO_CLUSTER_CATALOG):
+def get_hco_cluster_catalog_image(admin_client: DynamicClient, catalog_name: str = HCO_CLUSTER_CATALOG) -> str:
     """Return HCO ClusterCatalog image ref (OLM v1 stand-in for CatalogSource)."""
     catalog = _get_olm_v1_cluster_resource(
         admin_client=admin_client,
