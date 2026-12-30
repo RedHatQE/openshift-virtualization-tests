@@ -156,7 +156,7 @@ dev = [
 constraint-dependencies = [
   "authlib>=1.9.1",
   "dnspython>=2.9.2",
-  "httpx2>=2.18.0",
+  "httpx2>=2.18.4",
   "python-multipart>=0.0.30",
   "rich-rst>=2.0.0",
 ]
