@@ -417,8 +417,9 @@ class TestCollectMustGatherForVm:
     @patch("utilities.data_collector.cache_admin_client")
     @patch("utilities.data_collector.get_data_collector_dir")
     @patch("utilities.data_collector.run_must_gather")
+    @patch("utilities.data_collector.utilities.hco.is_cnv_installed_via_olm_v1", return_value=False)
     def test_collects_vm_incident(
-        self, mock_run_must_gather, mock_get_dir, mock_cache_client, mock_get_image, mock_datetime
+        self, mock_is_olm_v1, mock_run_must_gather, mock_get_dir, mock_cache_client, mock_get_image, mock_datetime
     ):
         """Test must-gather runs --vm-incident scoped to the VM"""
         mock_get_dir.return_value = "/collect/dir"
@@ -448,8 +449,9 @@ class TestCollectMustGatherForVm:
     @patch("utilities.data_collector.cache_admin_client")
     @patch("utilities.data_collector.get_data_collector_dir")
     @patch("utilities.data_collector.run_must_gather")
+    @patch("utilities.data_collector.utilities.hco.is_cnv_installed_via_olm_v1", return_value=False)
     def test_collects_vm_incident_with_explicit_admin_client(
-        self, mock_run_must_gather, mock_get_dir, mock_cache_client, mock_get_image, mock_datetime
+        self, mock_is_olm_v1, mock_run_must_gather, mock_get_dir, mock_cache_client, mock_get_image, mock_datetime
     ):
         """Test must-gather uses explicit admin_client instead of cache when provided"""
         mock_get_dir.return_value = "/collect/dir"
@@ -464,6 +466,26 @@ class TestCollectMustGatherForVm:
 
         mock_cache_client.assert_not_called()
         mock_get_image.assert_called_once_with(admin_client=explicit_client)
+
+    @patch("utilities.data_collector._get_cnv_must_gather_image")
+    @patch("utilities.data_collector.cache_admin_client")
+    @patch("utilities.data_collector.run_must_gather")
+    @patch("utilities.data_collector.LOGGER")
+    @patch("utilities.data_collector.utilities.hco.is_cnv_installed_via_olm_v1", return_value=True)
+    def test_skips_must_gather_on_olm_v1(
+        self, mock_is_olm_v1, mock_logger, mock_run_must_gather, mock_cache_client, mock_get_image
+    ):
+        """Test must-gather is soft-skipped when CNV is installed via OLM v1"""
+        mock_cache_client.return_value = MagicMock()
+        mock_vm = MagicMock()
+        mock_vm.name = "test-vm"
+
+        collect_must_gather_for_vm(vm=mock_vm)
+
+        mock_get_image.assert_not_called()
+        mock_run_must_gather.assert_not_called()
+        mock_logger.warning.assert_called_once()
+        assert "OLM v1" in mock_logger.warning.call_args[0][0], "skip warning should mention OLM v1"
 
     @patch("utilities.data_collector.LOGGER")
     @patch("utilities.data_collector.cache_admin_client")
@@ -506,7 +528,10 @@ class TestCollectDefaultCnvMustGatherWithVmGather:
     @patch("utilities.data_collector._get_cnv_must_gather_image")
     @patch("utilities.data_collector.run_must_gather")
     @patch("utilities.data_collector.LOGGER")
-    def test_collect_default_cnv_must_gather_with_vm_gather(self, mock_logger, mock_run_must_gather, mock_get_image):
+    @patch("utilities.data_collector.utilities.hco.is_cnv_installed_via_olm_v1", return_value=False)
+    def test_collect_default_cnv_must_gather_with_vm_gather(
+        self, mock_is_olm_v1, mock_logger, mock_run_must_gather, mock_get_image
+    ):
         """Test collect_default_cnv_must_gather_with_vm_gather"""
         mock_client = MagicMock()
         mock_get_image.return_value = "quay.io/test/must-gather:latest"
@@ -525,6 +550,25 @@ class TestCollectDefaultCnvMustGatherWithVmGather:
             script_name="/usr/bin/gather",
             flag_names="vms_details",
         )
+
+    @patch("utilities.data_collector._get_cnv_must_gather_image")
+    @patch("utilities.data_collector.run_must_gather")
+    @patch("utilities.data_collector.LOGGER")
+    @patch("utilities.data_collector.utilities.hco.is_cnv_installed_via_olm_v1", return_value=True)
+    def test_skips_when_cnv_installed_via_olm_v1(
+        self, mock_is_olm_v1, mock_logger, mock_run_must_gather, mock_get_image
+    ):
+        """Test default CNV must-gather is soft-skipped on OLM v1"""
+        collect_default_cnv_must_gather_with_vm_gather(
+            since_time=1800,
+            target_dir="/target/dir",
+            admin_client=MagicMock(),
+        )
+
+        mock_get_image.assert_not_called()
+        mock_run_must_gather.assert_not_called()
+        mock_logger.warning.assert_called_once()
+        assert "OLM v1" in mock_logger.warning.call_args[0][0], "skip warning should mention OLM v1"
 
 
 class TestPrepareDataDir:
