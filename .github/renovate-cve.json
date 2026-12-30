@@ -1,0 +1,37 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    ":gitSignOff",
+    ":semanticCommitTypeAll(ci)"
+  ],
+  "platform": "github",
+  "repositories": ["RedHatQE/openshift-virtualization-tests"],
+  "requireConfig": "ignored",
+  "onboarding": false,
+  "gitAuthor": "openshift-virtualization-qe-bot-3 <213955985+openshift-virtualization-qe-bot-3@users.noreply.github.com>",
+  "branchPrefix": "renovate-cve/",
+  "baseBranchPatterns": ["main", "cnv-5.0", "cnv-4.23", "cnv-4.22"],
+  "enabledManagers": ["pep621"],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": ["security-cve"]
+  },
+  "dependencyDashboard": {
+    "enabled": true,
+    "title": "CVE Dependency Dashboard",
+    "labels": ["security-cve"],
+    "osvVulnerabilitySummary": "unresolved"
+  },
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "prConcurrentLimit": 0,
+  "prHourlyLimit": 0,
+  "packageRules": [
+    {
+      "matchPackageNames": ["*"],
+      "enabled": false
+    }
+  ]
+}

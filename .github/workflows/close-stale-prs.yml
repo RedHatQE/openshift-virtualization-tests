@@ -18,3 +18,5 @@ jobs:
           delete-branch: true
           close-pr-label: "Closed-Stale-PR"
           close-issue-label: "Closed-Stale-Issue"
+          exempt-issue-labels: 'security-cve'
+          exempt-pr-labels: 'security-cve'

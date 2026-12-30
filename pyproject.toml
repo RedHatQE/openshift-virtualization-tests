@@ -105,6 +105,10 @@ disallow_incomplete_defs = true
 strict_equality = true
 strict_concatenate = true
 
+[[tool.mypy.overrides]]
+module = ["cvss", "cvss.*"]
+ignore_missing_imports = true
+
 
 [project]
 name = "openshift-virtualization-tests-5.1"
@@ -174,6 +178,10 @@ compare-coderabbit-decisions = "scripts.tests_analyzer.compare_coderabbit_decisi
 packages = ["libs", "scripts", "tests", "utilities"]
 
 [dependency-groups]
+cve-patcher = [
+    "cvss>=3.6",
+    "packaging>=24.0",
+]
 dev = [
     "ipdb>=0.13.13",
     "ipython>=8.12.3",

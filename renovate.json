@@ -9,6 +9,10 @@
   "baseBranches": [
     "main"
   ],
+  "osvVulnerabilityAlerts": false,
+  "vulnerabilityAlerts": {
+    "enabled": false
+  },
   "prConcurrentLimit": 0,
   "lockFileMaintenance": {
     "enabled": true

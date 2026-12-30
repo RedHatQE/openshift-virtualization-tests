@@ -401,6 +401,9 @@ uv run tox -e utilities-unittests
 # Run manual tests reporter unit tests
 uv run tox -e manual-tests-reporter-unittests
 
+# Run CVE patcher unit tests
+uv run tox -e cve-patcher-unittests
+
 ```
 
 **No exceptions.** Fix all failures before committing. Do not use `--no-verify` to bypass hooks.
