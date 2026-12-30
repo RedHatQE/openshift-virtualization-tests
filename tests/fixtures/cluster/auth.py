@@ -181,9 +181,7 @@ def unprivileged_client(
             yield get_client(config_file=exported_kubeconfig, context=unprivileged_context)
 
         else:
-            pytest.fail(
-                f"Failed to login as unprivileged user {UNPRIVILEGED_USER}; refusing to fall back to admin_client"
-            )
+            pytest.fail(f"Failed to login as unprivileged user {UNPRIVILEGED_USER}")
 
 
 def _wait_for_oauth_openshift_deployment(admin_client):
