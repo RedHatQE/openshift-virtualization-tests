@@ -290,33 +290,3 @@ class TestPrimaryUdn:
         assert not namespaced_layer2_user_defined_network.delete(wait=True, timeout=20), (
             "UDN was deleted despite having a connected VM."
         )
-
-    @pytest.mark.manual
-    def test_tcp_connection_survives_udn_delete_attempt(self):
-        """
-        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
-        Polarion: CNV-16557
-
-        Test that a delete attempt on a primary UDN in use does not disrupt an active TCP
-        connection between its VMs.
-
-        The active connection and the delete attempt are produced by earlier tests in this class.
-        This test only verifies that the connection survives them.
-
-        Markers:
-            - ipv4
-
-        Preconditions:
-            - Running client VM and running server VM, each with its primary interface
-              attached to the primary UDN
-            - Active TCP connection between the VMs over the primary UDN
-            - Delete attempt on the primary UDN issued while the VMs are connected
-
-        Steps:
-            1. Check that the TCP connection is persistent.
-
-        Expected:
-            - The TCP connection established before the network delete attempt is not broken.
-        """
-
-    test_tcp_connection_survives_udn_delete_attempt.__test__ = False

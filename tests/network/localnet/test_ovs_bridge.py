@@ -103,16 +103,16 @@ def test_migration_recovery_preserves_connectivity():
     Preconditions:
         - Running under-test VM on an OVN localnet secondary network, pinned to a target node, after a live
           migration to that node was forced to fail
-        - Running reference VM on the same OVN localnet secondary network
+        - Running peer VM on the same OVN localnet secondary network
         - The connection between the VMs over the localnet secondary network is successful
 
     Steps:
         1. Migrate the under-test VM to the same target node as the failed migration and wait for the
            migration to complete successfully
-        2. Ping the under-test VM from the reference VM over the localnet network
+        2. Ping the under-test VM from the peer VM over the localnet network
 
     Expected:
-        - The under-test VM is reachable from the reference VM over the localnet network
+        - The under-test VM is reachable from the peer VM over the localnet network
     """
 
 
