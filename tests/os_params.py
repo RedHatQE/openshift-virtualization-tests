@@ -14,9 +14,12 @@ RHEL_8_10_TEMPLATE_LABELS = RHEL_8_10["template_labels"]
 
 WINDOWS_10 = get_windows_os_dict(windows_version="win-10")
 WINDOWS_10_TEMPLATE_LABELS = WINDOWS_10["template_labels"]
+WINDOWS_11 = get_windows_os_dict(windows_version="win-11")
+WINDOWS_11_TEMPLATE_LABELS = WINDOWS_11["template_labels"]
 WINDOWS_2019 = get_windows_os_dict(windows_version="win-2019")
 WINDOWS_2019_TEMPLATE_LABELS = WINDOWS_2019["template_labels"]
 WINDOWS_2019_OS = WINDOWS_2019_TEMPLATE_LABELS["os"]
+WINDOWS_2022 = get_windows_os_dict(windows_version="win-2022")
 WINDOWS_LATEST = py_config["latest_windows_os_dict"]
 WINDOWS_LATEST_LABELS = WINDOWS_LATEST["template_labels"]
 WINDOWS_LATEST_OS = WINDOWS_LATEST_LABELS["os"]

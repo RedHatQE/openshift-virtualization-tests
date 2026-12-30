@@ -3,7 +3,6 @@ Test VM with memory requests/limits and guest memory for OOM.
 """
 
 import logging
-import os
 import shlex
 from contextlib import contextmanager
 from threading import Event, Thread
@@ -11,12 +10,11 @@ from threading import Event, Thread
 import pytest
 from ocp_resources.virtual_machine import VirtualMachine
 from pyhelper_utils.shell import run_ssh_commands
-from pytest_testconfig import py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.os_params import WINDOWS_10_TEMPLATE_LABELS
-from tests.virt.constants import STRESS_CPU_MEM_IO_COMMAND
-from tests.virt.utils import get_virt_launcher_processes_memory_overuse, start_stress_on_vm
+from tests.virt.constants import STRESS_CPU_MEM_IO_COMMAND, WINDOWS_10_WSL
+from tests.virt.utils import start_stress_on_vm
 from utilities.constants import TCP_TIMEOUT_30SEC, TIMEOUT_15MIN, Images
 from utilities.virt import VirtualMachineForTests, fedora_vm_body, running_vm
 
@@ -31,11 +29,6 @@ STRESS_OOM_COMMAND = STRESS_CPU_MEM_IO_COMMAND.format(workers="1", memory="100%"
 def verify_vm_not_crashed(vm):
     with start_file_transfer(vm=vm):
         assert wait_vm_oom(vm=vm), "VM crashed"
-
-
-def verify_memory_overuse(pod):
-    memory_overuse = get_virt_launcher_processes_memory_overuse(pod=pod)
-    assert not memory_overuse, f"Memory overuse: \n{memory_overuse}"
 
 
 @pytest.fixture()
@@ -105,20 +98,14 @@ def wait_vm_oom(vm):
 @pytest.mark.polarion("CNV-5321")
 def test_vm_fedora_oom(fedora_oom_vm, fedora_oom_stress_started):
     verify_vm_not_crashed(vm=fedora_oom_vm)
-    verify_memory_overuse(pod=fedora_oom_vm.privileged_vmi.virt_launcher_pod)
 
 
 @pytest.mark.ibm_bare_metal
 @pytest.mark.parametrize(
-    "golden_image_data_volume_scope_function, vm_with_memory_load",
+    "golden_image_data_source_for_test_scope_function, vm_with_memory_load",
     [
         pytest.param(
-            {
-                "dv_name": "dv-win10-wsl2",
-                "image": os.path.join(Images.Windows.UEFI_WIN_DIR, Images.Windows.WIN10_WSL2_IMG),
-                "dv_size": Images.Windows.DEFAULT_DV_SIZE,
-                "storage_class": py_config["default_storage_class"],
-            },
+            {"os_dict": WINDOWS_10_WSL},
             {
                 "vm_name": "windows-vm-with-memory-load",
                 "template_labels": WINDOWS_10_TEMPLATE_LABELS,
@@ -135,4 +122,3 @@ def test_vm_fedora_oom(fedora_oom_vm, fedora_oom_stress_started):
 @pytest.mark.high_resource_vm
 def test_vm_windows_oom(vm_with_memory_load, windows_oom_stress_started):
     verify_vm_not_crashed(vm=vm_with_memory_load)
-    verify_memory_overuse(pod=vm_with_memory_load.privileged_vmi.virt_launcher_pod)

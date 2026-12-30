@@ -791,6 +791,8 @@ WIN_10 = "win10"
 WIN_11 = "win11"
 WIN_2K25 = "win2k25"
 WIN_2K22 = "win2k22"
+WIN_2K16 = "win2k16"
+WIN_2K19 = "win2k19"
 
 PUBLIC_DNS_SERVER_IP = "8.8.8.8"
 
@@ -807,3 +809,12 @@ HPP_CAPABILITIES = {
 }
 REGISTRY_STR = "registry"
 DEFAULT_FEDORA_REGISTRY_URL = "docker://quay.io/containerdisks/fedora:latest"
+# Common templates matrix constants
+IMAGE_NAME_STR = "image_name"
+IMAGE_PATH_STR = "image_path"
+DV_SIZE_STR = "dv_size"
+TEMPLATE_LABELS_STR = "template_labels"
+WORKLOAD_STR = "workload"
+LATEST_RELEASE_STR = "latest_released"
+OS_VERSION_STR = "os_version"
+DATA_SOURCE_STR = "data_source"

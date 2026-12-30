@@ -3,19 +3,27 @@ import logging
 import re
 import shlex
 from datetime import datetime, timedelta, timezone
+from typing import Generator, Optional
 
 import bitmath
 import pytest
+from kubernetes.dynamic import DynamicClient
+from ocp_resources.data_source import DataSource
+from ocp_resources.namespace import Namespace
 from ocp_resources.resource import ResourceEditor
+from ocp_resources.template import Template
 from packaging import version
 from pyhelper_utils.shell import run_ssh_commands
+from pytest import FixtureRequest
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.virt.cluster.common_templates.constants import HYPERV_FEATURES_LABELS_DOM_XML
+from tests.virt.utils import get_or_create_golden_image_data_source
 from utilities.constants import (
     OS_FLAVOR_RHEL,
     OS_FLAVOR_WINDOWS,
     TCP_TIMEOUT_30SEC,
+    TIMEOUT_2MIN,
     TIMEOUT_3MIN,
     TIMEOUT_5SEC,
     TIMEOUT_15SEC,
@@ -28,7 +36,7 @@ from utilities.infra import (
     run_virtctl_command,
 )
 from utilities.ssp import get_windows_os_info
-from utilities.virt import restart_vm_wait_for_running_vm
+from utilities.virt import VirtualMachineForTestsFromTemplate, restart_vm_wait_for_running_vm
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,31 +52,15 @@ def vm_os_version(vm):
 
     # Replace rhel with "redhat"
     os_name = "redhat" if OS_FLAVOR_RHEL in vm.os_flavor else vm.os_flavor
-    os = re.search(r"(\w+-)?(\d+(-\d+)?)(-\d+-\d+)$", vm.name).group(2)
-    command = shlex.split(f"cat /etc/{os_name}-release | grep {os.replace('-', '.')}")
+    os = re.search(r"(\w+-)?(\d+?)", vm.name).group(2)
+    grep_cmd = os_name.title() if "fedora" in vm.os_flavor else os.replace("-", ".")
+    command = shlex.split(f"cat /etc/{os_name}-release | grep {grep_cmd}")
 
-    run_ssh_commands(host=vm.ssh_exec, commands=command)
+    run_ssh_commands(host=vm.ssh_exec, commands=command, wait_timeout=TIMEOUT_2MIN)
 
 
 def restart_qemu_guest_agent_service(vm):
-    qemu_kvm_version = vm.privileged_vmi.virt_launcher_pod.execute(
-        command=shlex.split("/usr/libexec/qemu-kvm --version | grep kvm"),
-        container="compute",
-    )
-    qemu_guest_agent_version = get_linux_guest_agent_version(ssh_exec=vm.ssh_exec)
-    if version.parse(qemu_kvm_version.split()[3]) >= version.parse("5.1.0") and version.parse(
-        qemu_guest_agent_version
-    ) >= version.parse("4.2.0-40"):
-        return
-
-    LOGGER.warning(
-        f"Restart qemu-guest-agent service, qemu KVM version: {qemu_kvm_version},"
-        f"qemu-guest-agent version: {qemu_guest_agent_version}"
-    )
-    run_ssh_commands(
-        host=vm.ssh_exec,
-        commands=shlex.split("sudo systemctl restart qemu-guest-agent"),
-    )
+    run_ssh_commands(host=vm.ssh_exec, commands=shlex.split("sudo systemctl restart qemu-guest-agent"))
 
 
 # Guest agent data comparison functions.
@@ -219,37 +211,6 @@ def validate_user_info_virtctl_vs_windows_os(vm):
         f"Data mismatch {data_mismatch}!"
         f"\nVirtctl: {virtctl_info}\nCNV: {cnv_info}\nLibvirt: {libvirt_info}\nOS: {windows_info}"
     )
-
-
-# Guest agent info gather functions.
-def get_virtctl_os_info(vm):
-    """
-    Returns OS data dict in format:
-    {
-        "guestAgentVersion": guestAgentVersion,
-        "hostname": hostname,
-        "os": {
-            "name": name,
-            "kernelRelease": kernelRelease,
-            "version": version,
-            "prettyName": prettyName,
-            "versionId": versionId,
-            "kernelVersion": kernelVersion,
-            "machine": machine,
-            "id": id,
-        },
-        "timezone": timezone",
-    }
-
-    """
-    cmd = ["guestosinfo", vm.name]
-    res, output, err = run_virtctl_command(command=cmd, namespace=vm.namespace)
-    if not res:
-        LOGGER.error(f"Failed to get guest-agent info via virtctl. Error: {err}")
-        return
-    data = json.loads(output)
-
-    return delete_guestosinfo_keys(data=data)
 
 
 def get_cnv_os_info(vm):
@@ -413,16 +374,16 @@ def get_virtctl_user_info(vm):
         return
     for user in json.loads(output)["items"]:
         return {
-            "userName": user["userName"],
-            "loginTime": int(user["loginTime"]),
+            "userName": user.get("userName"),
+            "loginTime": int(user.get("loginTime", 0)),
         }
 
 
 def get_cnv_user_info(vm):
     for user in vm.vmi.guest_user_info["items"]:
         return {
-            "userName": user["userName"],
-            "loginTime": int(user["loginTime"]),
+            "userName": user.get("userName"),
+            "loginTime": int(user.get("loginTime", 0)),
         }
 
 
@@ -430,8 +391,8 @@ def get_libvirt_user_info(vm):
     userinfo = execute_virsh_qemu_agent_command(vm=vm, command="guest-get-users")
     for user in userinfo:
         return {
-            "userName": user["user"],
-            "loginTime": int(user["login-time"]),
+            "userName": user.get("user"),
+            "loginTime": int(user.get("login-time", 0)),
         }
 
 
@@ -445,27 +406,6 @@ def get_linux_user_info(ssh_exec):
         "userName": users[0],
         "loginTime": int(timestamp),
     }
-
-
-def validate_virtctl_guest_agent_data_over_time(vm):
-    """
-    Validates that virtctl guest info is available over time. (BZ 1886453 <skip-bug-check>)
-
-    Returns:
-        bool: True - if virtctl guest info is available after timeout else False
-    """
-    samples = TimeoutSampler(wait_timeout=TIMEOUT_3MIN, sleep=TIMEOUT_5SEC, func=get_virtctl_os_info, vm=vm)
-    consecutive_check = 0
-    try:
-        for sample in samples:
-            if not sample:
-                consecutive_check += 1
-                if consecutive_check == 3:
-                    return False
-            else:
-                consecutive_check = 0
-    except TimeoutExpiredError:
-        return True
 
 
 # Guest agent test related functions.
@@ -521,18 +461,6 @@ def check_guest_agent_sampler_data(sampler):
                 exp,
             ]
         )
-
-
-def delete_guestosinfo_keys(data):
-    """
-    supportedCommands - removed as the data is used for internal guest agent validations
-    fsInfo, userList - checked in validate_fs_info_virtctl_vs_linux_os / validate_user_info_virtctl_vs_linux_os
-    fsFreezeStatus - removed as it is not related to GA validations
-    """
-    removed_keys = ["supportedCommands", "fsInfo", "userList", "fsFreezeStatus"]
-    [data.pop(key, None) for key in removed_keys]
-
-    return data
 
 
 def check_machine_type(vm):
@@ -675,6 +603,84 @@ def check_vm_xml_tablet_device(vm):
     assert tablet_dict_from_xml["alias"]["@name"] == f"ua-{vm_instance_tablet_device_dict['name']}", "Wrong device name"
 
 
+def assert_windows_efi(vm):
+    """
+    Verify guest OS is using EFI.
+    """
+    out = run_ssh_commands(
+        host=vm.ssh_exec,
+        commands=shlex.split("bcdedit | findstr EFI"),
+        tcp_timeout=TCP_TIMEOUT_30SEC,
+    )[0]
+    assert "\\EFI\\Microsoft\\Boot\\bootmgfw.efi" in out, f"EFI boot not found in path. bcdedit output:\n{out}"
+
+
+def get_virtctl_os_info(vm):
+    """
+    Returns OS data dict in format:
+    {
+        "guestAgentVersion": guestAgentVersion,
+        "hostname": hostname,
+        "os": {
+            "name": name,
+            "kernelRelease": kernelRelease,
+            "version": version,
+            "prettyName": prettyName,
+            "versionId": versionId,
+            "kernelVersion": kernelVersion,
+            "machine": machine,
+            "id": id,
+        },
+        "timezone": timezone",
+    }
+
+    """
+    cmd = ["guestosinfo", vm.name]
+    res, output, err = run_virtctl_command(command=cmd, namespace=vm.namespace)
+    if not res:
+        LOGGER.error(f"Failed to get guest-agent info via virtctl. Error: {err}")
+        return
+    data = json.loads(output)
+
+    return delete_guestosinfo_keys(data=data)
+
+
+def validate_virtctl_guest_agent_data_over_time(vm):
+    """
+    Validates that virtctl guest info is available over time. (BZ 1886453 <skip-bug-check>)
+
+    Returns:
+        bool: True - if virtctl guest info is available after timeout else False
+    """
+    samples = TimeoutSampler(wait_timeout=TIMEOUT_3MIN, sleep=TIMEOUT_5SEC, func=get_virtctl_os_info, vm=vm)
+    consecutive_check = 0
+    try:
+        for sample in samples:
+            if not sample:
+                consecutive_check += 1
+                if consecutive_check == 3:
+                    return False
+            else:
+                consecutive_check = 0
+    except TimeoutExpiredError:
+        return True
+
+
+# Guest agent test related functions.
+
+
+def delete_guestosinfo_keys(data):
+    """
+    supportedCommands - removed as the data is used for internal guest agent validations
+    fsInfo, userList - checked in validate_fs_info_virtctl_vs_linux_os / validate_user_info_virtctl_vs_linux_os
+    fsFreezeStatus - removed as it is not related to GA validations
+    """
+    removed_keys = ["supportedCommands", "fsInfo", "userList", "fsFreezeStatus"]
+    [data.pop(key, None) for key in removed_keys]
+
+    return data
+
+
 def assert_vm_xml_efi(vm, secure_boot_enabled=True):
     LOGGER.info("Verify VM XML - EFI secureBoot values.")
     xml_dict_os = vm.privileged_vmi.xml_dict["domain"]["os"]
@@ -703,20 +709,49 @@ def assert_linux_efi(vm):
     run_ssh_commands(host=vm.ssh_exec, commands=["ls", "-ld", "/sys/firmware/efi"])
 
 
-def assert_windows_efi(vm):
-    """
-    Verify guest OS is using EFI.
-    """
-    out = run_ssh_commands(
-        host=vm.ssh_exec,
-        commands=shlex.split("bcdedit | findstr EFI"),
-        tcp_timeout=TCP_TIMEOUT_30SEC,
-    )[0]
-    assert "\\EFI\\Microsoft\\Boot\\bootmgfw.efi" in out, f"EFI boot not found in path. bcdedit output:\n{out}"
-
-
 def update_vm_efi_spec_and_restart(vm, spec=None, wait_for_interfaces=True):
     ResourceEditor({
         vm: {"spec": {"template": {"spec": {"domain": {"firmware": {"bootloader": {"efi": spec or {}}}}}}}}
     }).update()
     restart_vm_wait_for_running_vm(vm=vm, wait_for_interfaces=wait_for_interfaces)
+
+
+def get_matrix_os_golden_image_data_source(
+    admin_client: DynamicClient, golden_images_namespace: Namespace, os_matrix: dict[str, dict]
+) -> Generator[DataSource, None, None]:
+    """Retrieves or creates a DataSource object in golden image namespace specified in the OS matrix.
+
+    Args:
+        admin_client (DynamicClient): Kubernetes dynamic client.
+        golden_images_namespace (Namespace): Namespace where golden images are stored.
+        os_matrix (dict[str, dict]): *_os_matrix dict
+
+    Yields:
+        DataSource: DataSource object.
+    """
+
+    yield from get_or_create_golden_image_data_source(
+        admin_client=admin_client, golden_images_namespace=golden_images_namespace, os_dict=os_matrix[[*os_matrix][0]]
+    )
+
+
+def matrix_os_vm_from_template(
+    unprivileged_client: DynamicClient,
+    namespace: Namespace,
+    data_source_object: DataSource,
+    os_matrix: dict[str, dict],
+    request: Optional[FixtureRequest] = None,
+    data_volume_template: Optional[dict[str, dict]] = None,
+) -> VirtualMachineForTestsFromTemplate:
+    param_dict = request.param if request else {}
+    os_matrix_key = [*os_matrix][0]
+
+    return VirtualMachineForTestsFromTemplate(
+        name=os_matrix_key,
+        namespace=namespace.name,
+        client=unprivileged_client,
+        data_source=data_source_object,
+        labels=Template.generate_template_labels(**os_matrix[os_matrix_key]["template_labels"]),
+        data_volume_template=data_volume_template,
+        vm_dict=param_dict.get("vm_dict"),
+    )

@@ -13,10 +13,8 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 from tests.os_params import (
     RHEL_LATEST,
     RHEL_LATEST_LABELS,
-    RHEL_LATEST_OS,
     WINDOWS_LATEST,
     WINDOWS_LATEST_LABELS,
-    WINDOWS_LATEST_OS,
 )
 from tests.virt.utils import running_sleep_in_linux
 from utilities.constants import OS_PROC_NAME, TIMEOUT_30SEC
@@ -39,6 +37,17 @@ pytestmark = [
 LOGGER = logging.getLogger(__name__)
 
 
+def node_filter(pod, schedulable_nodes):
+    nodes_for_test = list(
+        filter(
+            lambda node: node.name != pod.node.name,
+            schedulable_nodes,
+        )
+    )
+    assert len(nodes_for_test) > 0, "No available nodes."
+    return nodes_for_test
+
+
 def drain_using_console(admin_client, source_node, vm):
     with running_sleep_in_linux(vm=vm):
         with node_mgmt_console(admin_client=admin_client, node=source_node, node_mgmt="drain"):
@@ -59,17 +68,6 @@ def drain_using_console_windows(admin_client, source_node, vm):
         )
 
 
-def node_filter(pod, schedulable_nodes):
-    nodes_for_test = list(
-        filter(
-            lambda node: node.name != pod.node.name,
-            schedulable_nodes,
-        )
-    )
-    assert len(nodes_for_test) > 0, "No available nodes."
-    return nodes_for_test
-
-
 @pytest.fixture()
 def vm_container_disk_fedora(
     unprivileged_client,
@@ -82,33 +80,32 @@ def vm_container_disk_fedora(
         namespace=namespace.name,
         body=fedora_vm_body(name=name),
         client=unprivileged_client,
-        cpu_model=cpu_for_migration,
     ) as vm:
         running_vm(vm=vm)
         yield vm
 
 
-def get_migration_job(client, namespace):
-    for migration_job in VirtualMachineInstanceMigration.get(dyn_client=client, namespace=namespace):
+def get_migration_job(dyn_client, namespace):
+    for migration_job in VirtualMachineInstanceMigration.get(dyn_client=dyn_client, namespace=namespace):
         return migration_job
 
 
 @pytest.fixture()
-def no_migration_job(admin_client, golden_image_vm_instance_from_template_multi_storage_scope_class):
+def no_migration_job(admin_client, vm_for_test_from_template_scope_class):
     migration_job = get_migration_job(
-        client=admin_client,
-        namespace=golden_image_vm_instance_from_template_multi_storage_scope_class.namespace,
+        dyn_client=admin_client,
+        namespace=vm_for_test_from_template_scope_class.namespace,
     )
     if migration_job:
         migration_job.delete(wait=True)
 
 
-def migration_job_sampler(client, namespace):
+def migration_job_sampler(dyn_client, namespace):
     samples = TimeoutSampler(
         wait_timeout=TIMEOUT_30SEC,
         sleep=2,
         func=get_migration_job,
-        client=client,
+        dyn_client=dyn_client,
         namespace=namespace,
     )
     for sample in samples:
@@ -128,15 +125,10 @@ def test_node_drain_using_console_fedora(
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_multi_storage_scope_class,"
-    "golden_image_vm_instance_from_template_multi_storage_scope_class",
+    "golden_image_data_source_for_test_scope_class, vm_for_test_from_template_scope_class",
     [
         pytest.param(
-            {
-                "dv_name": RHEL_LATEST_OS,
-                "image": RHEL_LATEST["image_path"],
-                "dv_size": RHEL_LATEST["dv_size"],
-            },
+            {"os_dict": RHEL_LATEST},
             {
                 "vm_name": "rhel8-template-node-maintenance",
                 "template_labels": RHEL_LATEST_LABELS,
@@ -145,28 +137,23 @@ def test_node_drain_using_console_fedora(
     ],
     indirect=True,
 )
-@pytest.mark.usefixtures(
-    "skip_if_no_common_cpu",
-    "cluster_cpu_model_scope_class",
-    "skip_access_mode_rwo_scope_class",
-    "golden_image_data_volume_multi_storage_scope_class",
-)
+@pytest.mark.usefixtures("cluster_cpu_model_scope_class")
 @pytest.mark.ibm_bare_metal
 @pytest.mark.usefixtures("no_migration_job")
 class TestNodeMaintenanceRHEL:
     @pytest.mark.polarion("CNV-2292")
     def test_node_drain_using_console_rhel(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         admin_client,
     ):
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         drain_using_console(admin_client=admin_client, source_node=vm.privileged_vmi.virt_launcher_pod.node, vm=vm)
 
     @pytest.mark.polarion("CNV-4995")
     def test_migration_when_multiple_nodes_unschedulable_using_console_rhel(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         schedulable_nodes,
         admin_client,
     ):
@@ -183,7 +170,7 @@ class TestNodeMaintenanceRHEL:
         3. Drain the Node, on which the VMI is present.
         4. Make sure the VMI is migrated to the other node.
         """
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         cordon_nodes = node_filter(
             pod=vm.privileged_vmi.virt_launcher_pod,
             schedulable_nodes=schedulable_nodes,
@@ -193,15 +180,10 @@ class TestNodeMaintenanceRHEL:
 
 
 @pytest.mark.parametrize(
-    "golden_image_data_volume_multi_storage_scope_class,"
-    "golden_image_vm_instance_from_template_multi_storage_scope_class",
+    "golden_image_data_source_for_test_scope_class, vm_for_test_from_template_scope_class",
     [
         pytest.param(
-            {
-                "dv_name": WINDOWS_LATEST_OS,
-                "image": WINDOWS_LATEST["image_path"],
-                "dv_size": WINDOWS_LATEST["dv_size"],
-            },
+            {"os_dict": WINDOWS_LATEST},
             {
                 "vm_name": "wind-template-node-cordon-and-drain",
                 "template_labels": WINDOWS_LATEST_LABELS,
@@ -211,22 +193,17 @@ class TestNodeMaintenanceRHEL:
     ],
     indirect=True,
 )
-@pytest.mark.usefixtures(
-    "skip_if_no_common_modern_cpu",
-    "skip_access_mode_rwo_scope_class",
-    "cluster_modern_cpu_model_scope_class",
-    "golden_image_data_volume_multi_storage_scope_class",
-)
+@pytest.mark.usefixtures("cluster_modern_cpu_model_scope_class")
 @pytest.mark.ibm_bare_metal
 @pytest.mark.usefixtures("no_migration_job")
 class TestNodeCordonAndDrain:
     @pytest.mark.polarion("CNV-2048")
     def test_node_drain_template_windows(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         admin_client,
     ):
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         drain_using_console_windows(
             admin_client=admin_client, source_node=vm.privileged_vmi.virt_launcher_pod.node, vm=vm
         )
@@ -234,10 +211,10 @@ class TestNodeCordonAndDrain:
     @pytest.mark.polarion("CNV-4906")
     def test_node_cordon_template_windows(
         self,
-        golden_image_vm_instance_from_template_multi_storage_scope_class,
+        vm_for_test_from_template_scope_class,
         admin_client,
     ):
-        vm = golden_image_vm_instance_from_template_multi_storage_scope_class
+        vm = vm_for_test_from_template_scope_class
         with node_mgmt_console(
             admin_client=admin_client,
             node=vm.privileged_vmi.virt_launcher_pod.node,
@@ -245,7 +222,7 @@ class TestNodeCordonAndDrain:
         ):
             with pytest.raises(TimeoutExpiredError):
                 migration_job_sampler(
-                    client=admin_client,
+                    dyn_client=admin_client,
                     namespace=vm.namespace,
                 )
                 pytest.fail("Cordon of a Node should not trigger VMI migration.")
