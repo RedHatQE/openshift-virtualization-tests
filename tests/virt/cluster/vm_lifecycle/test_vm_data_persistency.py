@@ -22,6 +22,7 @@ from utilities.constants import (
     TIMEOUT_2MIN,
     TIMEOUT_5MIN,
     TIMEOUT_30MIN,
+    TIMEOUT_30SEC,
 )
 from utilities.ssp import get_windows_timezone
 from utilities.virt import (
@@ -206,7 +207,7 @@ def run_os_command(vm, command):
         return run_ssh_commands(
             host=vm.ssh_exec,
             commands=shlex.split(command),
-            timeout=5,
+            timeout=TIMEOUT_30SEC,
             tcp_timeout=TCP_TIMEOUT_30SEC,
         )[0]
     except ProxyCommandFailure:
