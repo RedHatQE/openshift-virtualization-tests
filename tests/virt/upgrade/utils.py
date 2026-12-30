@@ -46,7 +46,9 @@ def verify_vms_ssh_connectivity(vms_list):
 
     for vm in vms_list:
         try:
-            wait_for_ssh_connectivity(vm=vm, timeout=ssh_timeout, tcp_timeout=ssh_timeout)
+            # Only the polling budget is set; the default per-attempt TCP timeout keeps the
+            # attempt deadline (tcp + io + grace) small enough for a retry within the budget.
+            wait_for_ssh_connectivity(vm=vm, timeout=ssh_timeout)
         except TimeoutExpiredError as exp:
             ssh_failed[vm.name] = exp
 

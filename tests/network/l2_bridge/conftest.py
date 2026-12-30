@@ -26,6 +26,7 @@ from utilities.network import (
     network_device,
     network_nad,
 )
+from utilities.virt import start_vm_and_wait_for_ssh_connectivity
 
 #: Test setup example (third octet is random)
 #       .........                                                                                    ..........
@@ -203,8 +204,17 @@ def l2_bridge_running_vm_a(
         node_selector=get_node_selector_dict(node_selector=worker_node1.hostname),
         dhcp_interface_config={"addresses": [f"{interface_ip_addresses[2]}/24"]},
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
+        # Guest interfaces are numbered by spec interface order: eth1..eth4 follow l2_bridge_all_nads,
+        # matching the cloud-init network data keys built by bridge_attached_vm.
+        start_vm_and_wait_for_ssh_connectivity(
+            vm=vm,
+            ip_addresses_by_spec_net_name={
+                l2_bridge_all_nads[0]: [str(interface_ip_addresses[0])],
+                l2_bridge_all_nads[1]: [str(interface_ip_addresses[1])],
+                dhcp_nad.name: [str(interface_ip_addresses[2])],
+                l2_bridge_all_nads[3]: [str(interface_ip_addresses[3])],
+            },
+        )
         yield vm
 
 
@@ -230,8 +240,18 @@ def l2_bridge_running_vm_b(namespace, worker_node2, l2_bridge_all_nads, unprivil
         node_selector=get_node_selector_dict(node_selector=worker_node2.hostname),
         dhcp_interface_config={"dhcp4": False},
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
+        # Guest interfaces are numbered by spec interface order: eth1..eth4 follow l2_bridge_all_nads,
+        # matching the cloud-init network data keys built by bridge_attached_vm. The eth3 (DHCP)
+        # interface is configured without addresses, so no address is expected on it.
+        start_vm_and_wait_for_ssh_connectivity(
+            vm=vm,
+            ip_addresses_by_spec_net_name={
+                l2_bridge_all_nads[0]: [str(interface_ip_addresses[0])],
+                l2_bridge_all_nads[1]: [str(interface_ip_addresses[1])],
+                l2_bridge_all_nads[2]: [],
+                l2_bridge_all_nads[3]: [str(interface_ip_addresses[3])],
+            },
+        )
         yield vm
 
 

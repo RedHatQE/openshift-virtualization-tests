@@ -14,6 +14,7 @@ from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
     fetch_pid_from_linux_vm,
+    start_vm_and_wait_for_ssh_connectivity,
     vm_console_run_commands,
 )
 
@@ -29,9 +30,10 @@ def create_flat_overlay_vm(
     worker_node_hostname=None,
 ):
     networks = {nad_name: nad_name}
+    eth1_address = random_ipv4_address(net_seed=0, host_address=host_ip_suffix)
     network_data = {
         "ethernets": {
-            "eth1": {"addresses": [str(random_ipv4_address(net_seed=0, host_address=host_ip_suffix))]},
+            "eth1": {"addresses": [str(eth1_address)]},
         }
     }
     cloud_init_data = compose_cloud_init_data_dict(network_data=network_data)
@@ -45,8 +47,10 @@ def create_flat_overlay_vm(
         cloud_init_data=cloud_init_data,
         node_selector=get_node_selector_dict(node_selector=worker_node_hostname),
     ) as vm:
-        vm.start(wait=True)
-        vm.wait_for_agent_connected()
+        start_vm_and_wait_for_ssh_connectivity(
+            vm=vm,
+            ip_addresses_by_spec_net_name={nad_name: [str(eth1_address.ip)]},
+        )
         yield vm
 
 
