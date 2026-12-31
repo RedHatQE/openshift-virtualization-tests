@@ -7,6 +7,7 @@ import logging
 
 import pytest
 from ocp_resources.datavolume import DataVolume
+from ocp_resources.network_attachment_definition import OVNOverlayNetworkAttachmentDefinition
 from ocp_resources.resource import Resource
 from pytest_testconfig import py_config
 
@@ -22,39 +23,26 @@ from tests.storage.utils import (
 )
 from utilities.constants import Images
 from utilities.constants.images import OS_FLAVOR_FEDORA
-from utilities.constants.networking import LINUX_BRIDGE
+from utilities.constants.networking import FLAT_OVERLAY_STR
 from utilities.constants.storage import REGISTRY_STR
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_50MIN
 from utilities.infra import NON_EXIST_URL
-from utilities.network import network_device, network_nad
 from utilities.storage import construct_datavolume_source_dict, create_dv, sc_volume_binding_mode_is_wffc
 from utilities.virt import VirtualMachineForTests, running_vm, vm_instance_from_template, wait_for_windows_vm
 
 LOGGER = logging.getLogger(__name__)
-BRIDGE_NAME = "br1-dv"
 DEFAULT_DV_SIZE = Images.Cirros.DEFAULT_DV_SIZE
 
 
 @pytest.fixture()
-def bridge_on_node(admin_client):
-    """Create a Linux Bridge network device and yield it."""
-    with network_device(
-        interface_type=LINUX_BRIDGE,
-        nncp_name=BRIDGE_NAME,
-        interface_name=BRIDGE_NAME,
-        client=admin_client,
-    ) as br:
-        yield br
-
-
-@pytest.fixture()
-def linux_nad(admin_client, namespace, bridge_on_node):
-    """Create a Linux Bridge Network Attachment Definition (NAD) and yield it."""
-    with network_nad(
-        namespace=namespace,
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{BRIDGE_NAME}-nad",
-        interface_name=bridge_on_node.bridge_name,
+def overlay_nad(admin_client, namespace):
+    """Create an OVN-Kubernetes Layer2 overlay Network Attachment Definition (NAD) and yield it."""
+    nad_name = "dv-overlay-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
     ) as nad:
         yield nad
@@ -210,7 +198,7 @@ def dvs_and_vms_from_public_registry(unprivileged_client, namespace, storage_cla
 
 
 @pytest.fixture()
-def importer_pod_annotations(admin_client, namespace, linux_nad):
+def importer_pod_annotations(admin_client, namespace, overlay_nad):
     """Create a DV with multus annotation and yield the importer pod annotations."""
     with create_dv(
         dv_name="dv-annotation",
@@ -219,7 +207,7 @@ def importer_pod_annotations(admin_client, namespace, linux_nad):
         url=QUAY_FEDORA_CONTAINER_IMAGE,
         size=Images.Fedora.DEFAULT_DV_SIZE,
         storage_class=py_config["default_storage_class"],
-        annotations={f"{Resource.ApiGroup.K8S_V1_CNI_CNCF_IO}/networks": linux_nad.name},
+        annotations={f"{Resource.ApiGroup.K8S_V1_CNI_CNCF_IO}/networks": overlay_nad.name},
         client=namespace.client,
     ) as dv:
         importer_pod = wait_dv_and_get_importer(dv=dv, admin_client=admin_client)
