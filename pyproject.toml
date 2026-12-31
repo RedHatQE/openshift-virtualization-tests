@@ -155,6 +155,7 @@ dev = [
 # Transitive CVE minimum-version floors (via openshift-python-wrapper/fastmcp); do not remove
 constraint-dependencies = [
   "authlib>=1.9.1",
+  "certifi>=2026.11.20",
   "dnspython>=2.9.2",
   "httpx2>=2.18.4",
   "python-multipart>=0.0.30",
