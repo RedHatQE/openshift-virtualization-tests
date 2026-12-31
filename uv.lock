@@ -7,6 +7,7 @@ constraints = [
     { name = "authlib", specifier = ">=1.9.1" },
     { name = "dnspython", specifier = ">=2.9.2" },
     { name = "httpx2", specifier = ">=2.18.4" },
+    { name = "oauthlib", specifier = ">=4.0.1" },
     { name = "python-multipart", specifier = ">=0.0.30" },
     { name = "rich-rst", specifier = ">=2.0.0" },
 ]
