@@ -178,8 +178,8 @@ class TestPrimaryUdn:
 
         Preconditions:
             - Running under-test VM with its primary interface attached to a primary UDN
-            - Ping from the under-test VM to an egress destination outside the cluster
-              (8.8.8.8), getting replies
+            - Ping from the under-test VM to an egress destination outside the cluster,
+              getting replies
 
         Steps:
             1. Live-migrate the under-test VM and wait for the migration to complete
