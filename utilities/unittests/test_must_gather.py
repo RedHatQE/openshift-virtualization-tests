@@ -10,6 +10,7 @@ import pytest
 
 from utilities.must_gather import (
     collect_must_gather,
+    get_must_gather_image,
     get_must_gather_output_dir,
     get_must_gather_output_file,
     run_must_gather,
@@ -248,3 +249,45 @@ class TestCollectMustGather:
 
         with pytest.raises(OSError, match="Cannot write file"):
             collect_must_gather("/tmp/test", "quay.io/test/image")
+
+
+class TestGetMustGatherImage:
+    """Test cases for get_must_gather_image function"""
+
+    def test_returns_image_of_first_must_gather_entry(self):
+        """The first related image whose name contains must-gather is returned."""
+        related_images = [
+            {"name": "some-image", "image": "quay.io/test/some:latest"},
+            {"name": "must-gather-image", "image": "quay.io/test/must-gather:latest"},
+            {"name": "cnv-must-gather-debug", "image": "quay.io/test/debug-gather:latest"},
+        ]
+
+        assert get_must_gather_image(related_images=related_images) == "quay.io/test/must-gather:latest", (
+            "Expected the image of the first entry whose name contains must-gather"
+        )
+
+    def test_matches_a_name_that_is_a_full_image_reference(self):
+        """On OLM v1 most related image names are image references, which contain the image name."""
+        related_images = [
+            {"name": "", "image": "registry.redhat.io/hco-bundle-registry@sha256:aaa"},
+            {
+                "name": "registry.redhat.io/cnv/cnv-must-gather-rhel9@sha256:bbb",
+                "image": "registry.redhat.io/cnv/cnv-must-gather-rhel9@sha256:bbb",
+            },
+        ]
+
+        assert get_must_gather_image(related_images=related_images) == (
+            "registry.redhat.io/cnv/cnv-must-gather-rhel9@sha256:bbb"
+        ), "Expected a name holding a full image reference to match"
+
+    def test_accepts_a_generator(self):
+        """A single-use iterable still lists the names in the error."""
+        related_images = ({"name": name, "image": f"quay.io/{name}"} for name in ("a", "b"))
+
+        with pytest.raises(ValueError, match=r"\['a', 'b'\]"):
+            get_must_gather_image(related_images=related_images)
+
+    def test_raises_when_no_must_gather_image(self):
+        """No must-gather entry raises a ValueError that lists the names."""
+        with pytest.raises(ValueError, match="No must-gather image"):
+            get_must_gather_image(related_images=[{"name": "some-image", "image": "quay.io/test/some:latest"}])

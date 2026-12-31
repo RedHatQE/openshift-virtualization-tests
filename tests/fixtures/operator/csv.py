@@ -5,7 +5,7 @@ from packaging.version import parse
 from pytest_testconfig import config as py_config
 
 import utilities.hco
-from utilities.constants.hco import HCO_SUBSCRIPTION, OLM_V1
+from utilities.constants.hco import CNV_NOT_INSTALLED, CNV_OPERATOR_PACKAGE_NAME, HCO_SUBSCRIPTION, OLM_V1
 from utilities.infra import get_clusterversion, get_subscription
 from utilities.operator import (
     disable_default_sources_in_operatorhub,
@@ -65,6 +65,19 @@ def csv_scope_session(admin_client, hco_namespace, installing_cnv):
 @pytest.fixture(scope="session")
 def cnv_install_kind():
     return py_config["cnv_install_kind"]
+
+
+@pytest.fixture(scope="session")
+def cnv_bundle_metadata(installing_cnv, cnv_install_kind):
+    if installing_cnv:
+        return py_config["cnv_bundle_metadata"]
+    if cnv_install_kind == CNV_NOT_INSTALLED:
+        raise ValueError(
+            f"CNV is not installed: no ClusterExtension for package {CNV_OPERATOR_PACKAGE_NAME} and no Subscription "
+            f"{py_config['hco_subscription'] or HCO_SUBSCRIPTION} in namespace {py_config['hco_namespace']} "
+            "were found at session start"
+        )
+    return py_config["cnv_bundle_metadata"]
 
 
 @pytest.fixture(scope="session")

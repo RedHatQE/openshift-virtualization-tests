@@ -16,8 +16,9 @@ from pytest_testconfig import config as py_config
 import utilities.hco
 import utilities.infra
 from utilities.cluster import cache_admin_client
+from utilities.constants.hco import OLM_V1
 from utilities.constants.timeouts import TIMEOUT_10MIN, TIMEOUT_20MIN
-from utilities.must_gather import run_must_gather
+from utilities.must_gather import get_must_gather_image, run_must_gather
 
 LOGGER = logging.getLogger(__name__)
 BASE_DIRECTORY_NAME = "tests-collected-info"
@@ -135,19 +136,25 @@ def collect_vnc_screenshot_for_vms(vm: VirtualMachine) -> None:
 
 
 def _get_cnv_must_gather_image(admin_client: DynamicClient) -> str:
-    """Resolve the CNV must-gather image from the installed HCO CSV.
+    """Resolve the CNV must-gather image of the CNV that was installed when the session started.
+
+    On OLM v1 there is no CSV, so the image comes from the bundle metadata resolved in ``pytest_sessionstart``. On
+    OLM v0 it comes from the live CSV (upgrade lanes change the CSV during the session).
 
     Args:
-        admin_client: Cluster admin client used to query the CSV.
+        admin_client: Cluster admin client used to query the CSV (OLM v0 only).
 
     Returns:
         The must-gather container image URL.
     """
+    if py_config["cnv_install_kind"] == OLM_V1:
+        return get_must_gather_image(related_images=py_config["cnv_bundle_metadata"]["related_images"])
+
     cnv_csv = utilities.hco.get_installed_hco_csv(
         admin_client=admin_client,
         hco_namespace=Namespace(client=admin_client, name=py_config["hco_namespace"]),
     )
-    return [image["image"] for image in cnv_csv.instance.spec.relatedImages if "must-gather" in image["name"]][0]
+    return get_must_gather_image(related_images=cnv_csv.instance.spec.relatedImages)
 
 
 def collect_must_gather_for_vm(vm: VirtualMachine, admin_client: DynamicClient | None = None) -> None:

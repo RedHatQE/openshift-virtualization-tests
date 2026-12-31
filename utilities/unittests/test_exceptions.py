@@ -8,6 +8,8 @@ import pytest
 
 from utilities.exceptions import (
     ClusterSanityError,
+    CnvBundleMetadataResolutionError,
+    CnvBundleNotFoundInCatalogError,
     CnvInstallStateError,
     DataVolumeConditionMessageNotFoundError,
     MigrationFailedError,
@@ -67,6 +69,16 @@ class TestResourceExceptions:
         """Test CnvInstallStateError can be raised and keeps its message"""
         with pytest.raises(CnvInstallStateError, match="Test error"):
             raise CnvInstallStateError("Test error")
+
+    @pytest.mark.parametrize(
+        "exception_class",
+        [CnvBundleNotFoundInCatalogError, CnvBundleMetadataResolutionError],
+        ids=["bundle-not-found", "metadata-resolution"],
+    )
+    def test_cnv_bundle_errors_are_install_state_errors(self, exception_class):
+        """Test the bundle metadata errors are caught where CnvInstallStateError is caught"""
+        with pytest.raises(CnvInstallStateError, match="Test error"):
+            raise exception_class("Test error")
 
 
 class TestMissingEnvironmentVariableError:

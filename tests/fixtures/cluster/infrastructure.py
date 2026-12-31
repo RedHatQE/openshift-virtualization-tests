@@ -35,6 +35,7 @@ def cluster_info(
     cnv_current_version,
     hco_image,
     cnv_install_kind,
+    cnv_bundle_metadata,
     ocs_current_version,
     kubevirt_resource_scope_session,
     workers_type,
@@ -46,10 +47,12 @@ def cluster_info(
             run_virtctl_command(command=["version"])[1].strip().splitlines()
         )
 
+    cnv_bundle_line = "" if installing_cnv else f"\tCNV bundle: {cnv_bundle_metadata['name']}\n"
     LOGGER.info(
         f"{title}"
         f"\tOpenshift version: {openshift_current_version}\n"
         f"\tCNV install kind: {cnv_install_kind}\n"
+        f"{cnv_bundle_line}"
         f"\tCNV version: {cnv_current_version}\n"
         f"\tHCO image: {hco_image}\n"
         f"\tOCS version: {ocs_current_version}\n"

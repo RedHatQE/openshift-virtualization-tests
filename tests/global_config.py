@@ -89,6 +89,7 @@ bridge_tuning = "cnv-tuning"
 
 version_explorer_url = ""
 cnv_install_kind = ""  # set in pytest_sessionstart; "" = not detected (e.g. --collect-only)
+cnv_bundle_metadata: dict[str, Any] = {}  # set in pytest_sessionstart (CnvBundleMetadata); {} under --install
 server_url = ""  # Send --tc=server_url:<url> to override servers URL
 servers = {
     "https_server": f"https://{{server}}/{BASE_ARTIFACTORY_LOCATION}/",

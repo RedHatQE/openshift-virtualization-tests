@@ -25,6 +25,7 @@ from packaging.version import Version
 from pyhelper_utils.shell import run_command
 from pytest import Item
 from pytest_testconfig import config as py_config
+from timeout_sampler import TimeoutExpiredError
 
 import utilities.cluster
 
@@ -33,7 +34,7 @@ import utilities.infra  # noqa
 from libs.storage.config import StorageClassConfig
 from utilities.bitwarden import get_cnv_tests_secret_by_name
 from utilities.constants.architecture import AMD_64
-from utilities.constants.hco import HCO_SUBSCRIPTION
+from utilities.constants.hco import CNV_NOT_INSTALLED, HCO_SUBSCRIPTION
 from utilities.constants.namespaces import NamespacesNames
 from utilities.constants.pytest import (
     CNV_INSTALL_STATE_FAILURE,
@@ -50,10 +51,15 @@ from utilities.data_collector import (
 )
 from utilities.database import Database
 from utilities.debug import remote_debugger_enabled, remote_post_mortem
-from utilities.exceptions import CnvInstallStateError, MissingEnvironmentVariableError, StorageSanityError
+from utilities.exceptions import (
+    CnvInstallStateError,
+    MissingEnvironmentVariableError,
+    ResourceMissingFieldError,
+    StorageSanityError,
+)
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
-from utilities.operator import get_cnv_install_kind
+from utilities.operator import get_cnv_bundle_metadata, get_cnv_install_kind
 from utilities.pytest_utils import (
     INI_MARKER_COUNT_KEY,
     _inject_failure_junit,
@@ -830,7 +836,12 @@ def pytest_sessionstart(session):
                 hco_namespace_name=py_config["hco_namespace"],
                 subscription_name=py_config["hco_subscription"] or HCO_SUBSCRIPTION,
             )
-        except CnvInstallStateError as install_state_error:
+            cnv_bundle_metadata = {}
+            if cnv_install_kind != CNV_NOT_INSTALLED and not session.config.getoption("--install"):
+                cnv_bundle_metadata = get_cnv_bundle_metadata(
+                    client=admin_client, install_kind=cnv_install_kind, hco_namespace_name=py_config["hco_namespace"]
+                )
+        except (CnvInstallStateError, ResourceMissingFieldError, TimeoutExpiredError) as install_state_error:
             exit_pytest_execution(
                 log_message=f"Could not determine the CNV install state: {install_state_error}",
                 return_code=CNV_INSTALL_STATE_FAILURE,
@@ -838,7 +849,9 @@ def pytest_sessionstart(session):
                 filename="cnv_install_state_failure.txt",
                 admin_client=admin_client,
             )
+        # written only after both detection and bundle metadata resolution succeeded
         py_config["cnv_install_kind"] = cnv_install_kind
+        py_config["cnv_bundle_metadata"] = cnv_bundle_metadata
         if not session.config.getoption("--skip-artifactory-check"):
             py_config["server_url"] = py_config["server_url"] or get_artifactory_server_url(
                 cluster_host_url=admin_client.configuration.host, session=session
