@@ -534,7 +534,7 @@ class TestVmVnicInfo:
         https://github.com/RedHatQE/openshift-virtualization-tests-design-docs/blob/main/stps/sig-network/hotpluggable-nad-ref.md
 
         Preconditions:
-            - Two Network Attachment Definitions (NAD-A, NAD-B) with different VLANs on the same Linux bridge
+            - Two secondary OVN-Kubernetes Layer2 Network Attachment Definitions (NAD-A, NAD-B)
             - Running VM with a secondary bridge interface attached to NAD-A
 
         Steps:

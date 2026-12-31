@@ -1,9 +1,13 @@
+from __future__ import annotations
+
 import logging
+from typing import TYPE_CHECKING
 
 import bitmath
 import pytest
 from ocp_resources.data_source import DataSource
 from ocp_resources.deployment import Deployment
+from ocp_resources.network_attachment_definition import OVNOverlayNetworkAttachmentDefinition
 from ocp_resources.pod import Pod
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.storage_class import StorageClass
@@ -52,7 +56,7 @@ from utilities.constants.components import (
 )
 from utilities.constants.images import OS_FLAVOR_FEDORA
 from utilities.constants.instance_types import U1_SMALL
-from utilities.constants.networking import IPV4_STR
+from utilities.constants.networking import FLAT_OVERLAY_STR, IPV4_STR
 from utilities.constants.timeouts import (
     TIMEOUT_2MIN,
     TIMEOUT_3MIN,
@@ -90,6 +94,12 @@ from utilities.virt import (
     running_vm,
 )
 from utilities.vnc_utils import VNCConnection
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+    from kubernetes.dynamic import DynamicClient
+    from ocp_resources.namespace import Namespace
 
 LOGGER = logging.getLogger(__name__)
 MINIMUM_QEMU_GUEST_AGENT_VERSION_FOR_GUEST_LOAD_METRICS = "9.6"
@@ -679,11 +689,45 @@ def deleted_vmi_sync_total_vm(vm_for_migration_metrics_test):
     vm_for_migration_metrics_test.delete(wait=True)
 
 
+@pytest.fixture(scope="module")
+def nad_swap_overlay_nad_a(
+    admin_client: DynamicClient,
+    namespace: Namespace,
+) -> Generator[OVNOverlayNetworkAttachmentDefinition]:
+    # IPAM-less layer2 overlay; test validates vNIC metric labels only.
+    nad_name = "nad-swap-overlay-a"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
+        client=admin_client,
+    ) as nad:
+        yield nad
+
+
+@pytest.fixture(scope="module")
+def nad_swap_overlay_nad_b(
+    admin_client: DynamicClient,
+    namespace: Namespace,
+) -> Generator[OVNOverlayNetworkAttachmentDefinition]:
+    # IPAM-less layer2 overlay; test validates vNIC metric labels only.
+    nad_name = "nad-swap-overlay-b"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
+        client=admin_client,
+    ) as nad:
+        yield nad
+
+
 @pytest.fixture(scope="class")
 def vm_for_nad_swap_test(
     unprivileged_client,
     namespace,
-    bridge_nad_a,
+    nad_swap_overlay_nad_a,
 ):
     vm_name = "vm-nad-swap-vnic-info"
     spec = base_vmspec()
@@ -695,7 +739,7 @@ def vm_for_nad_swap_test(
     )
     spec.template.spec.networks = [
         Network(name="default", pod={}),
-        Network(name=_NAD_SWAP_SECONDARY_IFACE, multus=Multus(networkName=bridge_nad_a.name)),
+        Network(name=_NAD_SWAP_SECONDARY_IFACE, multus=Multus(networkName=nad_swap_overlay_nad_a.name)),
     ]
     with fedora_vm(namespace=namespace.name, name=vm_name, client=unprivileged_client, spec=spec) as vm:
         vm.start(wait=True)
@@ -705,11 +749,11 @@ def vm_for_nad_swap_test(
 @pytest.fixture(scope="class")
 def post_nad_swap_vm(
     vm_for_nad_swap_test,
-    bridge_nad_b,
+    nad_swap_overlay_nad_b,
 ):
     update_nad_references(
         vm=vm_for_nad_swap_test,
-        nad_name_by_net={_NAD_SWAP_SECONDARY_IFACE: bridge_nad_b.name},
+        nad_name_by_net={_NAD_SWAP_SECONDARY_IFACE: nad_swap_overlay_nad_b.name},
     )
     yield vm_for_nad_swap_test
 
@@ -717,7 +761,7 @@ def post_nad_swap_vm(
 @pytest.fixture(scope="class")
 def expected_vnic_info_after_swap(
     post_nad_swap_vm,
-    bridge_nad_b,
+    nad_swap_overlay_nad_b,
 ):
     vm_interfaces = post_nad_swap_vm.instance.spec.template.spec.domain.devices.interfaces
     secondary_interface = next(iface for iface in vm_interfaces if iface["name"] == _NAD_SWAP_SECONDARY_IFACE)
@@ -726,5 +770,5 @@ def expected_vnic_info_after_swap(
         "vnic_name": _NAD_SWAP_SECONDARY_IFACE,
         BINDING_NAME: binding_info[BINDING_NAME],
         BINDING_TYPE: binding_info[BINDING_TYPE],
-        "network": bridge_nad_b.name,
+        "network": nad_swap_overlay_nad_b.name,
     }
