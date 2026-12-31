@@ -1,6 +1,6 @@
 import pytest
 
-pytestmark = [pytest.mark.sno, pytest.mark.s390x, pytest.mark.skip_must_gather_collection]
+pytestmark = [pytest.mark.sno, pytest.mark.s390x, pytest.mark.skip_must_gather_collection, pytest.mark.olm_v0_only]
 
 
 def test_stable_channel_in_manifest(kubevirt_package_manifest_channels):

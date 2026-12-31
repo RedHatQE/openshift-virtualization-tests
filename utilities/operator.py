@@ -34,7 +34,6 @@ from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 import utilities.infra
 from utilities.constants.cluster import BASE_EXCEPTIONS_DICT
 from utilities.constants.components import (
-    MANAGED_BY_LABEL_KEY,
     MANAGED_BY_LABEL_VALUE_OLM,
     MANAGED_BY_LABEL_VALUE_OLM_V1,
 )
@@ -801,7 +800,7 @@ def get_cnv_install_kind(client: DynamicClient, hco_namespace_name: str, subscri
     # Fallback to the CE packageName scan for --install windows where the Deployment doesn't exist yet.
     try:
         deployment = Deployment(client=client, name="hco-operator", namespace=hco_namespace_name)
-        managed_by = deployment.instance.metadata.labels.get(MANAGED_BY_LABEL_KEY)
+        managed_by = deployment.instance.metadata.labels.get("app.kubernetes.io/managed-by")
         if managed_by == MANAGED_BY_LABEL_VALUE_OLM_V1:
             return OLM_V1
         if managed_by == MANAGED_BY_LABEL_VALUE_OLM:

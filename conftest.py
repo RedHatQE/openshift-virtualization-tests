@@ -73,6 +73,7 @@ from utilities.pytest_utils import (
     filter_hpp_tests,
     filter_multiarch_tests,
     filter_ocs_tests,
+    filter_olm_v0_only_tests,
     filter_post_test_alerts_tests,
     filter_sno_only_tests,
     filter_upgrade_tests,
@@ -636,6 +637,7 @@ def pytest_collection_modifyitems(session, config, items):
     items[:] = filter_multiarch_tests(items=items, config=config)
     items[:] = filter_hpp_tests(items=items, config=config)
     items[:] = filter_ocs_tests(items=items, config=config)
+    items[:] = filter_olm_v0_only_tests(items=items, config=config)
     items[:] = mark_nmstate_dependent_tests(items=items)
     items[:] = mark_multi_nic_tests(items=items)
 
