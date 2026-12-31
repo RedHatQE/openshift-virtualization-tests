@@ -182,7 +182,7 @@ def single_metric_vm(single_metrics_namespace, unprivileged_client):
 
 
 @pytest.fixture()
-def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client):
+def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_client, cpu_for_migration):
     """Yield a running Linux VM that no other test shares, so it can be stopped, deleted,
     recreated or migrated. The context manager deletes the VM by name at teardown.
     """
@@ -191,6 +191,7 @@ def vm_for_info_metric_uid_lifecycle(single_metrics_namespace, unprivileged_clie
         name=name,
         namespace=single_metrics_namespace.name,
         body=fedora_vm_body(name=name),
+        cpu_model=cpu_for_migration,
         client=unprivileged_client,
     ) as vm:
         running_vm(vm=vm)

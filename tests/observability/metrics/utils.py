@@ -573,7 +573,7 @@ def get_metric_labels_non_empty_value(prometheus: Prometheus, metric_name: str) 
         LOGGER.info(f"Metric value of: {metric_name} is: {sample}, expected value: non empty value.")
         raise
     # Unreachable at runtime (TimeoutSampler raises on timeout); mypy cannot know that, so it needs
-    # an explicit raise to see that every path returns a str.
+    # an explicit raise to see that every path returns a value.
     raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty value")
 
 
@@ -605,7 +605,7 @@ def get_metric_uid(prometheus: Prometheus, metric_name: str) -> str:
         LOGGER.error(f"Metric {metric_name} did not report a non-empty uid, last result: {sample}")
         raise
     # Unreachable at runtime (TimeoutSampler raises on timeout); mypy cannot know that, so it needs
-    # an explicit raise to see that every path returns a str.
+    # an explicit raise to see that every path returns a value.
     raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a non-empty uid")
 
 
@@ -667,7 +667,7 @@ def wait_for_fresh_metric_uid(prometheus: Prometheus, metric_name: str, since: f
         LOGGER.error(f"Metric {metric_name} did not report a fresh sample since {since}, last result: {sample}")
         raise
     # Unreachable at runtime (TimeoutSampler raises on timeout); mypy cannot know that, so it needs
-    # an explicit raise to see that every path returns a str.
+    # an explicit raise to see that every path returns a value.
     raise TimeoutExpiredError(value=f"Metric {metric_name} did not report a fresh sample since {since}")
 
 
