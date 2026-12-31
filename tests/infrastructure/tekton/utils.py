@@ -77,13 +77,6 @@ def wait_for_tekton_resource_availability(tekton_namespace, tekton_resource_kind
         raise
 
 
-def get_component_image_digest(component_name, csv_object):
-    for img in csv_object.instance.spec.relatedImages:
-        if component_name in img["image"]:
-            return img["image"]
-    raise ValueError(f"Component image digest for {component_name} not found")
-
-
 def yaml_files_in_dir(root_dir, sub_dir):
     dir_path = os.path.join(root_dir, sub_dir)
     assert os.path.exists(dir_path), f"Directory '{dir_path}' does not exist"

@@ -23,7 +23,7 @@ from tests.storage.checkups.constants import (
     STORAGE_CHECKUP_STR,
 )
 from tests.storage.checkups.utils import update_storage_profile
-from tests.utils import create_cirros_vm, get_image_from_csv
+from tests.utils import create_cirros_vm, get_image_from_related_images
 from utilities.constants.cluster import VALUE_STR
 from utilities.constants.storage import BIND_IMMEDIATE_ANNOTATION, OUTDATED, WILDCARD_CRON_EXPRESSION, StorageClassNames
 from utilities.constants.timeouts import TIMEOUT_10MIN
@@ -91,10 +91,10 @@ def checkup_cluster_reader(checkups_namespace, checkup_role_binding, checkup_ser
 
 
 @pytest.fixture(scope="package")
-def checkup_image_url(csv_related_images_scope_session):
-    return get_image_from_csv(
+def checkup_image_url(cnv_related_images_scope_session):
+    return get_image_from_related_images(
         image_string=KUBEVIRT_STORAGE_CHECKUP,
-        csv_related_images=csv_related_images_scope_session,
+        related_images=cnv_related_images_scope_session,
     )
 
 

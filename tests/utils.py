@@ -150,12 +150,12 @@ def wait_for_cr_labels_change(expected_value, component, timeout=TIMEOUT_10MIN):
         raise
 
 
-def get_image_from_csv(image_string, csv_related_images):
-    for image in csv_related_images:
+def get_image_from_related_images(image_string, related_images):
+    for image in related_images:
         if image_string in image["image"]:
             return image["image"]
 
-    raise ResourceNotFoundError(f"no image with the string {image_string} was found in the csv_dict")
+    raise ResourceNotFoundError(f"no image with the string {image_string} was found in the CNV bundle related images")
 
 
 def hotplug_spec_vm_and_verify_hotplug(vm, client, sockets=None, memory_guest=None):

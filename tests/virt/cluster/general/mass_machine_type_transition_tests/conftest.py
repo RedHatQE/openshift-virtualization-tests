@@ -4,7 +4,7 @@ from ocp_resources.job import Job
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.service_account import ServiceAccount
 
-from tests.utils import get_image_from_csv
+from tests.utils import get_image_from_related_images
 from tests.virt.constants import MachineTypesNames
 from utilities.constants import Images
 from utilities.constants.timeouts import TIMEOUT_2MIN
@@ -20,13 +20,13 @@ def kubevirt_api_lifecycle_automation_job(
     admin_client,
     namespace,
     kubevirt_api_lifecycle_namespace,
-    csv_related_images_scope_session,
+    cnv_related_images_scope_session,
 ):
     container = {
         "name": KUBEVIRT_API_LIFECYCLE_AUTOMATION,
-        "image": get_image_from_csv(
+        "image": get_image_from_related_images(
             image_string=KUBEVIRT_API_LIFECYCLE_AUTOMATION,
-            csv_related_images=csv_related_images_scope_session,
+            related_images=cnv_related_images_scope_session,
         ),
         "imagePullPolicy": "Always",
         "env": [

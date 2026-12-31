@@ -7,8 +7,10 @@ from pytest_testconfig import config as py_config
 import utilities.hco
 from utilities.constants.hco import CNV_NOT_INSTALLED, CNV_OPERATOR_PACKAGE_NAME, HCO_SUBSCRIPTION, OLM_V1
 from utilities.infra import get_clusterversion, get_subscription
+from utilities.must_gather import get_must_gather_image
 from utilities.operator import (
     disable_default_sources_in_operatorhub,
+    get_cnv_bundle_metadata,
     get_cnv_cluster_extension_version,
     get_hco_csv_name_by_version,
 )
@@ -81,6 +83,18 @@ def cnv_bundle_metadata(installing_cnv, cnv_install_kind):
 
 
 @pytest.fixture(scope="session")
+def current_cnv_bundle_metadata(admin_client, hco_namespace, cnv_install_kind):
+    """The CNV bundle that is installed when this fixture is first requested.
+
+    ``cnv_bundle_metadata`` is the state at session start. This one is resolved on first use instead, so it follows an
+    upgrade that ran earlier in the same session, as the CSV-based fixtures did.
+    """
+    return get_cnv_bundle_metadata(
+        client=admin_client, install_kind=cnv_install_kind, hco_namespace_name=hco_namespace.name
+    )
+
+
+@pytest.fixture(scope="session")
 def cnv_current_version(admin_client, installing_cnv, hco_namespace, cnv_install_kind):
     if installing_cnv:
         return "CNV not yet installed."
@@ -109,23 +123,19 @@ def cnv_subscription_scope_session(
 
 
 @pytest.fixture(scope="session")
-def csv_related_images_scope_session(csv_scope_session):
-    return csv_scope_session.instance.spec.relatedImages
+def cnv_related_images_scope_session(current_cnv_bundle_metadata):
+    return current_cnv_bundle_metadata["related_images"]
 
 
 @pytest.fixture(scope="package")
-def must_gather_image_url(csv_scope_session):
-    LOGGER.info(f"Csv name is : {csv_scope_session.name}")
-    must_gather_image = [
-        image["image"] for image in csv_scope_session.instance.spec.relatedImages if "must-gather" in image["name"]
-    ]
-    assert must_gather_image, (
-        f"Csv: {csv_scope_session.name}, "
-        f"related images: {csv_scope_session.instance.spec.relatedImages} "
-        "does not have must gather image."
+def must_gather_image_url(admin_client, hco_namespace, cnv_install_kind):
+    # Resolved per package, not from the session-start snapshot: post-upgrade must-gather tests need the image of the
+    # CNV version installed now.
+    bundle_metadata = get_cnv_bundle_metadata(
+        client=admin_client, install_kind=cnv_install_kind, hco_namespace_name=hco_namespace.name
     )
-
-    return must_gather_image[0]
+    LOGGER.info(f"CNV bundle name is: {bundle_metadata['name']}")
+    return get_must_gather_image(related_images=bundle_metadata["related_images"])
 
 
 @pytest.fixture(scope="module")
