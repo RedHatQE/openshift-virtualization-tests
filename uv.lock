@@ -1451,7 +1451,7 @@ requires-dist = [
     { name = "pyvmomi", specifier = ">=8.0.3.0.1" },
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "requests", specifier = ">=2.32.3" },
-    { name = "sh", specifier = ">=2.1.0" },
+    { name = "sh", specifier = ">=2.2.4" },
     { name = "shortuuid", specifier = ">=1.0.13" },
     { name = "soupsieve", specifier = ">=3.0" },
     { name = "sqlalchemy", specifier = ">=2.0.36" },
