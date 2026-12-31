@@ -33,8 +33,10 @@ import utilities.infra  # noqa
 from libs.storage.config import StorageClassConfig
 from utilities.bitwarden import get_cnv_tests_secret_by_name
 from utilities.constants.architecture import AMD_64
+from utilities.constants.hco import HCO_SUBSCRIPTION
 from utilities.constants.namespaces import NamespacesNames
 from utilities.constants.pytest import (
+    CNV_INSTALL_STATE_FAILURE,
     QUARANTINED,
     SETUP_ERROR,
 )
@@ -48,9 +50,10 @@ from utilities.data_collector import (
 )
 from utilities.database import Database
 from utilities.debug import remote_debugger_enabled, remote_post_mortem
-from utilities.exceptions import MissingEnvironmentVariableError, StorageSanityError
+from utilities.exceptions import CnvInstallStateError, MissingEnvironmentVariableError, StorageSanityError
 from utilities.junit_ai_utils import enrich_junit_xml, setup_ai_analysis
 from utilities.logger import setup_logging
+from utilities.operator import get_cnv_install_kind
 from utilities.pytest_utils import (
     INI_MARKER_COUNT_KEY,
     _inject_failure_junit,
@@ -59,6 +62,7 @@ from utilities.pytest_utils import (
     config_default_storage_class,
     deploy_run_in_progress_config_map,
     deploy_run_in_progress_namespace,
+    exit_pytest_execution,
     filter_deprecated_api_tests,
     filter_hpp_tests,
     filter_multiarch_tests,
@@ -820,6 +824,21 @@ def pytest_sessionstart(session):
         py_config["cluster_service_network"] = Network(
             client=admin_client, name="cluster"
         ).instance.status.serviceNetwork
+        try:
+            cnv_install_kind = get_cnv_install_kind(
+                client=admin_client,
+                hco_namespace_name=py_config["hco_namespace"],
+                subscription_name=py_config["hco_subscription"] or HCO_SUBSCRIPTION,
+            )
+        except CnvInstallStateError as install_state_error:
+            exit_pytest_execution(
+                log_message=f"Could not determine the CNV install state: {install_state_error}",
+                return_code=CNV_INSTALL_STATE_FAILURE,
+                message="Could not determine the CNV install state",
+                filename="cnv_install_state_failure.txt",
+                admin_client=admin_client,
+            )
+        py_config["cnv_install_kind"] = cnv_install_kind
         if not session.config.getoption("--skip-artifactory-check"):
             py_config["server_url"] = py_config["server_url"] or get_artifactory_server_url(
                 cluster_host_url=admin_client.configuration.host, session=session

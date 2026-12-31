@@ -34,6 +34,7 @@ def cluster_info(
     openshift_current_version,
     cnv_current_version,
     hco_image,
+    cnv_install_kind,
     ocs_current_version,
     kubevirt_resource_scope_session,
     workers_type,
@@ -48,6 +49,7 @@ def cluster_info(
     LOGGER.info(
         f"{title}"
         f"\tOpenshift version: {openshift_current_version}\n"
+        f"\tCNV install kind: {cnv_install_kind}\n"
         f"\tCNV version: {cnv_current_version}\n"
         f"\tHCO image: {hco_image}\n"
         f"\tOCS version: {ocs_current_version}\n"

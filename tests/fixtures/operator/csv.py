@@ -5,9 +5,13 @@ from packaging.version import parse
 from pytest_testconfig import config as py_config
 
 import utilities.hco
-from utilities.constants.hco import HCO_SUBSCRIPTION
+from utilities.constants.hco import HCO_SUBSCRIPTION, OLM_V1
 from utilities.infra import get_clusterversion, get_subscription
-from utilities.operator import disable_default_sources_in_operatorhub, get_hco_csv_name_by_version
+from utilities.operator import (
+    disable_default_sources_in_operatorhub,
+    get_cnv_cluster_extension_version,
+    get_hco_csv_name_by_version,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,14 +63,22 @@ def csv_scope_session(admin_client, hco_namespace, installing_cnv):
 
 
 @pytest.fixture(scope="session")
-def cnv_current_version(installing_cnv, csv_scope_session):
+def cnv_install_kind():
+    return py_config["cnv_install_kind"]
+
+
+@pytest.fixture(scope="session")
+def cnv_current_version(admin_client, installing_cnv, hco_namespace, cnv_install_kind):
     if installing_cnv:
         return "CNV not yet installed."
-    if csv_scope_session:
-        version = csv_scope_session.instance.spec.version
-        if not version:
-            raise ValueError("CSV spec.version is missing (field is optional in schema).")
-        return version
+    if cnv_install_kind == OLM_V1:
+        return get_cnv_cluster_extension_version(client=admin_client)
+    version = utilities.hco.get_installed_hco_csv(
+        admin_client=admin_client, hco_namespace=hco_namespace
+    ).instance.spec.version
+    if not version:
+        raise ValueError("CSV spec.version is missing (field is optional in schema).")
+    return version
 
 
 @pytest.fixture(scope="session")

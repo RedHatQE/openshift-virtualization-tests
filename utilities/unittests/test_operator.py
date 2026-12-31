@@ -2,13 +2,15 @@
 
 """Unit tests for operator module"""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from timeout_sampler import TimeoutExpiredError
 
 # Import after setting up mocks to avoid circular dependency
+from utilities.constants.hco import CNV_NOT_INSTALLED, CNV_OPERATOR_PACKAGE_NAME, OLM_V0, OLM_V1
+from utilities.exceptions import CnvInstallStateError
 from utilities.operator import (
     TIMEOUT_75MIN,
     approve_install_plan,
@@ -21,8 +23,14 @@ from utilities.operator import (
     create_subscription,
     determine_upgrade_stream,
     disable_default_sources_in_operatorhub,
+    find_cnv_cluster_extension,
     get_catalog_source,
+    get_cluster_extension_catalog,
     get_cluster_operator_status_conditions,
+    get_cnv_catalog_image,
+    get_cnv_cluster_extension,
+    get_cnv_cluster_extension_version,
+    get_cnv_install_kind,
     get_failed_cluster_operator,
     get_hco_csv_name_by_version,
     get_install_plan_from_subscription,
@@ -1836,3 +1844,323 @@ class TestDetermineUpgradeStream:
         # semantically newer, so none of the x/y/z-stream branches fire.
         with pytest.raises(ValueError, match="Unknown upgrade stream"):
             determine_upgrade_stream(current_version="4.15.1", target_version="4.15.1.post1")
+
+
+# ============================================================================
+# OLM v1 INSTALL KIND DETECTION AND CLUSTER EXTENSION HELPERS
+# ============================================================================
+
+
+def _make_cluster_extension(name, package_name=CNV_OPERATOR_PACKAGE_NAME, catalog_spec=None):
+    """ClusterExtension mock with the fields the helpers read."""
+    cluster_extension = MagicMock()
+    cluster_extension.name = name
+    cluster_extension.instance.spec.source.catalog.packageName = package_name
+    cluster_extension.instance.to_dict.return_value = {"spec": {"source": {"catalog": catalog_spec or {}}}}
+    return cluster_extension
+
+
+def _make_resource_with_status(status, kind="ClusterCatalog", name="test-resource"):
+    """Resource mock whose instance holds the given status."""
+    resource = MagicMock()
+    resource.kind = kind
+    resource.name = name
+    resource.instance.to_dict.return_value = {"status": status}
+    return resource
+
+
+class TestFindCnvClusterExtension:
+    """Test cases for find_cnv_cluster_extension function"""
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_returns_the_cnv_cluster_extension(self, mock_cluster_extension_class):
+        """The extension of the CNV package is returned and other packages are ignored."""
+        cnv_extension = _make_cluster_extension(name="cnv")
+        other_extension = _make_cluster_extension(name="other", package_name="other-operator")
+        mock_cluster_extension_class.get.return_value = [other_extension, cnv_extension]
+        client = MagicMock()
+
+        assert find_cnv_cluster_extension(client=client) is cnv_extension, (
+            "Expected the ClusterExtension of the CNV package"
+        )
+        mock_cluster_extension_class.get.assert_called_once_with(client=client)
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_returns_none_without_cnv_extension(self, mock_cluster_extension_class):
+        """No extension for the CNV package gives None."""
+        mock_cluster_extension_class.get.return_value = [
+            _make_cluster_extension(name="other", package_name="other-operator")
+        ]
+
+        assert find_cnv_cluster_extension(client=MagicMock()) is None, "Expected no ClusterExtension"
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_two_cnv_extensions_raise(self, mock_cluster_extension_class):
+        """Two extensions of the CNV package are an invalid install state."""
+        mock_cluster_extension_class.get.return_value = [
+            _make_cluster_extension(name="first"),
+            _make_cluster_extension(name="second"),
+        ]
+
+        with pytest.raises(CnvInstallStateError, match="first.*second"):
+            find_cnv_cluster_extension(client=MagicMock())
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_unserved_crd_returns_none(self, mock_cluster_extension_class):
+        """A cluster that does not serve the ClusterExtension API has no CNV extension."""
+        mock_cluster_extension_class.get.side_effect = ResourceNotFoundError("no ClusterExtension kind")
+
+        assert find_cnv_cluster_extension(client=MagicMock()) is None, "Expected no ClusterExtension"
+
+
+class TestGetCnvClusterExtension:
+    """Test cases for get_cnv_cluster_extension function"""
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_returns_the_cnv_cluster_extension(self, mock_cluster_extension_class):
+        """The extension of the CNV package is returned."""
+        cnv_extension = _make_cluster_extension(name="cnv")
+        mock_cluster_extension_class.get.return_value = [cnv_extension]
+
+        assert get_cnv_cluster_extension(client=MagicMock()) is cnv_extension, (
+            "Expected the ClusterExtension of the CNV package"
+        )
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_absent_extension_raises(self, mock_cluster_extension_class):
+        """No extension for the CNV package raises ResourceNotFoundError."""
+        mock_cluster_extension_class.get.return_value = []
+
+        with pytest.raises(ResourceNotFoundError, match=CNV_OPERATOR_PACKAGE_NAME):
+            get_cnv_cluster_extension(client=MagicMock())
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_unserved_crd_is_not_tolerated(self, mock_cluster_extension_class):
+        """Callers that already know CNV uses OLM v1 get the discovery error."""
+        mock_cluster_extension_class.get.side_effect = ResourceNotFoundError("no ClusterExtension kind")
+
+        with pytest.raises(ResourceNotFoundError, match="no ClusterExtension kind"):
+            get_cnv_cluster_extension(client=MagicMock())
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_two_cnv_extensions_raise(self, mock_cluster_extension_class):
+        """Two extensions of the CNV package are an invalid install state."""
+        mock_cluster_extension_class.get.return_value = [
+            _make_cluster_extension(name="first"),
+            _make_cluster_extension(name="second"),
+        ]
+
+        with pytest.raises(CnvInstallStateError):
+            get_cnv_cluster_extension(client=MagicMock())
+
+
+class TestGetCnvInstallKind:
+    """Test cases for get_cnv_install_kind function"""
+
+    @pytest.fixture()
+    def mock_find_cluster_extension(self):
+        with patch("utilities.operator.find_cnv_cluster_extension") as mock_find:
+            yield mock_find
+
+    @pytest.fixture()
+    def mock_subscription_class(self):
+        with patch("utilities.operator.Subscription") as mock_subscription:
+            yield mock_subscription
+
+    @pytest.mark.parametrize(
+        ("cluster_extension", "subscription_instance", "expected_kind"),
+        [
+            pytest.param(MagicMock(), None, OLM_V1, id="cluster-extension-only"),
+            pytest.param(None, MagicMock(), OLM_V0, id="subscription-only"),
+            pytest.param(None, None, CNV_NOT_INSTALLED, id="neither"),
+        ],
+    )
+    def test_detects_install_kind(
+        self,
+        mock_find_cluster_extension,
+        mock_subscription_class,
+        cluster_extension,
+        subscription_instance,
+        expected_kind,
+    ):
+        """The kind follows which of the CNV ClusterExtension and Subscription exists."""
+        mock_find_cluster_extension.return_value = cluster_extension
+        mock_subscription_class.return_value.exists = subscription_instance
+        client = MagicMock()
+
+        assert (
+            get_cnv_install_kind(client=client, hco_namespace_name="openshift-cnv", subscription_name="hco-sub")
+            == expected_kind
+        ), f"Expected install kind {expected_kind}"
+        mock_subscription_class.assert_called_once_with(client=client, name="hco-sub", namespace="openshift-cnv")
+
+    def test_both_raise(self, mock_find_cluster_extension, mock_subscription_class):
+        """A ClusterExtension and a Subscription together are an invalid install state."""
+        mock_find_cluster_extension.return_value = MagicMock()
+        mock_subscription_class.return_value.exists = MagicMock()
+
+        with pytest.raises(CnvInstallStateError, match="both OLM v1.*and OLM v0"):
+            get_cnv_install_kind(client=MagicMock(), hco_namespace_name="openshift-cnv", subscription_name="hco-sub")
+
+    def test_unserved_subscription_crd_counts_as_absent(self, mock_find_cluster_extension, mock_subscription_class):
+        """A cluster that does not serve the Subscription API has no OLM v0 install."""
+        mock_find_cluster_extension.return_value = MagicMock()
+        type(mock_subscription_class.return_value).exists = PropertyMock(
+            side_effect=ResourceNotFoundError("no Subscription kind")
+        )
+
+        assert (
+            get_cnv_install_kind(client=MagicMock(), hco_namespace_name="openshift-cnv", subscription_name="hco-sub")
+            == OLM_V1
+        ), "Expected OLM v1 when only the ClusterExtension is found"
+
+    @patch("utilities.operator.ClusterExtension")
+    def test_both_crds_unserved_means_not_installed(self, mock_cluster_extension_class, mock_subscription_class):
+        """A cluster serving neither API has no CNV install."""
+        mock_cluster_extension_class.get.side_effect = ResourceNotFoundError("no ClusterExtension kind")
+        type(mock_subscription_class.return_value).exists = PropertyMock(
+            side_effect=ResourceNotFoundError("no Subscription kind")
+        )
+
+        assert (
+            get_cnv_install_kind(client=MagicMock(), hco_namespace_name="openshift-cnv", subscription_name="hco-sub")
+            == CNV_NOT_INSTALLED
+        ), "Expected CNV to be reported as not installed when neither OLM API is served"
+
+    def test_other_subscription_errors_propagate(self, mock_find_cluster_extension, mock_subscription_class):
+        """Only the unserved-API error is tolerated; anything else surfaces."""
+        mock_find_cluster_extension.return_value = None
+        type(mock_subscription_class.return_value).exists = PropertyMock(side_effect=RuntimeError("API unavailable"))
+
+        with pytest.raises(RuntimeError, match="API unavailable"):
+            get_cnv_install_kind(client=MagicMock(), hco_namespace_name="openshift-cnv", subscription_name="hco-sub")
+
+
+class TestGetClusterExtensionCatalog:
+    """Test cases for get_cluster_extension_catalog function"""
+
+    @patch("utilities.operator.ClusterCatalog")
+    def test_selects_catalog_by_match_labels(self, mock_cluster_catalog_class):
+        """The selector matchLabels become an exact label selector and the single match is returned."""
+        cluster_catalog = MagicMock()
+        mock_cluster_catalog_class.get.return_value = [cluster_catalog]
+        cluster_extension = _make_cluster_extension(
+            name="cnv",
+            catalog_spec={
+                "selector": {"matchLabels": {"olm.operatorframework.io/metadata.name": "hco-clustercatalog"}}
+            },
+        )
+        client = MagicMock()
+
+        assert get_cluster_extension_catalog(client=client, cluster_extension=cluster_extension) is cluster_catalog, (
+            "Expected the single ClusterCatalog matched by the selector"
+        )
+        mock_cluster_catalog_class.get.assert_called_once_with(
+            client=client, label_selector="olm.operatorframework.io/metadata.name=hco-clustercatalog"
+        )
+
+    @patch("utilities.operator.ClusterCatalog")
+    def test_joins_multiple_match_labels(self, mock_cluster_catalog_class):
+        """Several matchLabels are all part of the label selector."""
+        mock_cluster_catalog_class.get.return_value = [MagicMock()]
+        cluster_extension = _make_cluster_extension(
+            name="cnv", catalog_spec={"selector": {"matchLabels": {"first": "1", "second": "2"}}}
+        )
+
+        get_cluster_extension_catalog(client=MagicMock(), cluster_extension=cluster_extension)
+
+        assert mock_cluster_catalog_class.get.call_args.kwargs["label_selector"] == "first=1,second=2", (
+            "Expected every matchLabels entry in the label selector"
+        )
+
+    @pytest.mark.parametrize(
+        "catalog_spec",
+        [
+            pytest.param({}, id="no-selector"),
+            pytest.param({"selector": {}}, id="empty-selector"),
+            pytest.param(
+                {"selector": {"matchExpressions": [{"key": "a", "operator": "Exists"}]}}, id="expressions-only"
+            ),
+            pytest.param(
+                {"selector": {"matchLabels": {"a": "b"}, "matchExpressions": [{"key": "a", "operator": "Exists"}]}},
+                id="labels-and-expressions",
+            ),
+        ],
+    )
+    def test_unsupported_selector_raises(self, catalog_spec):
+        """Only a selector made of matchLabels is supported."""
+        cluster_extension = _make_cluster_extension(name="cnv", catalog_spec=catalog_spec)
+
+        with pytest.raises(CnvInstallStateError, match="ClusterExtension cnv: only a spec.source.catalog.selector"):
+            get_cluster_extension_catalog(client=MagicMock(), cluster_extension=cluster_extension)
+
+    @pytest.mark.parametrize(
+        "matching_catalogs",
+        [
+            pytest.param([], id="no-match"),
+            pytest.param([MagicMock(), MagicMock()], id="two-matches"),
+        ],
+    )
+    @patch("utilities.operator.ClusterCatalog")
+    def test_not_exactly_one_catalog_raises(self, mock_cluster_catalog_class, matching_catalogs):
+        """Zero or several matching ClusterCatalogs are an invalid install state."""
+        mock_cluster_catalog_class.get.return_value = matching_catalogs
+        cluster_extension = _make_cluster_extension(name="cnv", catalog_spec={"selector": {"matchLabels": {"a": "b"}}})
+
+        with pytest.raises(CnvInstallStateError, match="expected exactly one ClusterCatalog"):
+            get_cluster_extension_catalog(client=MagicMock(), cluster_extension=cluster_extension)
+
+
+class TestGetCnvCatalogImage:
+    """Test cases for get_cnv_catalog_image function"""
+
+    @patch("utilities.operator.get_cluster_extension_catalog")
+    @patch("utilities.operator.get_cnv_cluster_extension")
+    def test_returns_resolved_image_ref(self, mock_get_cluster_extension, mock_get_catalog):
+        """The digest-pinned image of the selected catalog is returned."""
+        mock_get_catalog.return_value = _make_resource_with_status(
+            status={"resolvedSource": {"image": {"ref": "registry.example.com/catalog@sha256:abc"}}}
+        )
+        client = MagicMock()
+
+        assert get_cnv_catalog_image(client=client) == "registry.example.com/catalog@sha256:abc", (
+            "Expected status.resolvedSource.image.ref of the catalog"
+        )
+        mock_get_catalog.assert_called_once_with(
+            client=client, cluster_extension=mock_get_cluster_extension.return_value
+        )
+
+    @patch("utilities.operator.get_cluster_extension_catalog")
+    @patch("utilities.operator.get_cnv_cluster_extension")
+    def test_unresolved_catalog_raises(self, mock_get_cluster_extension, mock_get_catalog):
+        """A catalog that has not resolved its image yet raises."""
+        mock_get_catalog.return_value = _make_resource_with_status(status={"conditions": []}, name="hco-clustercatalog")
+
+        with pytest.raises(KeyError):
+            get_cnv_catalog_image(client=MagicMock())
+
+
+class TestGetCnvClusterExtensionVersion:
+    """Test cases for get_cnv_cluster_extension_version function"""
+
+    @patch("utilities.operator.get_cnv_cluster_extension")
+    def test_returns_installed_bundle_version(self, mock_get_cluster_extension):
+        """The version of the installed bundle is returned."""
+        mock_get_cluster_extension.return_value = _make_resource_with_status(
+            status={"install": {"bundle": {"name": "kubevirt-hyperconverged-operator.v5.1.0", "version": "5.1.0"}}},
+            kind="ClusterExtension",
+        )
+
+        assert get_cnv_cluster_extension_version(client=MagicMock()) == "5.1.0", (
+            "Expected status.install.bundle.version of the ClusterExtension"
+        )
+
+    @patch("utilities.operator.get_cnv_cluster_extension")
+    def test_extension_without_installed_bundle_raises(self, mock_get_cluster_extension):
+        """An extension that has not installed a bundle yet raises."""
+        mock_get_cluster_extension.return_value = _make_resource_with_status(
+            status={"conditions": []}, kind="ClusterExtension", name="kubevirt-hyperconverged"
+        )
+
+        with pytest.raises(KeyError):
+            get_cnv_cluster_extension_version(client=MagicMock())

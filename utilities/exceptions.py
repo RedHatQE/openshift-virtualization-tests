@@ -25,6 +25,10 @@ class ResourceMismatch(Exception):
     pass
 
 
+class CnvInstallStateError(Exception):
+    """The cluster state does not allow determining how CNV is installed (OLM v0 or OLM v1)."""
+
+
 class MissingEnvironmentVariableError(Exception):
     pass
 

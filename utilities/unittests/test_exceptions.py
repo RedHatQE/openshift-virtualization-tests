@@ -8,6 +8,7 @@ import pytest
 
 from utilities.exceptions import (
     ClusterSanityError,
+    CnvInstallStateError,
     DataVolumeConditionMessageNotFoundError,
     MigrationFailedError,
     MigrationStuckSchedulingError,
@@ -61,6 +62,11 @@ class TestResourceExceptions:
         """Test ResourceMismatch can be raised"""
         with pytest.raises(ResourceMismatch):
             raise ResourceMismatch("Test error")
+
+    def test_cnv_install_state_error(self):
+        """Test CnvInstallStateError can be raised and keeps its message"""
+        with pytest.raises(CnvInstallStateError, match="Test error"):
+            raise CnvInstallStateError("Test error")
 
 
 class TestMissingEnvironmentVariableError:

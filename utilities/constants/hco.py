@@ -1,7 +1,7 @@
 """HyperConverged Operator (HCO) configuration constants.
 
 Covers expected status conditions, upgrade stream identifiers, TLS security profile keys,
-feature gate key names, and the full CNV CRD list.
+feature gate key names, the full CNV CRD list, and HCO install identifiers (OLM v0/v1 install kind, package name).
 
 Not here:
 - HCO-managed component deployment/pod name strings → ``components.py``
@@ -64,6 +64,10 @@ DISABLE_MDEV_CONFIGURATION = "disableMDevConfiguration"
 RESOURCE_REQUIREMENTS_KEY_HCO_CR = "resourceRequirements"
 FEATURE_GATES = "featureGates"
 HCO_SUBSCRIPTION = "hco-operatorhub"
+OLM_V0 = "v0"
+OLM_V1 = "v1"
+CNV_NOT_INSTALLED = "none"
+CNV_OPERATOR_PACKAGE_NAME = "kubevirt-hyperconverged"
 IMAGE_CRON_STR = "image-cron"
 HCO_DEFAULT_CPU_MODEL_KEY = "defaultCPUModel"
 
