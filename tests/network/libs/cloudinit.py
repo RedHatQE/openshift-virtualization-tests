@@ -2,9 +2,11 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Final
 
 import yaml
+from pytest_testconfig import config as py_config
 
 from libs.net.apimachinery import dict_normalization_for_dataclass
 from libs.net.cluster import ipv4_supported_cluster, ipv6_supported_cluster
+from utilities.constants.images import OS_FLAVOR_FEDORA
 
 NETWORK_DATA: Final[str] = "networkData"
 
@@ -85,8 +87,23 @@ def format_cloud_config(userdata: UserData) -> str:
     Formats UserData as a cloud-init '#cloud-config' file.
     See: https://cloudinit.readthedocs.io/en/latest/explanation/format.html#headers-and-content-types
     """
-    body = yaml.safe_dump(todict(no_cloud=userdata), sort_keys=False)
+    return format_cloud_config_dict(user_data=todict(no_cloud=userdata))
+
+
+def format_cloud_config_dict(user_data: dict[str, Any]) -> str:
+    body = yaml.safe_dump(user_data, sort_keys=False)
     return f"#cloud-config\n{body}"
+
+
+def fedora_serial_console_user_data(runcmd: list[str] | None = None) -> str:
+    """Build userData for BaseVM guests using serial console (QE Fedora login + runcmd)."""
+    user_data_dict = todict(no_cloud=UserData(users=[], runcmd=runcmd or []))
+    login = py_config["os_login_param"][OS_FLAVOR_FEDORA]
+    user_data_dict["user"] = login["username"]
+    user_data_dict["password"] = login["password"]
+    user_data_dict["chpasswd"] = {"expire": False}
+    user_data_dict["ssh_pwauth"] = True
+    return format_cloud_config_dict(user_data=user_data_dict)
 
 
 def cloudinit(netdata: NetworkData) -> dict[str, Any]:

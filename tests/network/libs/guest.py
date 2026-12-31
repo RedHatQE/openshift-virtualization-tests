@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ipaddress
 import json
 import logging
@@ -10,6 +12,20 @@ if TYPE_CHECKING:
     from utilities.virt import VirtualMachineForTests
 
 LOGGER = logging.getLogger(__name__)
+
+
+def vm_console_shell_output(
+    vm: VirtualMachineForTests | BaseVirtualMachine,
+    command: str,
+    return_code_validation: bool = True,
+) -> str:
+    raw_lines = vm_console_run_commands(
+        vm=vm,
+        commands=[command],
+        return_code_validation=return_code_validation,
+    )[command]
+    stdout = [stripped for line in raw_lines[1:] if (stripped := line.strip()) and not stripped.startswith("[")]
+    return "\n".join(stdout)
 
 
 class ConsoleOutputParseError(Exception):
