@@ -142,6 +142,11 @@ dev = [
     "pytest-repeat>=0.9.4",
 ]
 
+[tool.uv]
+constraint-dependencies = [
+  "oauthlib>=4.0.1",
+]
+
 [tool.uv.sources]
 
 # Utilities Unit Testing Configuration
