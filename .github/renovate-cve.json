@@ -12,6 +12,8 @@
   "branchPrefix": "renovate-cve/",
   "baseBranchPatterns": ["main", "cnv-5.0", "cnv-4.23", "cnv-4.22"],
   "enabledManagers": ["pep621"],
+  "allowShellExecutorForPostUpgradeCommands": false,
+  "allowedCommands": ["^python3 /cve-patcher/update_pyproject_cve\\.py [A-Za-z0-9][A-Za-z0-9._-]* [0-9][A-Za-z0-9._+!-]*$"],
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
     "enabled": true,
@@ -32,6 +34,29 @@
     {
       "matchPackageNames": ["*"],
       "enabled": false
+    },
+    {
+      "matchManagers": ["pep621"],
+      "matchDepTypes": [
+        "project.dependencies",
+        "project.optional-dependencies",
+        "dependency-groups",
+        "uv.lock"
+      ],
+      "postUpgradeTasks": {
+        "commands": [
+          "python3 /cve-patcher/update_pyproject_cve.py {{{depName}}} {{{newVersion}}}"
+        ],
+        "fileFilters": [
+          "pyproject.toml",
+          "uv.lock"
+        ],
+        "executionMode": "update",
+        "installTools": {
+          "python": {},
+          "uv": {}
+        }
+      }
     }
   ]
 }
