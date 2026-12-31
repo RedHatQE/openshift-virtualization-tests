@@ -1,145 +1,101 @@
 import pytest
 from ocp_resources.network_addons_config import NetworkAddonsConfig
+from ocp_resources.network_attachment_definition import OVNOverlayNetworkAttachmentDefinition
 from ocp_resources.resource import ResourceEditor
 
 from libs.vm.oper import run_vm
 from tests.network.kubemacpool import utils as kmp_utils
-from utilities.constants.networking import KMP_VM_ASSIGNMENT_LABEL, LINUX_BRIDGE
-from utilities.data_utils import name_prefix
+from utilities.constants.networking import FLAT_OVERLAY_STR, KMP_VM_ASSIGNMENT_LABEL
 from utilities.hco import ResourceEditorValidateHCOReconcile
 from utilities.infra import create_ns, get_node_selector_dict
-from utilities.network import network_device, network_nad
 from utilities.virt import VirtualMachineForTests, fedora_vm_body
 
 
 @pytest.fixture(scope="module")
-def kubemacpool_bridge_device_name(index_number):
-    yield f"br{next(index_number)}test"
-
-
-@pytest.fixture(scope="module")
-def kubemacpool_bridge_device_worker_1(
-    nmstate_dependent_placeholder,
-    admin_client,
-    worker_node1,
-    kubemacpool_bridge_device_name,
-    hosts_common_available_ports,
-):
-    with network_device(
-        interface_type=LINUX_BRIDGE,
-        nncp_name=f"kubemacpool-{name_prefix(worker_node1.name)}",
-        interface_name=kubemacpool_bridge_device_name,
-        node_selector=get_node_selector_dict(node_selector=worker_node1.hostname),
-        ports=[hosts_common_available_ports[-1]],
-        client=admin_client,
-    ) as dev:
-        yield dev
-
-
-@pytest.fixture(scope="module")
-def kubemacpool_bridge_device_worker_2(
-    nmstate_dependent_placeholder,
-    admin_client,
-    worker_node2,
-    kubemacpool_bridge_device_name,
-    hosts_common_available_ports,
-):
-    with network_device(
-        interface_type=LINUX_BRIDGE,
-        nncp_name=f"kubemacpool-{name_prefix(worker_node2.name)}",
-        interface_name=kubemacpool_bridge_device_name,
-        node_selector=get_node_selector_dict(node_selector=worker_node2.hostname),
-        ports=[hosts_common_available_ports[-1]],
-        client=admin_client,
-    ) as dev:
-        yield dev
+def kubemacpool_net_prefix(index_number):
+    yield f"kmp-{next(index_number)}"
 
 
 @pytest.fixture(scope="module")
 def manual_mac_nad(
     admin_client,
     namespace,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
+    kubemacpool_net_prefix,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-manual-mac-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=namespace,
+    nad_name = f"{kubemacpool_net_prefix}-manual-mac-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
-    ) as manual_mac_nad:
-        yield manual_mac_nad
+    ) as nad:
+        yield nad
 
 
 @pytest.fixture(scope="module")
 def automatic_mac_nad(
     admin_client,
     namespace,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
+    kubemacpool_net_prefix,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-automatic-mac-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=namespace,
+    nad_name = f"{kubemacpool_net_prefix}-automatic-mac-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
-    ) as automatic_mac_nad:
-        yield automatic_mac_nad
+    ) as nad:
+        yield nad
 
 
 @pytest.fixture(scope="module")
 def manual_mac_out_of_pool_nad(
     admin_client,
     namespace,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
+    kubemacpool_net_prefix,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-manual-out-pool-mac-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=namespace,
+    nad_name = f"{kubemacpool_net_prefix}-manual-out-pool-mac-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
-    ) as manual_mac_out_pool_nad:
-        yield manual_mac_out_pool_nad
+    ) as nad:
+        yield nad
 
 
 @pytest.fixture(scope="module")
 def automatic_mac_tuning_net_nad(
     admin_client,
     namespace,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
+    kubemacpool_net_prefix,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-automatic-mac-tun-net-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=namespace,
+    nad_name = f"{kubemacpool_net_prefix}-automatic-mac-tun-net-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
-    ) as automatic_mac_tuning_net_nad:
-        yield automatic_mac_tuning_net_nad
+    ) as nad:
+        yield nad
 
 
 @pytest.fixture(scope="class")
 def disabled_ns_nad(
     admin_client,
+    kubemacpool_net_prefix,
     disabled_ns,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-{disabled_ns.name}-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=disabled_ns,
+    nad_name = f"{kubemacpool_net_prefix}-{disabled_ns.name}-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=disabled_ns.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
     ) as nad:
         yield nad
@@ -148,16 +104,15 @@ def disabled_ns_nad(
 @pytest.fixture(scope="class")
 def enabled_ns_nad(
     admin_client,
+    kubemacpool_net_prefix,
     kmp_enabled_ns,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-{kmp_enabled_ns.name}-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=kmp_enabled_ns,
+    nad_name = f"{kubemacpool_net_prefix}-{kmp_enabled_ns.name}-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=kmp_enabled_ns.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
     ) as nad:
         yield nad
@@ -166,16 +121,15 @@ def enabled_ns_nad(
 @pytest.fixture(scope="class")
 def no_label_ns_nad(
     admin_client,
+    kubemacpool_net_prefix,
     no_label_ns,
-    kubemacpool_bridge_device_worker_1,
-    kubemacpool_bridge_device_worker_2,
-    kubemacpool_bridge_device_name,
 ):
-    with network_nad(
-        nad_type=LINUX_BRIDGE,
-        nad_name=f"{kubemacpool_bridge_device_name}-{no_label_ns.name}-nad",
-        interface_name=kubemacpool_bridge_device_name,
-        namespace=no_label_ns,
+    nad_name = f"{kubemacpool_net_prefix}-{no_label_ns.name}-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=no_label_ns.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
     ) as nad:
         yield nad
@@ -201,7 +155,6 @@ def vm_a(
     namespace,
     all_nads,
     worker_node1,
-    kubemacpool_bridge_device_worker_1,
     mac_pool,
     unprivileged_client,
 ):
@@ -223,7 +176,6 @@ def vm_b(
     namespace,
     all_nads,
     worker_node2,
-    kubemacpool_bridge_device_worker_2,
     mac_pool,
     unprivileged_client,
 ):
