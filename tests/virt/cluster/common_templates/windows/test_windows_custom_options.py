@@ -1,6 +1,7 @@
 import shlex
 
 import pytest
+from ocp_resources.network_attachment_definition import OVNOverlayNetworkAttachmentDefinition
 from ocp_resources.persistent_volume_claim import PersistentVolumeClaim
 from ocp_resources.template import Template
 from ocp_resources.virtual_machine_instance_migration import (
@@ -14,14 +15,13 @@ from tests.os_params import (
     WINDOWS_2019_OS,
 )
 from utilities.constants import Images
-from utilities.constants.networking import LINUX_BRIDGE
+from utilities.constants.networking import FLAT_OVERLAY_STR
 from utilities.constants.timeouts import (
     TCP_TIMEOUT_30SEC,
     TIMEOUT_2MIN,
     TIMEOUT_12MIN,
 )
 from utilities.constants.virt import VIRTIO
-from utilities.network import network_device, network_nad
 from utilities.storage import get_storage_class_dict_from_matrix
 from utilities.virt import (
     VirtualMachineForTestsFromTemplate,
@@ -121,23 +121,13 @@ def initialize_and_format_windows_drive(vm, disk_number, partition_number, drive
 
 
 @pytest.fixture(scope="class")
-def windows_custom_bridge(admin_client):
-    with network_device(
-        interface_type=LINUX_BRIDGE,
-        nncp_name="br1-win-custom-nnc",
-        interface_name="br1-win-custom",
-        client=admin_client,
-    ) as br:
-        yield br
-
-
-@pytest.fixture(scope="class")
-def windows_custom_bridge_nad(admin_client, windows_custom_bridge, namespace):
-    with network_nad(
-        namespace=namespace,
-        nad_type=windows_custom_bridge.bridge_type,
-        nad_name="br1-win-custom-nad",
-        interface_name=(windows_custom_bridge.bridge_name),
+def windows_custom_overlay_nad(admin_client, namespace):
+    nad_name = "win-custom-overlay-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
     ) as nad:
         yield nad
@@ -161,7 +151,7 @@ def windows_custom_drive_d(unprivileged_client, namespace):
 
 @pytest.fixture(scope="class")
 def custom_windows_vm(
-    windows_custom_bridge_nad,
+    windows_custom_overlay_nad,
     windows_custom_drive_d,
     golden_image_data_volume_template_for_test_scope_class,
     unprivileged_client,
@@ -169,11 +159,11 @@ def custom_windows_vm(
 ):
     with CustomWindowsVM(
         name="custom-windows-vm",
-        namespace=windows_custom_bridge_nad.namespace,
+        namespace=windows_custom_overlay_nad.namespace,
         client=unprivileged_client,
         data_volume_template=golden_image_data_volume_template_for_test_scope_class,
         os_dict=WINDOWS_2019,
-        nad=windows_custom_bridge_nad,
+        nad=windows_custom_overlay_nad,
         drive_d_pvc=windows_custom_drive_d,
         cpu_model=modern_cpu_for_migration,
     ) as vm:
