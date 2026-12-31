@@ -5,6 +5,7 @@ from packaging.version import parse
 from pytest_testconfig import config as py_config
 
 import utilities.hco
+from utilities.constants.components import MANAGED_BY_LABEL_VALUE_OLM, MANAGED_BY_LABEL_VALUE_OLM_V1
 from utilities.constants.hco import CNV_NOT_INSTALLED, CNV_OPERATOR_PACKAGE_NAME, HCO_SUBSCRIPTION, OLM_V1
 from utilities.infra import get_clusterversion, get_subscription
 from utilities.must_gather import get_must_gather_image
@@ -67,6 +68,12 @@ def csv_scope_session(admin_client, hco_namespace, installing_cnv):
 @pytest.fixture(scope="session")
 def cnv_install_kind():
     return py_config["cnv_install_kind"]
+
+
+@pytest.fixture(scope="session")
+def operator_deployment_managed_by_label_value(cnv_install_kind):
+    # OLM v1 sets its own managed-by value on the operator Deployments; their pods and pod templates keep the OLM v0 one
+    return MANAGED_BY_LABEL_VALUE_OLM_V1 if cnv_install_kind == OLM_V1 else MANAGED_BY_LABEL_VALUE_OLM
 
 
 @pytest.fixture(scope="session")
