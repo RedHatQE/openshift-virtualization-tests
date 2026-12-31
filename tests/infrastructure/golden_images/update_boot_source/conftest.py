@@ -1,4 +1,5 @@
 import logging
+from copy import deepcopy
 
 import pytest
 from kubernetes.dynamic.exceptions import NotFoundError
@@ -71,23 +72,48 @@ def enabled_common_boot_image_import_feature_gate_scope_class(
 
 @pytest.fixture()
 def updated_hco_with_custom_data_import_cron_scope_function(
-    request, admin_client, hyperconverged_resource_scope_function
+    request,
+    admin_client,
+    golden_images_namespace,
+    hyperconverged_resource_scope_function,
 ):
     data_import_cron_dict = generate_data_import_cron_dict(
         name=request.param["data_import_cron_name"],
         source_url=request.param["data_import_cron_source_url"],
         managed_data_source_name=request.param["managed_data_source_name"],
     )
-    with ResourceEditorValidateHCOReconcile(
-        admin_client=admin_client,
-        patches={
-            hyperconverged_resource_scope_function: {
-                "spec": {"workloadSources": {"dataImportCronTemplates": [data_import_cron_dict]}}
-            }
-        },
-        list_resource_reconcile=[SSP, CDI],
-    ):
-        yield data_import_cron_dict
+    data_import_cron_name = data_import_cron_dict["metadata"]["name"]
+    managed_data_source_name = data_import_cron_dict["spec"]["managedDataSource"]
+    try:
+        with ResourceEditorValidateHCOReconcile(
+            admin_client=admin_client,
+            patches={
+                hyperconverged_resource_scope_function: {
+                    "spec": {"workloadSources": {"dataImportCronTemplates": [data_import_cron_dict]}}
+                }
+            },
+            list_resource_reconcile=[SSP, CDI],
+        ):
+            yield data_import_cron_dict
+        data_import_cron_deleted = DataImportCron(
+            client=admin_client,
+            name=data_import_cron_name,
+            namespace=golden_images_namespace.name,
+        ).wait_deleted()
+    finally:
+        data_source_deleted = DataSource(
+            client=admin_client,
+            name=managed_data_source_name,
+            namespace=golden_images_namespace.name,
+        ).clean_up()
+    failed_deletions = []
+    if not data_import_cron_deleted:
+        failed_deletions.append(f"DataImportCron {data_import_cron_name}")
+    if not data_source_deleted:
+        failed_deletions.append(f"DataSource {managed_data_source_name}")
+    assert not failed_deletions, (
+        f"Failed to delete {', '.join(failed_deletions)} in namespace {golden_images_namespace.name}"
+    )
 
 
 @pytest.fixture()
@@ -146,17 +172,12 @@ def updated_data_import_cron(
     updated_hco_with_custom_data_import_cron_scope_function,
     hyperconverged_resource_scope_function,
 ):
-    updated_hco_with_custom_data_import_cron_scope_function["spec"]["template"]["spec"]["source"]["registry"]["url"] = (
-        DEFAULT_FEDORA_REGISTRY_URL
-    )
+    updated_data_import_cron_dict = deepcopy(updated_hco_with_custom_data_import_cron_scope_function)
+    updated_data_import_cron_dict["spec"]["template"]["spec"]["source"]["registry"]["url"] = DEFAULT_FEDORA_REGISTRY_URL
     with ResourceEditor(
         patches={
             hyperconverged_resource_scope_function: {
-                "spec": {
-                    "workloadSources": {
-                        "dataImportCronTemplates": [updated_hco_with_custom_data_import_cron_scope_function]
-                    }
-                }
+                "spec": {"workloadSources": {"dataImportCronTemplates": [updated_data_import_cron_dict]}}
             }
         }
     ):
