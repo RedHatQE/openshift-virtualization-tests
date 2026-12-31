@@ -9,6 +9,7 @@ constraints = [
     { name = "httpx2", specifier = ">=2.18.4" },
     { name = "python-multipart", specifier = ">=0.0.30" },
     { name = "rich-rst", specifier = ">=2.0.0" },
+    { name = "soupsieve", specifier = ">=4.0" },
 ]
 
 [[package]]
