@@ -45,6 +45,7 @@ def updated_hco_crypto_policy(
         yield
 
 
+@pytest.mark.jira("CNV-103703", run=False)
 @pytest.mark.polarion("CNV-9331")
 def test_set_hco_crypto_policy(
     admin_client,
