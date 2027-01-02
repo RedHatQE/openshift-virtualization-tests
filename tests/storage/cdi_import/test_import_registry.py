@@ -190,14 +190,14 @@ def test_public_registry_data_volume_archive(unprivileged_client, namespace, sto
 
 @pytest.mark.polarion("CNV-5509")
 @pytest.mark.s390x
-def test_importer_pod_annotation(importer_pod_annotations, linux_nad):
+def test_importer_pod_annotation(importer_pod_annotations, overlay_nad):
     """Verify "k8s.v1.cni.cncf.io/networks" can be passed to the importer pod"""
     networks_annotation = f"{Resource.ApiGroup.K8S_V1_CNI_CNCF_IO}/networks"
     network_status_annotation = f"{Resource.ApiGroup.K8S_V1_CNI_CNCF_IO}/network-status"
 
     networks_value = importer_pod_annotations.get(networks_annotation)
-    assert networks_value == linux_nad.name, (
-        f"DV annotation is not passed to the importer pod. Expected: {linux_nad.name}, Found: {networks_value}"
+    assert networks_value == overlay_nad.name, (
+        f"DV annotation is not passed to the importer pod. Expected: {overlay_nad.name}, Found: {networks_value}"
     )
 
     network_status_value = importer_pod_annotations.get(network_status_annotation)
