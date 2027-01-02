@@ -105,11 +105,11 @@ def forklift_controller_udn_static_ip_patched(
 
 @pytest.fixture(scope="module")
 def source_hypervisor_secret(
-    admin_client: DynamicClient, mtv_namespace_scope_session: Namespace, source_hypervisor_data: dict
+    admin_client: DynamicClient, cudn_namespace: Namespace, source_hypervisor_data: dict
 ) -> Generator[Secret]:
     with Secret(
         name="source-hypervisor-creds",
-        namespace=mtv_namespace_scope_session.name,
+        namespace=cudn_namespace.name,
         string_data={
             "user": source_hypervisor_data["user"],
             "password": source_hypervisor_data["password"],
