@@ -121,6 +121,7 @@ class VMTcpClient(BaseTcpClient):
         self._vm = vm
         self._cmd += f" --bind-dev {bind_dev}" if bind_dev else ""
         self._cmd += f" --set-mss {maximum_segment_size}" if maximum_segment_size else ""
+        self._cmd += f" --logfile {self.client_log_path}"
 
     def __enter__(self) -> Self:
         self._vm.console(
@@ -137,6 +138,18 @@ class VMTcpClient(BaseTcpClient):
     @property
     def vm(self) -> BaseVirtualMachine:
         return self._vm
+
+    @property
+    def client_log_path(self) -> str:
+        return f"/tmp/iperf3-client-{self.server_port}.log"
+
+    def read_client_log(self) -> str:
+        log_command = f"cat {self.client_log_path} 2>/dev/null || true"
+        console_output = self._vm.console(
+            commands=[log_command],
+            timeout=_DEFAULT_CMD_TIMEOUT_SEC,
+        )
+        return "\n".join(console_output[log_command]).strip()
 
     def is_running(self) -> bool:
         return _is_process_running(vm=self._vm, cmd=self._cmd)

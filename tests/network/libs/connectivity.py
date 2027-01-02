@@ -1,4 +1,5 @@
 import ipaddress
+from re import search
 from typing import Final
 
 from timeout_sampler import TimeoutExpiredError, retry
@@ -75,3 +76,27 @@ def poll_tcp_connectivity(
         except TimeoutExpiredError:
             pass
     return reachable if expect_connectivity else not reachable
+
+
+def guest_negotiated_tcp_mss(tcp_client: VMTcpClient) -> int:
+    """Read negotiated TCP MSS for an active iperf3 client session.
+
+    Args:
+        tcp_client: Running iperf3 client on the guest under test.
+
+    Returns:
+        Negotiated TCP maximum segment size in bytes from the guest kernel.
+
+    Raises:
+        ValueError: Socket output contained no maximum segment size field.
+    """
+    peer_address = ipaddress.ip_address(address=tcp_client.server_ip)
+    ipv6_flag = "-6 " if peer_address.version == 6 else ""
+    dst_host = f"[{tcp_client.server_ip}]" if peer_address.version == 6 else tcp_client.server_ip
+    ss_command = f"ss {ipv6_flag}-H -ti dst {dst_host} dport = {tcp_client.server_port}"
+    console_output = tcp_client.vm.console(commands=[ss_command], timeout=10)
+    ss_output = "\n".join(next(iter(console_output.values()), []))
+    match = search(pattern=r"\bmss:(\d+)\b", string=ss_output)
+    if match is None:
+        raise ValueError(f"No TCP MSS in ss output:\n{ss_output}\niperf3 client log:\n{tcp_client.read_client_log()}")
+    return int(match.group(1))
