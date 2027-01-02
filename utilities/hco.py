@@ -95,15 +95,22 @@ class ResourceEditorValidateHCOReconcile(ResourceEditor):
         self.list_resource_reconcile = list_resource_reconcile or []
         LOGGER.info(f"Patches: {self.patches}")
 
-    def update(self, backup_resources=False):
-        super().update(backup_resources=backup_resources)
-        if self.wait_for_reconcile_post_update:
-            wait_for_hco_conditions(
-                admin_client=self.admin_client,
-                hco_namespace=self.hco_namespace,
-                consecutive_checks_count=self._consecutive_checks_count,
-                list_dependent_crs_to_check=self.list_resource_reconcile,
-            )
+    def update(self, backup_resources: bool = False) -> None:
+        try:
+            super().update(backup_resources=backup_resources)
+            if self.wait_for_reconcile_post_update:
+                wait_for_hco_conditions(
+                    admin_client=self.admin_client,
+                    hco_namespace=self.hco_namespace,
+                    consecutive_checks_count=self._consecutive_checks_count,
+                    list_dependent_crs_to_check=self.list_resource_reconcile,
+                )
+        except TimeoutExpiredError as exc:
+            if self._backups:
+                # __exit__ never runs when __enter__ raises, so restore here or the patch leaks
+                LOGGER.error(f"HCO did not stabilize after update, reverting patches: {exc}")
+                self.restore()
+            raise
 
     def restore(self):
         super().restore()
