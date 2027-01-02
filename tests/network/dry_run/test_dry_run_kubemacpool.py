@@ -2,8 +2,9 @@ import logging
 from contextlib import contextmanager
 
 import pytest
+from ocp_resources.network_attachment_definition import OVNOverlayNetworkAttachmentDefinition
 
-from utilities.network import LINUX_BRIDGE, network_device, network_nad
+from utilities.constants.networking import FLAT_OVERLAY_STR
 from utilities.virt import VirtualMachineForTests, fedora_vm_body
 
 LOGGER = logging.getLogger(__name__)
@@ -35,35 +36,24 @@ def create_dry_run_vm(name, namespace, networks, unprivileged_client, macs=None)
 
 
 @pytest.fixture()
-def bridge_on_all_nodes(nmstate_dependent_placeholder, admin_client):
-    bridge_name = "br-dry-run-test"
-    with network_device(
-        interface_type=LINUX_BRIDGE,
-        nncp_name=f"{bridge_name}-nncp",
-        interface_name=bridge_name,
-        client=admin_client,
-    ) as dev:
-        yield dev
-
-
-@pytest.fixture()
-def linux_bridge_network_nad(admin_client, namespace, bridge_on_all_nodes):
-    with network_nad(
-        nad_type=bridge_on_all_nodes.bridge_type,
-        nad_name=f"{bridge_on_all_nodes.bridge_name}-nad",
-        interface_name=bridge_on_all_nodes.bridge_name,
-        namespace=namespace,
+def overlay_network_nad(admin_client, namespace):
+    nad_name = "dry-run-overlay-nad"
+    with OVNOverlayNetworkAttachmentDefinition(
+        name=nad_name,
+        namespace=namespace.name,
+        network_name=nad_name,
+        topology=FLAT_OVERLAY_STR,
         client=admin_client,
     ) as dry_run_nad:
         yield dry_run_nad
 
 
 @pytest.fixture()
-def dry_run_vma(unprivileged_client, namespace, linux_bridge_network_nad):
+def dry_run_vma(unprivileged_client, namespace, overlay_network_nad):
     with create_dry_run_vm(
         name="dry-run-vma",
         namespace=namespace,
-        networks={linux_bridge_network_nad.name: linux_bridge_network_nad.name},
+        networks={overlay_network_nad.name: overlay_network_nad.name},
         unprivileged_client=unprivileged_client,
     ) as vm:
         yield vm.create()
@@ -81,11 +71,11 @@ def dry_run_vma_mac_address(dry_run_vma):
 def vm_with_mac_address(
     unprivileged_client,
     namespace,
-    linux_bridge_network_nad,
+    overlay_network_nad,
     dry_run_vma_mac_address,
 ):
     """Create a VM with a MAC address retrieved from a VM created in dry-run mode."""
-    networks = {linux_bridge_network_nad.name: linux_bridge_network_nad.name}
+    networks = {overlay_network_nad.name: overlay_network_nad.name}
     name = "vm-with-mac"
     with VirtualMachineForTests(
         namespace=namespace.name,
@@ -94,7 +84,7 @@ def vm_with_mac_address(
         interfaces=sorted(networks.keys()),
         client=unprivileged_client,
         body=fedora_vm_body(name=name),
-        macs={linux_bridge_network_nad.name: dry_run_vma_mac_address},
+        macs={overlay_network_nad.name: dry_run_vma_mac_address},
     ) as vm:
         yield vm
 
