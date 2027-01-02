@@ -165,6 +165,32 @@ class TestPrimaryUdn:
         migrate_vm_and_verify(vm=server.vm, client=admin_client)
         assert is_tcp_connection(server=server, client=client)
 
+    @pytest.mark.manual
+    def test_udn_egress_after_migration(self):
+        """
+        Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>
+        Polarion: CNV-12202
+
+        Test that egress traffic from a VM on a primary UDN keeps flowing across a live migration.
+
+        Markers:
+            - ipv4
+
+        Preconditions:
+            - Running under-test VM with its primary interface attached to a primary UDN
+            - Ping from the under-test VM to an egress destination outside the cluster,
+              getting replies
+
+        Steps:
+            1. Live-migrate the under-test VM and wait for the migration to complete
+            2. Check that the ping still gets replies
+
+        Expected:
+            - The egress traffic is not broken by the live migration
+        """
+
+    test_udn_egress_after_migration.__test__ = False
+
     def test_vm_to_pod_connectivity_on_udn(self, vma_udn, allowed_udn_pod):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-45524 # <skip-jira-utils-check>

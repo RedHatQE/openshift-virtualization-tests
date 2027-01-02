@@ -81,3 +81,39 @@ def test_connectivity_after_interface_state_change_in_ovs_bridge_localnet_vms(
                 ip_family=dst_ip.version,
             ) as (client, server):
                 assert is_tcp_connection(server=server, client=client)
+
+
+@pytest.mark.manual
+def test_migration_recovery_preserves_connectivity():
+    """
+    Jira: https://redhat.atlassian.net/browse/CNV-89394 # <skip-jira-utils-check>
+    Polarion: CNV-16814
+
+    Test that a recovery migration after a failed migration preserves OVN localnet connectivity.
+
+    Connectivity is verified over IPv4 only: the bug is a layer-2 issue (a stale logical switch port),
+    so the IP family of the traffic does not affect what is exercised.
+
+    The bug reproduces only with OVN-Kubernetes Interconnect (per-node zones), which is
+    the default topology on supported clusters, so it is assumed rather than asserted.
+
+    Markers:
+        - ipv4
+
+    Preconditions:
+        - Running under-test VM on an OVN localnet secondary network, pinned to a target node, after a live
+          migration to that node was forced to fail
+        - Running peer VM on the same OVN localnet secondary network
+        - The connection between the VMs over the localnet secondary network is successful
+
+    Steps:
+        1. Migrate the under-test VM to the same target node as the failed migration and wait for the
+           migration to complete successfully
+        2. Ping the under-test VM from the peer VM over the localnet network
+
+    Expected:
+        - The under-test VM is reachable from the peer VM over the localnet network
+    """
+
+
+test_migration_recovery_preserves_connectivity.__test__ = False
