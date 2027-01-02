@@ -9,6 +9,7 @@ from ocp_resources.kubevirt import KubeVirt
 from ocp_resources.pod import Pod
 from ocp_resources.resource import ResourceEditor
 from ocp_resources.virtual_machine import VirtualMachine
+from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from tests.utils import clean_up_migration_jobs, hotplug_spec_vm, hotplug_spec_vm_and_verify_hotplug
@@ -39,6 +40,7 @@ from utilities.constants.timeouts import (
 )
 from utilities.hco import ResourceEditorValidateHCOReconcile, enabled_aaq_in_hco
 from utilities.infra import create_ns, get_pod_by_name_prefix, label_project
+from utilities.registry import resolve_container_image
 from utilities.virt import (
     VirtualMachineForTests,
     fedora_vm_body,
@@ -245,7 +247,7 @@ def vm_in_second_namespace_for_acrq_test(admin_client, second_namespace_for_acrq
 
 
 @pytest.fixture(scope="class")
-def hotplug_vm_for_aaq_test(namespace, unprivileged_client, cpu_for_migration):
+def hotplug_vm_for_aaq_test(admin_client, unprivileged_client, cpu_for_migration, namespace):
     with VirtualMachineForTests(
         name="hotplug-vm-for-aaq-test",
         namespace=namespace.name,
@@ -253,7 +255,11 @@ def hotplug_vm_for_aaq_test(namespace, unprivileged_client, cpu_for_migration):
         memory_max_guest=MEMORY_MAX_GUEST,
         cpu_sockets=1,
         memory_guest="1Gi",
-        image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+        image=resolve_container_image(
+            image=Images.Fedora.FEDORA_CONTAINER_IMAGE,
+            architecture=py_config["cpu_arch"],
+            client=admin_client,
+        ),
         client=unprivileged_client,
         cpu_model=cpu_for_migration,
     ) as vm:

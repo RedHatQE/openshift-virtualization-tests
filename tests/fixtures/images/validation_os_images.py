@@ -16,6 +16,7 @@ from utilities.artifactory import (
     get_test_artifact_server_url,
 )
 from utilities.constants import Images
+from utilities.constants.namespaces import NamespacesNames
 from utilities.constants.storage import (
     BIND_IMMEDIATE_ANNOTATION,
     CDI_CLONE_SOURCER_CLUSTER_ROLE,
@@ -32,7 +33,7 @@ LOGGER = logging.getLogger(__name__)
 @pytest.fixture(scope="session")
 def validation_os_images_namespace(admin_client):
     validation_os_images_namespace = Namespace(
-        name="validation-os-images",
+        name=NamespacesNames.VALIDATION_OS_IMAGES,
         client=admin_client,
     )
     if validation_os_images_namespace.exists:

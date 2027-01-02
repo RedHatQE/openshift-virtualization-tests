@@ -61,7 +61,7 @@ from utilities.operator import (
     wait_for_mcp_update_completion,
 )
 from utilities.pytest_utils import exit_pytest_execution
-from utilities.virt import get_oc_image_info
+from utilities.registry import get_oc_image_info
 
 LOGGER = logging.getLogger(__name__)
 POD_STR_NOT_MANAGED_BY_HCO = "hostpath-"
