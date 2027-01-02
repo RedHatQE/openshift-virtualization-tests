@@ -56,6 +56,7 @@ from utilities.hco import (
     disable_common_boot_image_import_hco_spec,
     enable_common_boot_image_import_spec_wait_for_data_import_cron,
     enabled_aaq_in_hco,
+    get_hco_cluster_catalog_image,
     get_hco_expected_conditions,
     get_hco_feature_gates,
     get_hco_namespace,
@@ -65,6 +66,7 @@ from utilities.hco import (
     get_json_patch_annotation_values,
     hco_cr_jsonpatch_annotations_dict,
     hco_feature_gates_patch,
+    is_cnv_installed_via_olm_v1,
     is_feature_gate_enabled,
     is_hco_tainted,
     parse_hco_fg_phases,
@@ -1557,3 +1559,51 @@ class TestGetHcoExpectedConditions:
         get_hco_expected_conditions(hco_instance=hco_instance)
         assert set(DEFAULT_HCO_CONDITIONS.keys()) == original_keys
         assert VIRT_NETWORK_RESOURCES_INJECTOR_READY not in DEFAULT_HCO_CONDITIONS
+
+
+class TestOlmV1Helpers:
+    """Test cases for OLM v1 ClusterExtension/ClusterCatalog helpers."""
+
+    @staticmethod
+    def _client_with_resource(get_side_effect=None, resource=None):
+        mock_client = MagicMock()
+        mock_api = MagicMock()
+        if get_side_effect is not None:
+            mock_api.get.side_effect = get_side_effect
+        else:
+            mock_api.get.return_value = resource
+        mock_client.resources.get.return_value = mock_api
+        return mock_client
+
+    def test_is_cnv_installed_via_olm_v1(self):
+        assert is_cnv_installed_via_olm_v1(admin_client=self._client_with_resource(resource=MagicMock())) is True, (
+            "expected True when ClusterExtension exists"
+        )
+        assert (
+            is_cnv_installed_via_olm_v1(
+                admin_client=self._client_with_resource(get_side_effect=ResourceNotFoundError("missing"))
+            )
+            is False
+        ), "expected False when ClusterExtension is missing"
+
+    def test_get_hco_cluster_catalog_image(self):
+        mock_catalog = MagicMock()
+        mock_catalog.spec.source.image.ref = "registry.example/hco-catalog:latest"
+
+        assert (
+            get_hco_cluster_catalog_image(admin_client=self._client_with_resource(resource=mock_catalog))
+            == "registry.example/hco-catalog:latest"
+        ), "should return ClusterCatalog image ref"
+
+    def test_get_hco_cluster_catalog_image_missing_catalog(self):
+        with pytest.raises(ResourceNotFoundError, match="ClusterCatalog"):
+            get_hco_cluster_catalog_image(
+                admin_client=self._client_with_resource(get_side_effect=ResourceNotFoundError("missing"))
+            )
+
+    def test_get_hco_cluster_catalog_image_missing_ref(self):
+        mock_catalog = MagicMock()
+        mock_catalog.spec.source.image.ref = ""
+
+        with pytest.raises(ValueError, match="no spec.source.image.ref"):
+            get_hco_cluster_catalog_image(admin_client=self._client_with_resource(resource=mock_catalog))

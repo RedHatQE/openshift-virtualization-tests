@@ -115,10 +115,13 @@ def disabled_common_boot_image_import_hco_spec_scope_class(
 def hco_image(
     admin_client,
     installing_cnv,
+    cnv_installed_via_olm_v1,
     cnv_subscription_scope_session,
 ):
     if installing_cnv:
         return "CNV not yet installed."
+    if cnv_installed_via_olm_v1:
+        return utilities.hco.get_hco_cluster_catalog_image(admin_client=admin_client)
     source_name = cnv_subscription_scope_session.instance.spec.source
     for cs in CatalogSource.get(
         client=admin_client,

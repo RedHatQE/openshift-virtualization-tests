@@ -64,6 +64,9 @@ DISABLE_MDEV_CONFIGURATION = "disableMDevConfiguration"
 RESOURCE_REQUIREMENTS_KEY_HCO_CR = "resourceRequirements"
 FEATURE_GATES = "featureGates"
 HCO_SUBSCRIPTION = "hco-operatorhub"
+# OLM v1 install object names (ClusterExtension / ClusterCatalog)
+HCO_CLUSTER_EXTENSION = "kubevirt-hyperconverged"
+HCO_CLUSTER_CATALOG = "hco-clustercatalog"
 IMAGE_CRON_STR = "image-cron"
 HCO_DEFAULT_CPU_MODEL_KEY = "defaultCPUModel"
 

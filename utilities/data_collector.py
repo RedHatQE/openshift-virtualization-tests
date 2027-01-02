@@ -163,6 +163,9 @@ def collect_must_gather_for_vm(vm: VirtualMachine, admin_client: DynamicClient |
     """
     try:
         admin_client = admin_client or cache_admin_client()
+        if utilities.hco.is_cnv_installed_via_olm_v1(admin_client=admin_client):
+            LOGGER.warning(f"Skipping must-gather for VM {vm.name}: no CSV on OLM v1")
+            return
         must_gather_image = _get_cnv_must_gather_image(admin_client=admin_client)
         incident_time = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         LOGGER.info(f"Collecting vm-incident must-gather for VM {vm.name} at {incident_time}")
@@ -185,6 +188,9 @@ def collect_ocp_must_gather(since_time):
 
 
 def collect_default_cnv_must_gather_with_vm_gather(since_time, target_dir, admin_client):
+    if utilities.hco.is_cnv_installed_via_olm_v1(admin_client=admin_client):
+        LOGGER.warning("Skipping CNV must-gather: no CSV relatedImages on OLM v1")
+        return
     must_gather_image = _get_cnv_must_gather_image(admin_client=admin_client)
     LOGGER.info("Collecting cnv-must gather for VMs")
     run_must_gather(

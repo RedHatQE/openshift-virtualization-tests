@@ -24,6 +24,8 @@ from utilities.constants.hco import (
     ENABLE_COMMON_BOOT_IMAGE_IMPORT,
     EXPECTED_STATUS_CONDITIONS,
     FEATURE_GATES,
+    HCO_CLUSTER_CATALOG,
+    HCO_CLUSTER_EXTENSION,
     HCO_SUBSCRIPTION,
     IMAGE_CRON_STR,
     SSP_CR_COMMON_TEMPLATES_LIST_KEY_NAME,
@@ -346,6 +348,44 @@ def get_installed_hco_csv(admin_client, hco_namespace):
         admin_client=admin_client,
         namespace=hco_namespace.name,
     )
+
+
+_OLM_V1_API_VERSION = "olm.operatorframework.io/v1"
+
+
+def _get_olm_v1_cluster_resource(admin_client: DynamicClient, kind: str, name: str) -> ResourceInstance | None:
+    """Return a cluster-scoped OLM v1 object, or None if the API/object is absent."""
+    try:
+        return admin_client.resources.get(api_version=_OLM_V1_API_VERSION, kind=kind).get(name=name)
+    except NotFoundError, ResourceNotFoundError:
+        return None
+
+
+def is_cnv_installed_via_olm_v1(admin_client: DynamicClient) -> bool:
+    """True when CNV is managed by OLM v1 ClusterExtension (no Subscription/CSV)."""
+    return (
+        _get_olm_v1_cluster_resource(
+            admin_client=admin_client,
+            kind="ClusterExtension",
+            name=HCO_CLUSTER_EXTENSION,
+        )
+        is not None
+    )
+
+
+def get_hco_cluster_catalog_image(admin_client: DynamicClient, catalog_name: str = HCO_CLUSTER_CATALOG) -> str:
+    """Return HCO ClusterCatalog image ref (OLM v1 stand-in for CatalogSource)."""
+    catalog = _get_olm_v1_cluster_resource(
+        admin_client=admin_client,
+        kind="ClusterCatalog",
+        name=catalog_name,
+    )
+    if catalog is None:
+        raise ResourceNotFoundError(f"ClusterCatalog {catalog_name} not found")
+    image_ref = catalog.spec.source.image.ref
+    if not image_ref:
+        raise ValueError(f"ClusterCatalog {catalog_name} has no spec.source.image.ref")
+    return image_ref
 
 
 def get_hco_version(client, hco_ns_name):
