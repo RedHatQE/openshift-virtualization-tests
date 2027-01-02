@@ -376,8 +376,9 @@ def compare_kubevirt_vmi_info_metric_with_vm_info(
     expected_entries = values_to_compare.keys()
     try:
         for sample in sampler:
-            if sample and sample[0].get("metric"):
-                query_result = sample[0]
+            for query_result in sample or []:
+                if not query_result.get("metric"):
+                    continue
                 metric_fields = query_result["metric"]
                 metric_value_field = query_result.get("value")[1]
                 missing_entries = [entry for entry in expected_entries if entry not in metric_fields]
