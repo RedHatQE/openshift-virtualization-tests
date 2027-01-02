@@ -134,6 +134,7 @@ EXCLUDE_MARKER_FROM_TIER2_MARKER = [
     "chaos",
     "gpfs",
     "tier3",
+    "wsfc",
     "install",
     "benchmark",
     "sap_hana",

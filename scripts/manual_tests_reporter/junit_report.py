@@ -66,6 +66,7 @@ _EXCLUDE_FROM_TIER2_MARKERS = frozenset({
     "chaos",
     "gpfs",
     "tier3",
+    "wsfc",
     "install",
     "benchmark",
     "sap_hana",
