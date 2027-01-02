@@ -75,8 +75,8 @@ def virtio_win_image(hco_namespace):
 
 
 @pytest.fixture(scope="session")
-def hco_csv_win_virtio_image(csv_scope_session):
-    for image_dict in csv_scope_session.instance.spec.relatedImages:
+def hco_bundle_win_virtio_image(cnv_related_images_scope_session):
+    for image_dict in cnv_related_images_scope_session:
         if "virtio" in image_dict["name"]:
             return image_dict["image"]
 
@@ -116,13 +116,13 @@ def migrated_vm_with_guest_tools(
     return vm_with_guest_tools
 
 
-def test_win_virtio_image(virtio_win_image, hco_csv_win_virtio_image):
+def test_win_virtio_image(virtio_win_image, hco_bundle_win_virtio_image):
     """
     Jira: https://redhat.atlassian.net/browse/KNIP-481 # <skip-jira-utils-check>
     Polarion: CNV-9794
     """
-    assert virtio_win_image == hco_csv_win_virtio_image, (
-        f"Mismatch between virtio images. CM image: {virtio_win_image}; CSV image: {hco_csv_win_virtio_image}"
+    assert virtio_win_image == hco_bundle_win_virtio_image, (
+        f"Mismatch between virtio images. CM image: {virtio_win_image}; CNV bundle image: {hco_bundle_win_virtio_image}"
     )
 
 

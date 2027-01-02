@@ -5,8 +5,9 @@ from ocp_resources.catalog_source import CatalogSource
 from pytest_testconfig import config as py_config
 
 import utilities.hco
-from utilities.constants.hco import SSP_CR_COMMON_TEMPLATES_LIST_KEY_NAME
-from utilities.infra import get_hyperconverged_resource
+from utilities.constants.hco import HCO_SUBSCRIPTION, OLM_V1, SSP_CR_COMMON_TEMPLATES_LIST_KEY_NAME
+from utilities.infra import get_hyperconverged_resource, get_subscription
+from utilities.operator import get_cnv_catalog_image
 
 LOGGER = logging.getLogger(__name__)
 
@@ -115,11 +116,18 @@ def disabled_common_boot_image_import_hco_spec_scope_class(
 def hco_image(
     admin_client,
     installing_cnv,
-    cnv_subscription_scope_session,
+    hco_namespace,
+    cnv_install_kind,
 ):
     if installing_cnv:
         return "CNV not yet installed."
-    source_name = cnv_subscription_scope_session.instance.spec.source
+    if cnv_install_kind == OLM_V1:
+        return get_cnv_catalog_image(client=admin_client)
+    source_name = get_subscription(
+        admin_client=admin_client,
+        namespace=hco_namespace.name,
+        subscription_name=py_config["hco_subscription"] or HCO_SUBSCRIPTION,
+    ).instance.spec.source
     for cs in CatalogSource.get(
         client=admin_client,
         name=source_name,

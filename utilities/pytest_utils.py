@@ -47,6 +47,7 @@ from utilities.constants.cluster import (
     CNV_TESTS_CONTAINER,
     POD_SECURITY_NAMESPACE_LABELS,
 )
+from utilities.constants.hco import OLM_V1
 from utilities.constants.pytest import SANITY_TESTS_FAILURE
 from utilities.constants.storage import StorageClassNames
 from utilities.constants.timeouts import (
@@ -655,6 +656,34 @@ def filter_ocs_tests(items: list[pytest.Item], config: pytest.Config) -> list[py
 
     discard_tests, items_to_return = remove_tests_from_list(items=items, filter_str="ocs")
     config.hook.pytest_deselected(items=discard_tests)
+    return items_to_return
+
+
+def filter_olm_v0_only_tests(items: list[pytest.Item], config: pytest.Config) -> list[pytest.Item]:
+    """Deselect ``olm_v0_only`` tests when CNV is installed with OLM v1.
+
+    Tests marked ``olm_v0_only`` verify OLM v0 objects (Subscription, CSV) that do not exist on an
+    OLM v1 install. They are deselected, never skipped, so they do not show up in the results.
+    ``py_config["cnv_install_kind"]`` is set at session start; every other value (``v0``, ``none``,
+    or empty when the cluster was not inspected, e.g. ``--collect-only``) keeps the tests.
+
+    Args:
+        items: Collected pytest items.
+        config: Pytest configuration used for deselection reporting.
+
+    Returns:
+        The retained pytest items.
+
+    Side Effects:
+        Reports removed items through ``pytest_deselected``.
+    """
+    if py_config["cnv_install_kind"] != OLM_V1:
+        return items
+
+    discard_tests, items_to_return = remove_tests_from_list(items=items, filter_str="olm_v0_only")
+    if discard_tests:
+        LOGGER.info(f"CNV is installed with OLM v1, deselecting {len(discard_tests)} olm_v0_only tests")
+        config.hook.pytest_deselected(items=discard_tests)
     return items_to_return
 
 

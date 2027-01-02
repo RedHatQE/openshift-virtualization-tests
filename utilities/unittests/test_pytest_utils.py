@@ -21,6 +21,7 @@ from utilities.constants.architecture import (
     MULTIARCH,
     S390X,
 )
+from utilities.constants.hco import CNV_NOT_INSTALLED, OLM_V0, OLM_V1
 from utilities.constants.images import OS_FLAVOR_FEDORA
 from utilities.constants.instance_types import (
     CENTOS_STREAM9_PREFERENCE,
@@ -40,6 +41,7 @@ from utilities.pytest_utils import (
     filter_hpp_tests,
     filter_multiarch_tests,
     filter_ocs_tests,
+    filter_olm_v0_only_tests,
     filter_post_test_alerts_tests,
     filter_sno_only_tests,
     filter_upgrade_tests,
@@ -3115,6 +3117,53 @@ class TestFilterOcsTests:
         result = filter_ocs_tests(items=items, config=config)
 
         assert result == items
+        config.hook.pytest_deselected.assert_not_called()
+
+
+class TestFilterOlmV0OnlyTests:
+    """Test cases for filter_olm_v0_only_tests function."""
+
+    @patch(target="utilities.pytest_utils.py_config", new={"cnv_install_kind": OLM_V1})
+    def test_deselects_olm_v0_only_tests_on_olm_v1(self):
+        """olm_v0_only tests are removed and reported as deselected when CNV is installed with OLM v1."""
+        item_v0_only = MagicMock()
+        item_v0_only.keywords = {"olm_v0_only": True}
+        item_other = MagicMock()
+        item_other.keywords = {"storage": True}
+        config = MagicMock()
+
+        result = filter_olm_v0_only_tests(items=[item_v0_only, item_other], config=config)
+
+        assert result == [item_other], f"Expected only the unmarked test to be kept, got {result}"
+        config.hook.pytest_deselected.assert_called_once_with(items=[item_v0_only])
+
+    @pytest.mark.parametrize("install_kind", [OLM_V0, CNV_NOT_INSTALLED, ""])
+    def test_keeps_all_tests_when_not_olm_v1(self, install_kind):
+        """All tests are kept on OLM v0, when CNV is not installed, and when the install kind was not detected."""
+        item_v0_only = MagicMock()
+        item_v0_only.keywords = {"olm_v0_only": True}
+        item_other = MagicMock()
+        item_other.keywords = {"storage": True}
+        items = [item_v0_only, item_other]
+        config = MagicMock()
+
+        with patch(target="utilities.pytest_utils.py_config", new={"cnv_install_kind": install_kind}):
+            result = filter_olm_v0_only_tests(items=items, config=config)
+
+        assert result == items, f"Expected all tests to be kept, got {result}"
+        config.hook.pytest_deselected.assert_not_called()
+
+    @patch(target="utilities.pytest_utils.py_config", new={"cnv_install_kind": OLM_V1})
+    def test_does_not_report_deselection_when_no_marked_tests_on_olm_v1(self):
+        """No deselection is reported on OLM v1 when no collected test is marked olm_v0_only."""
+        item_other = MagicMock()
+        item_other.keywords = {"storage": True}
+        items = [item_other]
+        config = MagicMock()
+
+        result = filter_olm_v0_only_tests(items=items, config=config)
+
+        assert result == items, f"Expected all tests to be kept, got {result}"
         config.hook.pytest_deselected.assert_not_called()
 
 

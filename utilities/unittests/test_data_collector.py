@@ -124,6 +124,7 @@ if "utilities.data_collector" in sys.modules:
 
 from ocp_resources.virtual_machine import VirtualMachine
 
+from utilities.constants.hco import OLM_V0, OLM_V1
 from utilities.constants.timeouts import TIMEOUT_10MIN
 from utilities.data_collector import (
     BASE_DIRECTORY_NAME,
@@ -377,7 +378,7 @@ class TestGetCnvMustGatherImage:
     @patch("utilities.data_collector.utilities.hco.get_installed_hco_csv")
     @patch("utilities.data_collector.Namespace")
     def test_returns_must_gather_image(self, mock_namespace_class, mock_get_csv):
-        """Test _get_cnv_must_gather_image resolves the correct image URL"""
+        """Test _get_cnv_must_gather_image resolves the correct image URL from the live CSV on OLM v0"""
         mock_client = MagicMock()
         mock_csv = MagicMock()
         mock_csv.instance.spec.relatedImages = [
@@ -387,16 +388,16 @@ class TestGetCnvMustGatherImage:
         ]
         mock_get_csv.return_value = mock_csv
 
-        with patch("utilities.data_collector.py_config", {"hco_namespace": "test-hco-ns"}):
+        with patch("utilities.data_collector.py_config", {"hco_namespace": "test-hco-ns", "cnv_install_kind": OLM_V0}):
             result = _get_cnv_must_gather_image(admin_client=mock_client)
 
-        assert result == "quay.io/test/must-gather:latest"
+        assert result == "quay.io/test/must-gather:latest", "Expected the must-gather image of the live CSV"
         mock_namespace_class.assert_called_once_with(client=mock_client, name="test-hco-ns")
 
     @patch("utilities.data_collector.utilities.hco.get_installed_hco_csv")
     @patch("utilities.data_collector.Namespace")
-    def test_raises_index_error_when_no_must_gather_image(self, mock_namespace_class, mock_get_csv):
-        """Test _get_cnv_must_gather_image raises IndexError when no image matches"""
+    def test_raises_value_error_when_no_must_gather_image(self, mock_namespace_class, mock_get_csv):
+        """Test _get_cnv_must_gather_image raises ValueError when no image matches"""
         mock_client = MagicMock()
         mock_csv = MagicMock()
         mock_csv.instance.spec.relatedImages = [
@@ -404,9 +405,28 @@ class TestGetCnvMustGatherImage:
         ]
         mock_get_csv.return_value = mock_csv
 
-        with patch("utilities.data_collector.py_config", {"hco_namespace": "test-hco-ns"}):
-            with pytest.raises(IndexError):
+        with patch("utilities.data_collector.py_config", {"hco_namespace": "test-hco-ns", "cnv_install_kind": OLM_V0}):
+            with pytest.raises(ValueError, match="No must-gather image"):
                 _get_cnv_must_gather_image(admin_client=mock_client)
+
+    @patch("utilities.data_collector.utilities.hco.get_installed_hco_csv")
+    def test_olm_v1_uses_session_bundle_metadata_without_csv_lookup(self, mock_get_csv):
+        """On OLM v1 there is no CSV: the image comes from the bundle metadata resolved at session start"""
+        py_config_values = {
+            "cnv_install_kind": OLM_V1,
+            "cnv_bundle_metadata": {
+                "related_images": [
+                    {"name": "", "image": "quay.io/test/bundle:latest"},
+                    {"name": "cnv-must-gather", "image": "quay.io/test/must-gather:v1"},
+                ]
+            },
+        }
+
+        with patch("utilities.data_collector.py_config", py_config_values):
+            result = _get_cnv_must_gather_image(admin_client=MagicMock())
+
+        assert result == "quay.io/test/must-gather:v1", "Expected the must-gather image of the bundle metadata"
+        mock_get_csv.assert_not_called()
 
 
 class TestCollectMustGatherForVm:

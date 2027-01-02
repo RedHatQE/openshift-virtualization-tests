@@ -8,11 +8,13 @@ from tests.install_upgrade_operators.relationship_labels.constants import (
     EXPECTED_VIRT_DAEMONSETS_LABELS_DICT_MAP,
     EXPECTED_VIRT_DEPLOYMENTS_LABELS_DICT_MAP,
     EXPECTED_VIRT_PODS_LABELS_DICT_MAP,
+    MANAGED_BY_LABEL_KEY,
 )
 from tests.install_upgrade_operators.relationship_labels.utils import (
     verify_component_labels_by_resource,
 )
 from utilities.constants.cluster import VERSION_LABEL_KEY
+from utilities.constants.components import MANAGED_BY_LABEL_VALUE_OLM
 
 pytestmark = [
     pytest.mark.post_upgrade,
@@ -39,6 +41,19 @@ def expected_label_dictionary(hco_version_scope_class, request):
     return updated_expected_labels_dict
 
 
+@pytest.fixture(scope="class")
+def expected_deployments_label_dictionary(expected_label_dictionary, operator_deployment_managed_by_label_value):
+    """
+    Expected labels of the operator Deployments with the managed-by value of the install kind. Only the Deployments
+    differ between OLM v0 and v1: their pods keep the OLM v0 value, so the pods test keeps using the unchanged dictionary.
+    """
+    expected_deployments_labels = copy.deepcopy(expected_label_dictionary)
+    for deployment_labels in expected_deployments_labels.values():
+        if deployment_labels[MANAGED_BY_LABEL_KEY] == MANAGED_BY_LABEL_VALUE_OLM:
+            deployment_labels[MANAGED_BY_LABEL_KEY] = operator_deployment_managed_by_label_value
+    return expected_deployments_labels
+
+
 class TestRelationshipLabels:
     @pytest.mark.parametrize(
         "expected_label_dictionary",
@@ -49,14 +64,16 @@ class TestRelationshipLabels:
         ],
         indirect=True,
     )
-    def test_verify_mismatch_relationship_labels_deployments(self, expected_label_dictionary, cnv_deployment_by_name):
+    def test_verify_mismatch_relationship_labels_deployments(
+        self, expected_deployments_label_dictionary, cnv_deployment_by_name
+    ):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-7261 # <skip-jira-utils-check>
         Polarion: CNV-7190
         """
         verify_component_labels_by_resource(
             component=cnv_deployment_by_name,
-            expected_component_labels=expected_label_dictionary,
+            expected_component_labels=expected_deployments_label_dictionary,
         )
 
     @pytest.mark.parametrize(

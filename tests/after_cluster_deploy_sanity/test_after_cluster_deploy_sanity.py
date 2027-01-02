@@ -174,6 +174,7 @@ def test_machine_config_pool_health(admin_client):
 
 
 @pytest.mark.cluster_health_check
+@pytest.mark.olm_v0_only
 def test_csv_health(admin_client, hco_namespace):
     """Test that the HCO ClusterServiceVersion is in Succeeded state."""
     csv = get_installed_hco_csv(admin_client=admin_client, hco_namespace=hco_namespace)

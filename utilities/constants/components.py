@@ -69,6 +69,7 @@ HOSTPATH_PROVISIONER = "hostpath-provisioner"
 HCO_CATALOG_SOURCE = "hco-catalogsource"
 HCO_PART_OF_LABEL_VALUE = "hyperconverged-cluster"
 MANAGED_BY_LABEL_VALUE_OLM = "olm"
+MANAGED_BY_LABEL_VALUE_OLM_V1 = "olm.operatorframework.io"
 KUBEVIRT_HCO_NAME = "kubevirt-kubevirt-hyperconverged"
 
 # KubeVirt / CDI CR names

@@ -17,13 +17,14 @@ from pytest_testconfig import py_config
 
 from tests.infrastructure.tekton.utils import (
     filter_yaml_files,
-    get_component_image_digest,
     process_yaml_files,
     wait_for_final_status_pipelinerun,
     win_iso_download_url_for_pipelineref,
     yaml_files_in_dir,
 )
+from tests.utils import get_image_from_related_images
 from utilities.artifactory import get_artifactory_config_map, get_artifactory_secret
+from utilities.constants.components import HCO_OPERATOR
 from utilities.constants.images import OS_FLAVOR_FEDORA
 from utilities.constants.tekton import (
     TEKTON_AVAILABLE_PIPELINEREF,
@@ -38,6 +39,7 @@ from utilities.constants.timeouts import (
 from utilities.data_utils import base64_encode_str
 from utilities.infra import (
     create_ns,
+    get_deployment_by_name,
     get_resources_by_name_prefix,
 )
 from utilities.storage import data_volume_template_with_source_ref_dict
@@ -94,13 +96,13 @@ DISK_UPLOADER_PIPELINE_TASK = [
 
 
 @pytest.fixture(scope="session")
-def datavolume_image_reference(csv_scope_session):
-    return get_component_image_digest(component_name=DATAVOLUME_TASK, csv_object=csv_scope_session)
+def datavolume_image_reference(cnv_related_images_scope_session):
+    return get_image_from_related_images(image_string=DATAVOLUME_TASK, related_images=cnv_related_images_scope_session)
 
 
 @pytest.fixture(scope="session")
-def disk_virt_image_reference(csv_scope_session):
-    return get_component_image_digest(component_name=DISK_VIRT_TASK, csv_object=csv_scope_session)
+def disk_virt_image_reference(cnv_related_images_scope_session):
+    return get_image_from_related_images(image_string=DISK_VIRT_TASK, related_images=cnv_related_images_scope_session)
 
 
 @pytest.fixture(scope="session")
@@ -109,18 +111,14 @@ def tekton_manifests_dir(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def csv_instance(csv_scope_session):
-    return csv_scope_session.instance
-
-
-@pytest.fixture(scope="session")
-def tekton_test_image_name_and_digest(csv_scope_session):
-    test_images_nvrs = csv_scope_session.instance.metadata.annotations.get("test-images-nvrs")
+def tekton_test_image_name_and_digest(current_cnv_bundle_metadata):
+    test_images_nvrs = current_cnv_bundle_metadata["annotations"]["test-images-nvrs"]
     for test_image in test_images_nvrs.split(","):
         if KUBEVIRT_TEKTON_AVAILABLE_TASKS_TEST in test_image:
             return test_image.strip()
     raise ValueError(
-        f"{KUBEVIRT_TEKTON_AVAILABLE_TASKS_TEST} not found in CSV 'test-images-nvrs' annotation: {test_images_nvrs}"
+        f"{KUBEVIRT_TEKTON_AVAILABLE_TASKS_TEST} not found in CNV bundle 'test-images-nvrs' annotation: "
+        f"{test_images_nvrs}"
     )
 
 
@@ -131,11 +129,14 @@ def tekton_test_image(tekton_test_image_name_and_digest, cnv_current_version):
 
 
 @pytest.fixture(scope="session")
-def extracted_virtio_image_container(csv_instance):
-    for env_var in csv_instance.spec.install.spec.deployments[0].spec.template.spec.containers[0].env:
+def extracted_virtio_image_container(admin_client, hco_namespace):
+    hco_operator_deployment = get_deployment_by_name(
+        namespace_name=hco_namespace.name, deployment_name=HCO_OPERATOR, admin_client=admin_client
+    )
+    for env_var in hco_operator_deployment.instance.spec.template.spec.containers[0].env:
         if env_var["name"] == "VIRTIOWIN_CONTAINER":
             return env_var["value"]
-    raise ValueError("VIRTIOWIN_CONTAINER environment variable not found in CSV object.")
+    raise ValueError(f"VIRTIOWIN_CONTAINER environment variable not found in the {HCO_OPERATOR} deployment.")
 
 
 @pytest.fixture(scope="session")

@@ -8,5 +8,6 @@ DEPENDENCY_SCOPE_SESSION = "session"
 QUARANTINED = "quarantined"
 SETUP_ERROR = "setup_error"
 SANITY_TESTS_FAILURE = 99
+CNV_INSTALL_STATE_FAILURE = 96
 UNPRIVILEGED_USER = "unprivileged-user"
 UNPRIVILEGED_PASSWORD = "unprivileged-password"

@@ -19,7 +19,7 @@ from ocp_resources.service_account import ServiceAccount
 from tests.storage.utils import import_image_to_dv, upload_image_to_dv
 from utilities.artifactory import get_test_artifact_server_url
 from utilities.constants import Images
-from utilities.constants.components import CDI_APISERVER, CDI_OPERATOR
+from utilities.constants.components import CDI_APISERVER, CDI_OPERATOR, MANAGED_BY_LABEL_VALUE_OLM
 from utilities.constants.storage import (
     CDI_CONFIGMAPS,
     CDI_LABEL,
@@ -50,7 +50,7 @@ def verify_label(cdi_resources):
     assert not bad_pods, " ".join(bad_pods)
 
 
-def verify_cdi_app_label(cdi_resources, cnv_version):
+def verify_cdi_app_label(cdi_resources, cnv_version, operator_deployment_managed_by_label_value):
     for resource in cdi_resources:
         if resource.kind == "Secret" and resource.name not in CDI_SECRETS:
             continue
@@ -69,7 +69,12 @@ def verify_cdi_app_label(cdi_resources, cnv_version):
                 f"Missing label {Resource.ApiGroup.APP_KUBERNETES_IO}/version for {resource.name}"
             )
             if resource.name.startswith(CDI_OPERATOR):
-                assert resource.labels[f"{Resource.ApiGroup.APP_KUBERNETES_IO}/managed-by"] == "olm", (
+                expected_managed_by = (
+                    operator_deployment_managed_by_label_value
+                    if resource.kind == Deployment.kind
+                    else MANAGED_BY_LABEL_VALUE_OLM
+                )
+                assert resource.labels[f"{Resource.ApiGroup.APP_KUBERNETES_IO}/managed-by"] == expected_managed_by, (
                     f"Missing label {Resource.ApiGroup.APP_KUBERNETES_IO}/managed-by for {resource.name}"
                 )
             elif resource.kind == "Secret" and resource.name == "cdi-api-signing-key":
@@ -308,6 +313,7 @@ def test_cloner_pods_cdi_label(
 def test_verify_cdi_res_app_label(
     cdi_resources_scope_module,
     cnv_current_version,
+    operator_deployment_managed_by_label_value,
 ):
     """
     Jira: https://redhat.atlassian.net/browse/CNV-6112 # <skip-jira-utils-check>
@@ -323,4 +329,8 @@ def test_verify_cdi_res_app_label(
     Polarion: CNV-7137
     Polarion: CNV-7135
     """
-    verify_cdi_app_label(cdi_resources=cdi_resources_scope_module, cnv_version=cnv_current_version)
+    verify_cdi_app_label(
+        cdi_resources=cdi_resources_scope_module,
+        cnv_version=cnv_current_version,
+        operator_deployment_managed_by_label_value=operator_deployment_managed_by_label_value,
+    )

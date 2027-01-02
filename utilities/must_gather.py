@@ -1,6 +1,7 @@
 import logging
 import os
 import shlex
+from collections.abc import Iterable, Mapping
 
 from pyhelper_utils.shell import run_command
 
@@ -119,3 +120,26 @@ def collect_must_gather(
     with open(os.path.join(must_gather_tmpdir, "output.log"), "w") as _file:
         _file.write(output)
     return get_must_gather_output_dir(must_gather_path=must_gather_tmpdir)
+
+
+def get_must_gather_image(related_images: Iterable[Mapping[str, str]]) -> str:
+    """Pick the CNV must-gather image out of the related images of the installed CNV bundle.
+
+    Args:
+        related_images: ``{"name": ..., "image": ...}`` entries (CSV ``spec.relatedImages`` on OLM v0, olm.bundle
+            ``relatedImages`` on OLM v1).
+
+    Returns:
+        The image of the first entry whose name contains ``must-gather``.
+
+    Raises:
+        ValueError: If no entry name contains ``must-gather``.
+    """
+    related_images = list(related_images)
+    for related_image in related_images:
+        if "must-gather" in related_image["name"]:
+            return related_image["image"]
+    raise ValueError(
+        f"No must-gather image in the related images of the installed CNV bundle: "
+        f"{[related_image['name'] for related_image in related_images]}"
+    )

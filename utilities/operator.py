@@ -1,15 +1,23 @@
 # TODO: Remove ### unused_code: ignore ### from function docstring once it's used.
 
+import json
 import logging
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime
 from pprint import pformat
+from subprocess import TimeoutExpired
+from typing import Any, TypedDict
+from urllib.parse import urlparse
 
 from kubernetes.dynamic import DynamicClient
-from kubernetes.dynamic.exceptions import ResourceNotFoundError
+from kubernetes.dynamic.exceptions import NotFoundError, ResourceNotFoundError
 from ocp_resources.catalog_source import CatalogSource
+from ocp_resources.cluster_catalog import ClusterCatalog
+from ocp_resources.cluster_extension import ClusterExtension
 from ocp_resources.cluster_operator import ClusterOperator
 from ocp_resources.cluster_service_version import ClusterServiceVersion
+from ocp_resources.deployment import Deployment
 from ocp_resources.image_content_source_policy import ImageContentSourcePolicy
 from ocp_resources.machine_config_pool import MachineConfigPool
 from ocp_resources.namespace import Namespace
@@ -19,13 +27,27 @@ from ocp_resources.pod import Pod
 from ocp_resources.resource import Resource, ResourceEditor
 from ocp_resources.subscription import Subscription
 from packaging.version import parse
+from pyhelper_utils.shell import run_command
 from pytest_testconfig import config as py_config
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 import utilities.infra
 from utilities.constants.cluster import BASE_EXCEPTIONS_DICT
-from utilities.constants.hco import DEFAULT_RESOURCE_CONDITIONS, HOTFIX_STR, UpgradeStreams
+from utilities.constants.components import (
+    MANAGED_BY_LABEL_VALUE_OLM,
+    MANAGED_BY_LABEL_VALUE_OLM_V1,
+)
+from utilities.constants.hco import (
+    CNV_NOT_INSTALLED,
+    DEFAULT_RESOURCE_CONDITIONS,
+    HOTFIX_STR,
+    OLM_V0,
+    OLM_V1,
+    UpgradeStreams,
+)
 from utilities.constants.timeouts import (
+    TIMEOUT_2MIN,
+    TIMEOUT_3MIN,
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
     TIMEOUT_10MIN,
@@ -35,8 +57,30 @@ from utilities.constants.timeouts import (
     TIMEOUT_75MIN,
 )
 from utilities.data_collector import collect_ocp_must_gather
+from utilities.exceptions import (
+    CnvBundleMetadataResolutionError,
+    CnvBundleNotFoundInCatalogError,
+    CnvInstallStateError,
+)
+from utilities.hco import get_installed_hco_csv
 
 LOGGER = logging.getLogger(__name__)
+
+_FBC_BUNDLE_SCHEMA = "olm.bundle"
+_FBC_CSV_METADATA_PROPERTY = "olm.csv.metadata"
+_CATALOGD_ALL_PATH = "api/v1/all"
+_CATALOGD_NOT_FOUND = "Error from server (NotFound)"
+
+
+class CnvBundleMetadata(TypedDict):
+    """Metadata of the installed CNV bundle, the same shape on OLM v0 (from the CSV) and OLM v1 (from the catalog).
+
+    Stored as a plain dict in ``py_config["cnv_bundle_metadata"]``.
+    """
+
+    name: str  # CSV name (OLM v0) == bundle name (OLM v1)
+    related_images: list[dict[str, str]]  # [{"name": ..., "image": ...}]
+    annotations: dict[str, str]  # CSV metadata.annotations (OLM v0) / olm.csv.metadata annotations (OLM v1)
 
 
 def get_mcps_with_different_transition_times(condition_type, machine_config_pools_list, initial_transition_times):
@@ -664,3 +708,398 @@ def determine_upgrade_stream(current_version: str, target_version: str) -> str:
             f"Unknown upgrade stream. Current cnv version: {current_cnv_version}, "
             f"target cnv version: {target_cnv_version}."
         )
+
+
+def _list_cnv_cluster_extensions(client: DynamicClient) -> list[ClusterExtension]:
+    # hco_cr_name is "kubevirt-hyperconverged" via global_config; fallback for unit tests where py_config is empty
+    package_name = py_config.get("hco_cr_name") or "kubevirt-hyperconverged"
+    return [
+        cluster_extension
+        for cluster_extension in ClusterExtension.get(client=client)
+        if cluster_extension.instance.spec.source.catalog.packageName == package_name
+    ]
+
+
+def _select_single_cluster_extension(cluster_extensions: list[ClusterExtension]) -> ClusterExtension | None:
+    package_name = py_config.get("hco_cr_name") or "kubevirt-hyperconverged"
+    if len(cluster_extensions) > 1:
+        raise CnvInstallStateError(
+            f"More than one ClusterExtension installs package {package_name}: "
+            f"{[cluster_extension.name for cluster_extension in cluster_extensions]}"
+        )
+    return cluster_extensions[0] if cluster_extensions else None
+
+
+def find_cnv_cluster_extension(client: DynamicClient) -> ClusterExtension | None:
+    """Find the ClusterExtension that installs CNV (OLM v1).
+
+    Args:
+        client: Cluster admin client.
+
+    Returns:
+        The ClusterExtension whose ``spec.source.catalog.packageName`` is the CNV package, or ``None`` when there is
+        none or the ClusterExtension CRD is not served.
+
+    Raises:
+        CnvInstallStateError: If more than one ClusterExtension installs the CNV package.
+    """
+    try:
+        cluster_extensions = _list_cnv_cluster_extensions(client=client)
+    except ResourceNotFoundError:
+        # The OLM v1 API is not served on this cluster, so CNV was not installed through it.
+        return None
+    return _select_single_cluster_extension(cluster_extensions=cluster_extensions)
+
+
+def get_cnv_cluster_extension(client: DynamicClient) -> ClusterExtension:
+    """Get the ClusterExtension that installs CNV, for callers that already know CNV is installed with OLM v1.
+
+    Args:
+        client: Cluster admin client.
+
+    Returns:
+        The ClusterExtension whose ``spec.source.catalog.packageName`` is the CNV package.
+
+    Raises:
+        ResourceNotFoundError: If no ClusterExtension installs the CNV package.
+        CnvInstallStateError: If more than one ClusterExtension installs the CNV package.
+    """
+    cluster_extension = _select_single_cluster_extension(cluster_extensions=_list_cnv_cluster_extensions(client=client))
+    if cluster_extension is None:
+        package_name = py_config.get("hco_cr_name") or "kubevirt-hyperconverged"
+        raise ResourceNotFoundError(f"No ClusterExtension installs package {package_name}")
+    return cluster_extension
+
+
+def _cnv_subscription_exists(client: DynamicClient, hco_namespace_name: str, subscription_name: str) -> bool:
+    try:
+        return bool(Subscription(client=client, name=subscription_name, namespace=hco_namespace_name).exists)
+    except ResourceNotFoundError:
+        # The OLM v0 API is not served on this cluster, so CNV was not installed through it.
+        return False
+
+
+def get_cnv_install_kind(client: DynamicClient, hco_namespace_name: str, subscription_name: str) -> str:
+    """Detect how CNV is installed, by looking for its OLM v1 ClusterExtension and its OLM v0 Subscription.
+
+    Both OLM generations' CRDs can be served on the same cluster, so the objects decide, not the CRDs.
+
+    Args:
+        client: Cluster admin client.
+        hco_namespace_name: Namespace of the CNV Subscription.
+        subscription_name: Name of the CNV Subscription.
+
+    Returns:
+        ``OLM_V1`` if the CNV ClusterExtension exists, ``OLM_V0`` if the CNV Subscription exists,
+        ``CNV_NOT_INSTALLED`` if neither does.
+
+    Raises:
+        CnvInstallStateError: If both exist, or more than one ClusterExtension installs the CNV package.
+    """
+    # Prefer the Deployment's managed-by label (the value the app-label tests expect on v1).
+    # Fallback to the CE packageName scan for --install windows where the Deployment doesn't exist yet.
+    try:
+        deployment = Deployment(client=client, name="hco-operator", namespace=hco_namespace_name)
+        managed_by = deployment.instance.metadata.labels.get("app.kubernetes.io/managed-by")
+        if managed_by == MANAGED_BY_LABEL_VALUE_OLM_V1:
+            return OLM_V1
+        if managed_by == MANAGED_BY_LABEL_VALUE_OLM:
+            return OLM_V0
+    except NotFoundError, ResourceNotFoundError, NotImplementedError:
+        pass
+    has_cluster_extension = find_cnv_cluster_extension(client=client) is not None
+    has_subscription = _cnv_subscription_exists(
+        client=client, hco_namespace_name=hco_namespace_name, subscription_name=subscription_name
+    )
+    if has_cluster_extension and has_subscription:
+        package_name = py_config.get("hco_cr_name") or "kubevirt-hyperconverged"
+        raise CnvInstallStateError(
+            f"CNV is installed through both OLM v1 (a ClusterExtension for package {package_name}) "
+            f"and OLM v0 (Subscription {subscription_name} in namespace {hco_namespace_name})"
+        )
+    if has_cluster_extension:
+        return OLM_V1
+    if has_subscription:
+        return OLM_V0
+    return CNV_NOT_INSTALLED
+
+
+def get_cluster_extension_catalog(client: DynamicClient, cluster_extension: ClusterExtension) -> ClusterCatalog:
+    """Get the single ClusterCatalog selected by a ClusterExtension.
+
+    Args:
+        client: Cluster admin client.
+        cluster_extension: ClusterExtension whose ``spec.source.catalog.selector.matchLabels`` select the catalog.
+
+    Returns:
+        The ClusterCatalog matching the selector.
+
+    Raises:
+        CnvInstallStateError: If the selector is missing, uses ``matchExpressions``, or does not match exactly one
+            ClusterCatalog.
+    """
+    selector = cluster_extension.instance.to_dict()["spec"]["source"]["catalog"].get("selector")
+    if not selector or not selector.get("matchLabels") or selector.get("matchExpressions"):
+        raise CnvInstallStateError(
+            f"ClusterExtension {cluster_extension.name}: only a spec.source.catalog.selector with matchLabels "
+            f"is supported, got: {selector}"
+        )
+    label_selector = ",".join(f"{label}={value}" for label, value in selector["matchLabels"].items())
+    cluster_catalogs = list(ClusterCatalog.get(client=client, label_selector=label_selector))
+    if len(cluster_catalogs) != 1:
+        raise CnvInstallStateError(
+            f"ClusterExtension {cluster_extension.name}: selector {label_selector} matches "
+            f"{[cluster_catalog.name for cluster_catalog in cluster_catalogs]}, expected exactly one ClusterCatalog"
+        )
+    return cluster_catalogs[0]
+
+
+def get_cnv_catalog_image(client: DynamicClient) -> str:
+    """Get the digest-pinned image of the ClusterCatalog that the CNV ClusterExtension installs from.
+
+    Args:
+        client: Cluster admin client.
+
+    Returns:
+        ClusterCatalog ``status.resolvedSource.image.ref``.
+
+    Raises:
+        ResourceMissingFieldError: If the ClusterCatalog status does not hold the resolved image yet.
+    """
+    cluster_catalog = get_cluster_extension_catalog(
+        client=client, cluster_extension=get_cnv_cluster_extension(client=client)
+    )
+    # Health check (Installed=True) and installing_cnv guard cover the half-installed case.
+    return cluster_catalog.instance.to_dict()["status"]["resolvedSource"]["image"]["ref"]
+
+
+def get_cnv_cluster_extension_version(client: DynamicClient) -> str:
+    """Get the installed CNV version from the ClusterExtension.
+
+    Args:
+        client: Cluster admin client.
+
+    Returns:
+        ClusterExtension ``status.install.bundle.version``.
+
+    Raises:
+        ResourceMissingFieldError: If the ClusterExtension has not installed a bundle yet.
+    """
+    # Health check (Installed=True) and installing_cnv guard cover the half-installed case.
+    return get_cnv_cluster_extension(client=client).instance.to_dict()["status"]["install"]["bundle"]["version"]
+
+
+def _get_catalogd_raw_path(catalog_base_url: str) -> str:
+    """Build the API server proxy path that serves the whole FBC stream of a ClusterCatalog.
+
+    Args:
+        catalog_base_url: ClusterCatalog ``status.urls.base``, e.g.
+            ``https://catalogd-service.openshift-catalogd.svc/catalogs/hco-clustercatalog``.
+
+    Returns:
+        A path for ``oc get --raw``: ``/api/v1/namespaces/<namespace>/services/https:<service>:<port>/proxy/
+        <catalog path>/api/v1/all`` (the port defaults to 443).
+    """
+    parsed_url = urlparse(url=catalog_base_url)
+    service_name, namespace_name = parsed_url.netloc.split(":")[0].split(".")[:2]
+    return (
+        f"/api/v1/namespaces/{namespace_name}/services/https:{service_name}:{parsed_url.port or 443}"
+        f"/proxy/{parsed_url.path.strip('/')}/{_CATALOGD_ALL_PATH}"
+    )
+
+
+def _find_fbc_bundle(documents: Iterable[dict[str, Any]], bundle_name: str, source: str) -> dict[str, Any]:
+    """Find an ``olm.bundle`` document by name.
+
+    Args:
+        documents: FBC documents, e.g. the lines of a catalogd stream.
+        bundle_name: Name of the bundle to find.
+        source: Where the documents come from, for the error message.
+
+    Returns:
+        The first ``olm.bundle`` document named ``bundle_name``.
+
+    Raises:
+        CnvBundleNotFoundInCatalogError: If the documents hold no such bundle.
+    """
+    for document in documents:
+        if document.get("schema") == _FBC_BUNDLE_SCHEMA and document.get("name") == bundle_name:
+            return document
+    raise CnvBundleNotFoundInCatalogError(f"The catalog ({source}) holds no {_FBC_BUNDLE_SCHEMA} named {bundle_name}")
+
+
+def _bundle_metadata_from_fbc(bundle: dict[str, Any]) -> CnvBundleMetadata:
+    """Convert an ``olm.bundle`` document to the bundle metadata.
+
+    Args:
+        bundle: ``olm.bundle`` document, from ``_find_fbc_bundle``.
+
+    Returns:
+        The bundle name, related images and the annotations of its ``olm.csv.metadata`` property.
+
+    Raises:
+        CnvBundleMetadataResolutionError: If the bundle has no ``olm.csv.metadata`` property.
+    """
+    csv_metadata = next(
+        (prop["value"] for prop in bundle["properties"] if prop["type"] == _FBC_CSV_METADATA_PROPERTY), None
+    )
+    if csv_metadata is None:
+        raise CnvBundleMetadataResolutionError(
+            f"{_FBC_BUNDLE_SCHEMA} {bundle['name']} has no {_FBC_CSV_METADATA_PROPERTY} property"
+        )
+    return CnvBundleMetadata(
+        name=bundle["name"],
+        related_images=[
+            {"name": related_image["name"], "image": related_image["image"]}
+            for related_image in bundle["relatedImages"]
+        ],
+        annotations=csv_metadata.get("annotations", {}),
+    )
+
+
+def _fetch_catalogd_bundle(raw_path: str, bundle_name: str) -> dict[str, Any] | None:
+    """Read one bundle from catalogd, with a single ``oc get --raw`` of the catalog stream.
+
+    Args:
+        raw_path: API server proxy path of the catalog stream, from ``_get_catalogd_raw_path``.
+        bundle_name: Name of the bundle to find.
+
+    Returns:
+        The ``olm.bundle`` document, or ``None`` when the API server answered NotFound. catalogd runs several
+        replicas and only the leader serves the catalog, so a follower answers NotFound: callers retry.
+
+    Raises:
+        CnvBundleMetadataResolutionError: If the request failed for any other reason.
+        CnvBundleNotFoundInCatalogError: If the catalog does not hold the bundle.
+    """
+    succeeded, stdout, stderr = run_command(
+        command=["oc", "get", "--raw", raw_path],
+        check=False,
+        verify_stderr=False,
+        log_errors=False,
+        timeout=TIMEOUT_2MIN,
+    )
+    if not succeeded:
+        if _CATALOGD_NOT_FOUND in stderr:
+            return None
+        raise CnvBundleMetadataResolutionError(f"catalogd request {raw_path} failed: {stderr}")
+    # The stream is 50+ MB of one JSON document per line: parse only the lines that can be the bundle.
+    return _find_fbc_bundle(
+        documents=(
+            json.loads(line) for line in stdout.splitlines() if _FBC_BUNDLE_SCHEMA in line and bundle_name in line
+        ),
+        bundle_name=bundle_name,
+        source=f"catalogd {raw_path}",
+    )
+
+
+def _get_catalogd_bundle(raw_path: str, bundle_name: str) -> dict[str, Any]:
+    """Read one bundle from catalogd, retrying while the request lands on a follower replica.
+
+    Args:
+        raw_path: API server proxy path of the catalog stream, from ``_get_catalogd_raw_path``.
+        bundle_name: Name of the bundle to find.
+
+    Returns:
+        The ``olm.bundle`` document.
+
+    Raises:
+        TimeoutExpiredError: If no replica served the catalog before the timeout.
+        CnvBundleMetadataResolutionError: If the request failed for a reason other than a follower replica.
+        CnvBundleNotFoundInCatalogError: If the catalog does not hold the bundle.
+    """
+    try:
+        # The sampler raises when its budget ends, so the generator always yields a bundle first.
+        return next(
+            bundle
+            for bundle in TimeoutSampler(
+                wait_timeout=TIMEOUT_3MIN,
+                sleep=TIMEOUT_5SEC,
+                func=_fetch_catalogd_bundle,
+                exceptions_dict={TimeoutExpired: []},
+                raw_path=raw_path,
+                bundle_name=bundle_name,
+            )
+            if bundle is not None
+        )
+    except TimeoutExpiredError as timeout_error:
+        # TimeoutSampler wraps every exception that is not retried into a TimeoutExpiredError. A failure that waiting
+        # cannot fix has to reach the caller as itself, not as a timeout.
+        if isinstance(timeout_error.last_exp, CnvInstallStateError):
+            raise timeout_error.last_exp from None
+        raise
+
+
+def get_installed_bundle_metadata(client: DynamicClient) -> CnvBundleMetadata:
+    """Get the metadata of the CNV bundle that the ClusterExtension installed (OLM v1), from its catalog.
+
+    Args:
+        client: Cluster admin client.
+
+    Returns:
+        The bundle name, related images and CSV annotations.
+
+    Raises:
+        ResourceMissingFieldError: If the ClusterExtension or ClusterCatalog status is not populated yet.
+        CnvInstallStateError: If the ClusterCatalog cannot be selected.
+        CnvBundleNotFoundInCatalogError: If the catalog does not hold the installed bundle.
+        CnvBundleMetadataResolutionError: If the catalog could not be read.
+        TimeoutExpiredError: If no catalogd replica served the catalog in time.
+    """
+    cluster_extension = get_cnv_cluster_extension(client=client)
+    # Health check (Installed=True) and installing_cnv guard cover the half-installed case.
+    bundle_name = cluster_extension.instance.to_dict()["status"]["install"]["bundle"]["name"]
+    cluster_catalog = get_cluster_extension_catalog(client=client, cluster_extension=cluster_extension)
+    catalog_base_url = cluster_catalog.instance.to_dict()["status"]["urls"]["base"]
+    bundle_metadata = _bundle_metadata_from_fbc(
+        bundle=_get_catalogd_bundle(
+            raw_path=_get_catalogd_raw_path(catalog_base_url=catalog_base_url), bundle_name=bundle_name
+        )
+    )
+    LOGGER.info(
+        f"Resolved CNV bundle {bundle_metadata['name']} from catalogd, "
+        f"{len(bundle_metadata['related_images'])} related images"
+    )
+    return bundle_metadata
+
+
+def get_cnv_bundle_metadata(client: DynamicClient, install_kind: str, hco_namespace_name: str) -> CnvBundleMetadata:
+    """Get the metadata of the installed CNV bundle, whichever OLM generation installed it.
+
+    Args:
+        client: Cluster admin client.
+        install_kind: ``OLM_V0`` (read from the installed CSV) or ``OLM_V1`` (read from the catalog).
+        hco_namespace_name: Namespace of the CNV Subscription and CSV (OLM v0).
+
+    Returns:
+        The bundle name, related images and CSV annotations.
+
+    Raises:
+        ValueError: If ``install_kind`` is neither ``OLM_V0`` nor ``OLM_V1``.
+        CnvInstallStateError: On OLM v0, if the CSV of the Subscription cannot be read.
+    """
+    if install_kind == OLM_V1:
+        return get_installed_bundle_metadata(client=client)
+    if install_kind != OLM_V0:
+        raise ValueError(
+            f"CNV bundle metadata is only available for {OLM_V0} and {OLM_V1} installs, got {install_kind!r}"
+        )
+    try:
+        cnv_csv = get_installed_hco_csv(
+            admin_client=client, hco_namespace=Namespace(client=client, name=hco_namespace_name)
+        )
+    except (ResourceNotFoundError, AttributeError) as csv_error:
+        # The Subscription exists but its CSV is not installed yet (status.installedCSV missing or the CSV is gone).
+        raise CnvInstallStateError(
+            f"CNV is installed with OLM v0, but the CSV of its Subscription in namespace {hco_namespace_name} "
+            f"cannot be read: {csv_error!r}"
+        ) from csv_error
+    csv_dict = cnv_csv.instance.to_dict()
+    return CnvBundleMetadata(
+        name=cnv_csv.name,
+        related_images=[
+            {"name": related_image["name"], "image": related_image["image"]}
+            for related_image in csv_dict["spec"]["relatedImages"]
+        ],
+        annotations=csv_dict["metadata"].get("annotations", {}),
+    )

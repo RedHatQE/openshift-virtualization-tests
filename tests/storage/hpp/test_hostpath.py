@@ -20,7 +20,7 @@ from ocp_resources.service import Service
 from ocp_resources.service_account import ServiceAccount
 from ocp_resources.service_monitor import ServiceMonitor
 
-from utilities.constants.components import HOSTPATH_PROVISIONER_OPERATOR, HPP_POOL
+from utilities.constants.components import HOSTPATH_PROVISIONER_OPERATOR, HPP_POOL, MANAGED_BY_LABEL_VALUE_OLM
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_5MIN
 from utilities.infra import get_pod_by_name_prefix
 
@@ -46,7 +46,7 @@ def skipped_hco_resources():
     }
 
 
-def verify_hpp_app_label(hpp_resources, cnv_version):
+def verify_hpp_app_label(hpp_resources, cnv_version, operator_deployment_managed_by_label_value):
     hco_resources_to_skip = skipped_hco_resources()
     for resource in hpp_resources:
         if resource.name in hco_resources_to_skip.get(resource.kind, []):
@@ -66,7 +66,12 @@ def verify_hpp_app_label(hpp_resources, cnv_version):
                 f"Missing label {Resource.ApiGroup.APP_KUBERNETES_IO}/version for {resource.name}"
             )
             if resource.name.startswith(HOSTPATH_PROVISIONER_OPERATOR):
-                assert resource.labels[f"{resource.ApiGroup.APP_KUBERNETES_IO}/managed-by"] == "olm", (
+                expected_managed_by = (
+                    operator_deployment_managed_by_label_value
+                    if resource.kind == Deployment.kind
+                    else MANAGED_BY_LABEL_VALUE_OLM
+                )
+                assert resource.labels[f"{resource.ApiGroup.APP_KUBERNETES_IO}/managed-by"] == expected_managed_by, (
                     f"Missing label {Resource.ApiGroup.APP_KUBERNETES_IO}/managed-by for {resource.name}"
                 )
             else:
@@ -351,6 +356,7 @@ def test_hpp_operator_scc(hpp_scc, hpp_operator_pod):
 def test_verify_hpp_res_app_label(
     hpp_resources,
     cnv_current_version,
+    operator_deployment_managed_by_label_value,
 ):
     """
     Jira: https://redhat.atlassian.net/browse/CNV-6112 # <skip-jira-utils-check>
@@ -364,4 +370,8 @@ def test_verify_hpp_res_app_label(
     Polarion: CNV-7210
     Polarion: CNV-7208
     """
-    verify_hpp_app_label(hpp_resources=hpp_resources, cnv_version=cnv_current_version)
+    verify_hpp_app_label(
+        hpp_resources=hpp_resources,
+        cnv_version=cnv_current_version,
+        operator_deployment_managed_by_label_value=operator_deployment_managed_by_label_value,
+    )

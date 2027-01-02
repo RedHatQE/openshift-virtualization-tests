@@ -25,6 +25,18 @@ class ResourceMismatch(Exception):
     pass
 
 
+class CnvInstallStateError(Exception):
+    """The cluster state does not allow determining how CNV is installed (OLM v0 or OLM v1)."""
+
+
+class CnvBundleNotFoundInCatalogError(CnvInstallStateError):
+    """The catalog of the installed CNV does not hold an olm.bundle with the name of the installed bundle."""
+
+
+class CnvBundleMetadataResolutionError(CnvInstallStateError):
+    """The metadata of the installed CNV bundle could not be read from its catalog (catalogd or the catalog image)."""
+
+
 class MissingEnvironmentVariableError(Exception):
     pass
 
