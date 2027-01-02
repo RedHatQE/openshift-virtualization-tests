@@ -33,7 +33,7 @@ from tests.observability.metrics.constants import (
 from tests.observability.metrics.utils import (
     SINGLE_VM,
     binding_name_and_type_from_vm_or_vmi,
-    create_windows11_wsl2_vm,
+    create_windows_vm,
     disk_file_system_info,
     enable_swap_fedora_vm,
     get_vm_comparison_info_dict,
@@ -42,6 +42,7 @@ from tests.observability.metrics.utils import (
     network_packets_received,
     validate_vmi_sync_total_reported_and_positive,
     vnic_info_from_vm_or_vmi,
+    windows_network_packets_received,
 )
 from tests.utils import create_vms, start_stress_on_vm
 from utilities import console
@@ -240,9 +241,7 @@ def windows_vm_for_test_interface_name(windows_vm_for_test):
 
 @pytest.fixture()
 def network_packet_received_windows_vm(windows_vm_for_test, windows_vm_for_test_interface_name):
-    return network_packets_received(
-        vm=windows_vm_for_test, interface_name=windows_vm_for_test_interface_name, windows_wsl=True
-    )
+    return windows_network_packets_received(vm=windows_vm_for_test, interface_name=windows_vm_for_test_interface_name)
 
 
 @pytest.fixture()
@@ -474,7 +473,7 @@ def windows_vm_namespace(admin_client, unprivileged_client):
 
 @pytest.fixture(scope="package")
 def windows_vm_for_test(windows_vm_namespace, unprivileged_client):
-    with create_windows11_wsl2_vm(
+    with create_windows_vm(
         dv_name="dv-for-windows",
         namespace=windows_vm_namespace.name,
         client=unprivileged_client,

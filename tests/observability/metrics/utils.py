@@ -6,6 +6,7 @@ import urllib
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from json import loads
 
 import bitmath
 import pytest
@@ -45,8 +46,8 @@ from utilities.constants.components import (
     VIRT_CONTROLLER,
     VIRT_HANDLER,
 )
-from utilities.constants.images import OS_FLAVOR_WINDOWS
-from utilities.constants.instance_types import WINDOWS_11_PREFERENCE
+from utilities.constants.images import OS_FLAVOR_WIN_CONTAINER_DISK
+from utilities.constants.instance_types import U1_LARGE, WINDOWS_2K22_PREFERENCE
 from utilities.constants.storage import (
     CAPACITY,
     REGISTRY_STR,
@@ -54,21 +55,25 @@ from utilities.constants.storage import (
 )
 from utilities.constants.timeouts import (
     TIMEOUT_1MIN,
-    TIMEOUT_2MIN,
     TIMEOUT_3MIN,
     TIMEOUT_4MIN,
     TIMEOUT_5MIN,
     TIMEOUT_5SEC,
+    TIMEOUT_6MIN,
+    TIMEOUT_10MIN,
     TIMEOUT_10SEC,
     TIMEOUT_15SEC,
     TIMEOUT_20SEC,
     TIMEOUT_30SEC,
     TIMEOUT_40MIN,
 )
+from utilities.constants.virt import WIN_2K22
 from utilities.jira import is_jira_open
 from utilities.monitoring import get_metrics_value, validate_metrics_value
+from utilities.os_utils import get_windows_container_disk_path
 from utilities.storage import construct_datavolume_source_dict
 from utilities.virt import VirtualMachineForTests, running_vm
+from utilities.windows import run_powershell_commands
 
 LOGGER = logging.getLogger(__name__)
 SINGLE_VM = 1
@@ -279,12 +284,8 @@ def validate_metric_value_within_range(
         raise
 
 
-def network_packets_received(
-    vm: VirtualMachineForTests, interface_name: str, windows_wsl: bool = False
-) -> dict[str, str]:
-    ip_link_show_content = run_ssh_commands(
-        host=vm.ssh_exec, commands=shlex.split(f"{'wsl' if windows_wsl else ''} ip -s link show")
-    )[0]
+def network_packets_received(vm: VirtualMachineForTests, interface_name: str) -> dict[str, str]:
+    ip_link_show_content = run_ssh_commands(host=vm.ssh_exec, commands=shlex.split("ip -s link show"))[0]
 
     pattern = re.compile(
         rf".*?{re.escape(interface_name)}:.*?"  # Match the line with the interface name
@@ -301,23 +302,69 @@ def network_packets_received(
     raise ValueError(f"No match found for interface '{interface_name}' in ip link show output : {ip_link_show_content}")
 
 
+def windows_network_packets_received(vm: VirtualMachineForTests, interface_name: str) -> dict[str, str]:
+    """Query rx/tx byte counters for a Windows VM interface via PowerShell.
+
+    Args:
+        vm: Running Windows VM to query over SSH.
+        interface_name: VMI pod interface name whose MAC identifies the guest adapter.
+
+    Returns:
+        Mapping with stringified ``rx_bytes`` and ``tx_bytes`` counters.
+    """
+    vmi_iface = next((iface for iface in vm.vmi.interfaces if iface.podInterfaceName == interface_name), None)
+    if vmi_iface is None:
+        raise ValueError(f"Interface {interface_name!r} not found on VMI {vm.name}")
+    if not vmi_iface.mac:
+        raise ValueError(f"MAC address missing for interface {interface_name!r} on VMI {vm.name}")
+    windows_mac = vmi_iface.mac.replace(":", "-").upper()
+    LOGGER.info(f"Querying Windows network stats for interface '{interface_name}' (MAC {windows_mac})")
+    stats_output = run_powershell_commands(
+        ssh_exec=vm.ssh_exec,
+        script=(
+            "$adapter = Get-NetAdapter | Where-Object { $_.MacAddress -eq $InputData }"
+            " | Select-Object -First 1\n"
+            'if (-not $adapter) { throw "No matching Windows network adapter found" }\n'
+            "$adapter | Get-NetAdapterStatistics"
+            " | Select-Object ReceivedBytes,SentBytes | ConvertTo-Json -Compress"
+        ),
+        input_data=windows_mac,
+    )
+    stats = loads(s=stats_output)
+    result = {"rx_bytes": str(int(stats["ReceivedBytes"])), "tx_bytes": str(int(stats["SentBytes"]))}
+    LOGGER.info(f"Successfully parsed Windows network stats: {result}")
+    return result
+
+
 def compare_network_traffic_bytes_and_metrics(
     prometheus: Prometheus, vm: VirtualMachineForTests, network_packet_received: dict[str, str]
 ) -> bool:
-    rx_tx_indicator = False
     metric_result = (
         prometheus
         .query(query=f"kubevirt_vmi_network_traffic_bytes_total{{name='{vm.name}'}}")
         .get("data")
         .get("result")
     )
-    for entry in metric_result:
-        entry_value = entry.get("value")[1]
-        if int(entry_value) >= int(network_packet_received[f"{entry.get('metric').get('type')}_bytes"]):
-            rx_tx_indicator = True
-        else:
-            break
-    return bool(rx_tx_indicator)
+    if not metric_result:
+        LOGGER.info(f"No metric result for kubevirt_vmi_network_traffic_bytes_total on VM {vm.name}")
+        return False
+
+    metric_values = {
+        entry["metric"]["type"]: int(float(entry["value"][1]))
+        for entry in metric_result
+        if entry.get("metric", {}).get("type") and entry.get("value")
+    }
+    guest_values = {direction: int(network_packet_received[f"{direction}_bytes"]) for direction in ("rx", "tx")}
+    for direction, guest_val in guest_values.items():
+        prom_val = metric_values.get(direction)
+        # QEMU e1000e appends 4-byte FCS to guest rx/tx counters; the 5% slack is
+        # intentionally accepted for both Linux and Windows paths (matching filesystem metrics).
+        if prom_val is None or not (prom_val >= guest_val or math.isclose(a=prom_val, b=guest_val, rel_tol=0.05)):
+            LOGGER.info(
+                f"Network traffic metric mismatch for VM {vm.name}: Prometheus={metric_values}, guest={guest_values}"
+            )
+            return False
+    return True
 
 
 def validate_network_traffic_metrics_value(
@@ -336,7 +383,10 @@ def validate_network_traffic_metrics_value(
             if sample:
                 return
     except TimeoutExpiredError:
-        LOGGER.error("Metric value and domistat value not correlate.")
+        LOGGER.error(
+            f"Metric value and guest network traffic bytes did not correlate for VM {vm.name}. "
+            f"Expected guest values: {network_packet_received}"
+        )
         raise
 
 
@@ -454,7 +504,8 @@ def compare_metric_file_system_values_with_vm_file_system_values(
     admin_client: DynamicClient,
 ) -> None:
     samples = TimeoutSampler(
-        wait_timeout=TIMEOUT_2MIN,
+        # virt-launcher --qemu-agent-file-interval defaults to 300s
+        wait_timeout=TIMEOUT_6MIN,
         sleep=TIMEOUT_15SEC,
         func=disk_file_system_info,
         vm=vm_for_test,
@@ -576,7 +627,7 @@ def get_metric_labels_non_empty_value(prometheus: Prometheus, metric_name: str) 
 
 
 @contextmanager
-def create_windows11_wsl2_vm(
+def create_windows_vm(
     dv_name: str,
     namespace: str,
     client: DynamicClient,
@@ -584,7 +635,7 @@ def create_windows11_wsl2_vm(
     storage_class: str,
 ) -> Generator:
     """
-    Create a Windows 11 WSL2 VM with a DataVolume template
+    Create a Windows Server 2022 VM with a DataVolume template
 
     Args:
         dv_name (str): The name of the DataVolume
@@ -602,7 +653,10 @@ def create_windows11_wsl2_vm(
         api_name="storage",
         source_dict=construct_datavolume_source_dict(
             source=REGISTRY_STR,
-            url=f"{get_test_artifact_server_url(schema=REGISTRY_STR)}/docker-local/windows-qe/win_11:virtio",
+            url=(
+                f"{get_test_artifact_server_url(schema=REGISTRY_STR)}"
+                f"/{get_windows_container_disk_path(os_value=WIN_2K22)}"
+            ),
             secret_name=artifactory_secret.name,
             cert_configmap_name=artifactory_config_map.name,
         ),
@@ -612,16 +666,16 @@ def create_windows11_wsl2_vm(
     dv.to_dict()
 
     with VirtualMachineForTests(
-        os_flavor=OS_FLAVOR_WINDOWS,
+        os_flavor=OS_FLAVOR_WIN_CONTAINER_DISK,
         name=vm_name,
         namespace=namespace,
         client=client,
-        vm_instance_type=VirtualMachineClusterInstancetype(client=client, name="u1.large"),
-        vm_preference=VirtualMachineClusterPreference(client=client, name=WINDOWS_11_PREFERENCE),
+        vm_instance_type=VirtualMachineClusterInstancetype(client=client, name=U1_LARGE),
+        vm_preference=VirtualMachineClusterPreference(client=client, name=WINDOWS_2K22_PREFERENCE),
         data_volume_template={"metadata": dv.res["metadata"], "spec": dv.res["spec"]},
     ) as vm:
         try:
-            running_vm(vm=vm, dv_wait_timeout=TIMEOUT_40MIN)
+            running_vm(vm=vm, ssh_timeout=TIMEOUT_10MIN, dv_wait_timeout=TIMEOUT_40MIN)
             yield vm
         finally:
             cleanup_artifactory_secret_and_config_map(
