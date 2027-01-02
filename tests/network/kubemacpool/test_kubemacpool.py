@@ -45,7 +45,6 @@ class TestKMPConnectivity:
         )
 
     @pytest.mark.gating
-    # Not marked as `conformance`; requires NMState
     def test_automatic_mac_from_pool_pod_network(self, mac_pool, running_vm_a, running_vm_b):
         """
         Jira: https://redhat.atlassian.net/browse/KNIP-203 # <skip-jira-utils-check>
@@ -63,7 +62,6 @@ class TestKMPConnectivity:
         )
 
     @pytest.mark.gating
-    # Not marked as `conformance`; requires NMState
     def test_automatic_mac_from_pool(self, mac_pool, running_vm_a, running_vm_b):
         """
         Jira: https://redhat.atlassian.net/browse/KNIP-203 # <skip-jira-utils-check>
@@ -94,7 +92,6 @@ class TestKMPConnectivity:
         )
 
     @pytest.mark.gating
-    # Not marked as `conformance`; requires NMState
     def test_mac_preserved_after_shutdown(self, restarted_vmi_a, restarted_vmi_b, running_vm_a, running_vm_b):
         """
         Jira: https://redhat.atlassian.net/browse/KNIP-203 # <skip-jira-utils-check>
