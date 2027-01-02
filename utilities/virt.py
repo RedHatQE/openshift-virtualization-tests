@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shlex
+import threading
 from collections import defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -54,6 +55,7 @@ import utilities.data_utils
 import utilities.hco
 import utilities.infra
 from libs.net.cluster import is_ipv6_single_stack_cluster
+from libs.net.vmspec import wait_for_ifaces_status
 from utilities.artifactory import get_test_artifact_server_url
 from utilities.cluster import cache_admin_client
 from utilities.console import Console
@@ -1715,20 +1717,121 @@ class ServiceForVirtualMachineForTests(Service):
             return self.instance.attributes.spec.ports[0][node_port]
 
 
+def _run_ssh_command_with_deadline(
+    vm: VirtualMachineForTests,
+    command: list[str],
+    tcp_timeout: int,
+    io_timeout: int,
+) -> tuple[int, str, str]:
+    """
+    Run an SSH command on the VM, bounded by a hard deadline.
+
+    The exec-request acknowledgement wait in the SSH layer is unbounded: a server that never
+    acknowledges the exec request blocks the command forever, regardless of the passed timeouts.
+    The command therefore runs in a daemon thread; when the deadline expires, the session is
+    closed to release the SSH connection and the port-forward proxy process and to unblock the
+    command thread. The next TimeoutSampler sample opens a fresh connection.
+
+    Args:
+        vm (VirtualMachineForTests): VM to run the command on.
+        command (list[str]): Command to run.
+        tcp_timeout (int): Timeout for the TCP connection.
+        io_timeout (int): Timeout for stream I/O operations.
+
+    Returns:
+        tuple[int, str, str]: Return code, stdout, and stderr of the command.
+
+    Raises:
+        TimeoutExpiredError: When the command does not finish within the deadline.
+        Exception: Whatever the command raised in the command thread.
+    """
+    session = vm.ssh_exec.executor().session(timeout=tcp_timeout)
+    command_result: list[tuple[int, str, str] | Exception] = []
+
+    def _run_command() -> None:
+        try:
+            with session:
+                command_result.append(session.run_cmd(command, timeout=io_timeout))
+        # The exception is re-raised in the caller thread below; catching here is the only way
+        # to transport it out of the thread.
+        except Exception as exc:
+            command_result.append(exc)
+
+    command_thread = threading.Thread(target=_run_command, daemon=True)
+    command_thread.start()
+    command_thread.join(timeout=tcp_timeout + io_timeout + TIMEOUT_30SEC)
+    if command_thread.is_alive():
+        # Closing the session from this thread tears down the transport the command thread is
+        # blocked on (its next SSH operation raises), so the thread exits and the connection and
+        # the proxy process are released.
+        session.close()
+        raise TimeoutExpiredError(
+            f"{vm.name}: SSH command {command} did not finish within "
+            f"{tcp_timeout + io_timeout + TIMEOUT_30SEC} seconds; the blocked attempt was abandoned"
+        )
+    outcome = command_result[0]
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
+
+
 def wait_for_ssh_connectivity(
-    vm: VirtualMachineForTests, timeout: int = TIMEOUT_2MIN, tcp_timeout: int = TIMEOUT_1MIN
+    vm: VirtualMachineForTests, timeout: int = TIMEOUT_5MIN, tcp_timeout: int = TIMEOUT_1MIN
 ) -> None:
+    """
+    Wait until an SSH command succeeds on the VM.
+
+    Each attempt runs `exit` over SSH bounded by a hard deadline (tcp_timeout + io_timeout +
+    TIMEOUT_30SEC, see _run_ssh_command_with_deadline); a rejected or hung attempt is abandoned
+    at the deadline and only the readiness return code is checked. The polling budget must
+    exceed one attempt deadline so an abandoned attempt can be retried: with the default
+    timeouts (deadline 120 seconds, budget 300 seconds) two full attempts fit. Callers that
+    pass a budget of one attempt deadline or less effectively get a single attempt.
+
+    Args:
+        vm (VirtualMachineForTests): VM to wait for.
+        timeout (int): Total polling budget for all attempts.
+        tcp_timeout (int): Timeout for each attempt's TCP connection.
+
+    Raises:
+        TimeoutExpiredError: When SSH connectivity is not established within the budget.
+    """
     LOGGER.info(f"Wait for {vm.name} SSH connectivity.")
 
-    for sample in TimeoutSampler(
+    for rc, _, _ in TimeoutSampler(
         wait_timeout=timeout,
         sleep=TIMEOUT_5SEC,
-        func=vm.ssh_exec.run_command,
+        func=_run_ssh_command_with_deadline,
+        vm=vm,
         command=["exit"],
         tcp_timeout=tcp_timeout,
+        io_timeout=TIMEOUT_30SEC,
     ):
-        if sample:
+        if rc == 0:
             return
+
+
+def start_vm_and_wait_for_ssh_connectivity(
+    vm: VirtualMachineForTests,
+    ip_addresses_by_spec_net_name: dict[str, list[str]] | None = None,
+) -> None:
+    """
+    Start a VM and wait until it is running, its guest agent is connected, and SSH is reachable.
+
+    When expected interface IP addresses are passed, additionally waits until every VM interface
+    reports them via the guest agent.
+
+    Args:
+        vm (VirtualMachineForTests): VM to start and wait for.
+        ip_addresses_by_spec_net_name (dict[str, list[str]] | None): Mapping of spec network name to
+            its expected IP addresses, verified by wait_for_ifaces_status. Primary (masquerade)
+            interfaces are detected automatically and do not need to be listed.
+    """
+    vm.start(wait=True)
+    vm.wait_for_agent_connected()
+    wait_for_ssh_connectivity(vm=vm)
+    if ip_addresses_by_spec_net_name:
+        wait_for_ifaces_status(vm=vm, ip_addresses_by_spec_net_name=ip_addresses_by_spec_net_name)
 
 
 def wait_for_console(vm):

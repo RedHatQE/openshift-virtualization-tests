@@ -3,8 +3,11 @@
 import importlib
 import json
 import sys
+from collections.abc import Callable
 from json import JSONDecodeError
-from unittest.mock import MagicMock, patch
+from threading import Event
+from typing import Any
+from unittest.mock import MagicMock, call, patch
 
 from paramiko import SSHException
 from pyhelper_utils.exceptions import CommandExecFailed
@@ -320,3 +323,125 @@ class TestWaitForWindowsVm:
         with patch.object(target=virt, attribute="TimeoutSampler", return_value=iter([])):
             with raises(TimeoutExpiredError, match="did not report Caption containing '2025'"):
                 virt.wait_for_windows_vm(vm=mock_vm, version="2025", timeout=30)
+
+
+class TestRunSshCommandWithDeadline:
+    @staticmethod
+    def _build_vm_with_blocked_session(blocked_command_event: Event) -> MagicMock:
+        """Create a VM stub whose SSH session blocks until the given event is set."""
+        vm = MagicMock()
+        session = MagicMock()
+        session.__enter__.return_value = session
+        # An exec request that is never acknowledged blocks the command thread.
+        session.run_cmd.side_effect = lambda *args, **kwargs: blocked_command_event.wait(timeout=30)
+        vm.ssh_exec.executor.return_value.session.return_value = session
+        return vm
+
+    def test_deadline_expiration_closes_session(self) -> None:
+        blocked_command_event = Event()
+        vm = self._build_vm_with_blocked_session(blocked_command_event=blocked_command_event)
+        try:
+            with patch.object(target=virt, attribute="TIMEOUT_30SEC", new=0):
+                with raises(TimeoutExpiredError, match="did not finish within"):
+                    virt._run_ssh_command_with_deadline(vm=vm, command=["exit"], tcp_timeout=0, io_timeout=0)
+            vm.ssh_exec.executor.return_value.session.return_value.close.assert_called_once()
+        finally:
+            blocked_command_event.set()
+
+    def test_session_created_with_tcp_timeout_and_command_with_io_timeout(self) -> None:
+        vm = MagicMock()
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.run_cmd.return_value = (0, "", "")
+        vm.ssh_exec.executor.return_value.session.return_value = session
+        result = virt._run_ssh_command_with_deadline(vm=vm, command=["exit"], tcp_timeout=12, io_timeout=34)
+        vm.ssh_exec.executor.return_value.session.assert_called_once_with(timeout=12)
+        session.run_cmd.assert_called_once_with(["exit"], timeout=34)
+        assert result == (0, "", ""), f"Expected the command result, got {result}"
+
+    def test_command_exception_is_reraised(self) -> None:
+        vm = MagicMock()
+        session = MagicMock()
+        session.__enter__.return_value = session
+        session.run_cmd.side_effect = SSHException("guest is starting")
+        vm.ssh_exec.executor.return_value.session.return_value = session
+        with raises(SSHException, match="guest is starting"):
+            virt._run_ssh_command_with_deadline(vm=vm, command=["exit"], tcp_timeout=0, io_timeout=0)
+
+
+class TestWaitForSshConnectivity:
+    @staticmethod
+    def _probe_results_stub(results: list[tuple[int, str, str]]) -> tuple[Callable[..., Any], list[Any]]:
+        """Build a real-function stub for the SSH probe, recording calls and returning queued results.
+
+        A real function (not a MagicMock) is required: TimeoutSampler introspects its func
+        (timeout_sampler._get_func_info unwraps `func` attributes), and on a MagicMock that
+        introspection recurses until RecursionError, which pytest's traceback handling then
+        amplifies into unbounded memory growth.
+        """
+        attempts: list[Any] = []
+
+        def probe(vm: Any, command: list[str], tcp_timeout: int, io_timeout: int) -> tuple[int, str, str]:
+            attempts.append(call(vm=vm, command=command, tcp_timeout=tcp_timeout, io_timeout=io_timeout))
+            return results[min(len(attempts) - 1, len(results) - 1)]
+
+        return probe, attempts
+
+    def test_nonzero_result_is_retried_until_zero(self) -> None:
+        vm = MagicMock()
+        probe, attempts = self._probe_results_stub(results=[(1, "err", ""), (0, "", "")])
+        with patch.object(target=virt, attribute="_run_ssh_command_with_deadline", new=probe):
+            with patch.object(target=virt, attribute="TIMEOUT_5SEC", new=1):
+                virt.wait_for_ssh_connectivity(vm=vm, timeout=10, tcp_timeout=1)
+        assert len(attempts) == 2, f"Expected a retry after the nonzero result, got {len(attempts)}"
+        assert attempts == [call(vm=vm, command=["exit"], tcp_timeout=1, io_timeout=virt.TIMEOUT_30SEC)] * len(
+            attempts
+        ), f"Expected the probe to use the bounded io timeout, got {attempts}"
+
+    def test_repeated_nonzero_results_raise_timeout(self) -> None:
+        vm = MagicMock()
+        probe, attempts = self._probe_results_stub(results=[(1, "err", "")])
+        with patch.object(target=virt, attribute="_run_ssh_command_with_deadline", new=probe):
+            with patch.object(target=virt, attribute="TIMEOUT_5SEC", new=1):
+                with raises(TimeoutExpiredError):
+                    virt.wait_for_ssh_connectivity(vm=vm, timeout=2, tcp_timeout=1)
+
+
+class TestStartVmAndWaitForSshConnectivity:
+    def test_without_expected_addresses_skips_ifaces_wait(self) -> None:
+        vm = MagicMock()
+        with patch.object(target=virt, attribute="wait_for_ssh_connectivity") as mock_wait_for_ssh:
+            with patch.object(target=virt, attribute="wait_for_ifaces_status") as mock_wait_for_ifaces:
+                virt.start_vm_and_wait_for_ssh_connectivity(vm=vm)
+        vm.start.assert_called_once_with(wait=True)
+        vm.wait_for_agent_connected.assert_called_once_with()
+        mock_wait_for_ssh.assert_called_once_with(vm=vm)
+        mock_wait_for_ifaces.assert_not_called()
+
+    def test_with_expected_addresses_waits_for_ifaces_status(self) -> None:
+        vm = MagicMock()
+        ip_addresses_by_spec_net_name = {"bridge-net": ["172.16.0.2"]}
+        with patch.object(target=virt, attribute="wait_for_ssh_connectivity") as mock_wait_for_ssh:
+            with patch.object(target=virt, attribute="wait_for_ifaces_status") as mock_wait_for_ifaces:
+                ordered_calls = MagicMock()
+                ordered_calls.attach_mock(vm.start, "vm_start")
+                ordered_calls.attach_mock(vm.wait_for_agent_connected, "agent_connected")
+                ordered_calls.attach_mock(mock_wait_for_ssh, "ssh_connectivity")
+                ordered_calls.attach_mock(mock_wait_for_ifaces, "ifaces_status")
+                virt.start_vm_and_wait_for_ssh_connectivity(
+                    vm=vm,
+                    ip_addresses_by_spec_net_name=ip_addresses_by_spec_net_name,
+                )
+        assert ordered_calls.mock_calls == [
+            call.vm_start(wait=True),
+            call.agent_connected(),
+            call.ssh_connectivity(vm=vm),
+            call.ifaces_status(
+                vm=vm,
+                ip_addresses_by_spec_net_name=ip_addresses_by_spec_net_name,
+            ),
+        ], f"Expected the startup sequence in order, got {ordered_calls.mock_calls}"
+        mock_wait_for_ifaces.assert_called_once_with(
+            vm=vm,
+            ip_addresses_by_spec_net_name=ip_addresses_by_spec_net_name,
+        )
