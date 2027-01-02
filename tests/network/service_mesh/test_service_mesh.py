@@ -140,7 +140,7 @@ class TestSMPeerAuthentication:
         outside_mesh_vm_fedora_with_service_mesh_annotation,
         peer_authentication_service_mesh_deployment,
         vm_fedora_with_service_mesh_annotation,
-        vmi_http_server,
+        vmi_http_server_ready,
     ):
         """
         Jira: https://redhat.atlassian.net/browse/CNV-4999 # <skip-jira-utils-check>

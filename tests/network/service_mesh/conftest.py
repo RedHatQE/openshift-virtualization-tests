@@ -29,7 +29,11 @@ from tests.network.service_mesh.constants import (
     VERSION_2_DEPLOYMENT,
     VIRTUAL_SERVICE_TYPE,
 )
-from tests.network.service_mesh.utils import run_console_command, traffic_management_request
+from tests.network.service_mesh.utils import (
+    curl_results_from_console_output,
+    run_console_command,
+    traffic_management_request,
+)
 from tests.network.utils import (
     FedoraVirtualMachineForServiceMesh,
     ServiceMeshDeployments,
@@ -37,7 +41,7 @@ from tests.network.utils import (
 )
 from utilities.constants.images import OS_FLAVOR_FEDORA
 from utilities.constants.networking import PORT_80
-from utilities.constants.timeouts import TIMEOUT_4MIN, TIMEOUT_10SEC
+from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_4MIN, TIMEOUT_10SEC
 from utilities.infra import add_scc_to_service_account, create_ns, label_project, unique_name
 from utilities.virt import VirtualMachineForTests, fedora_vm_body, vm_console_run_commands
 
@@ -443,7 +447,35 @@ def peer_authentication_service_mesh_deployment(
 
 @pytest.fixture()
 def vmi_http_server(vm_fedora_with_service_mesh_annotation):
+    # Content-Length: 0 frames the response so the client completes without waiting for a
+    # connection close, which openbsd nc does not send after stdin EOF (the -N flag is not
+    # used because ncat guests reject it).
     vm_console_run_commands(
         vm=vm_fedora_with_service_mesh_annotation,
-        commands=[f'while true ; do  echo -e "HTTP/1.1 200 OK\n\n $(date)" | nc -l -p {SERVICE_MESH_PORT}  ; done &'],
+        commands=[
+            f'while true ; do  echo -e "HTTP/1.1 200 OK\nContent-Length: 0\n\n" | nc -l {SERVICE_MESH_PORT}  ; done &'
+        ],
     )
+
+
+@pytest.fixture()
+def vmi_http_server_ready(
+    vm_fedora_with_service_mesh_annotation: FedoraVirtualMachineForServiceMesh,
+    vmi_http_server: None,
+) -> None:
+    # Positive control: the negative blocked-traffic test is meaningful only if the listener
+    # actually serves traffic. Local requests bypass the mesh sidecar, so a 200 here proves
+    # the server is live; TimeoutSampler raises on exhaustion and fails the setup.
+    for sample in TimeoutSampler(
+        wait_timeout=TIMEOUT_1MIN,
+        sleep=TIMEOUT_10SEC,
+        func=run_console_command,
+        vm=vm_fedora_with_service_mesh_annotation,
+        command=(
+            f"curl -s -o /dev/null -w 'HTTP''_CODE=%{{http_code}}' "
+            f"http://localhost:{SERVICE_MESH_PORT}; echo CURL_EX''IT=$?"
+        ),
+    ):
+        curl_results = curl_results_from_console_output(console_output=sample)
+        if curl_results and curl_results[1] == "200":
+            break
