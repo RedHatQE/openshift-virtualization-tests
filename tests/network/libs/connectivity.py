@@ -1,10 +1,23 @@
+"""Shared connectivity helpers for network tests."""
+
+from __future__ import annotations
+
 import ipaddress
+import logging
+import re
 from typing import Final
 
 from timeout_sampler import TimeoutExpiredError, retry
 
+from libs.net.ip import ICMP_HEADER_SIZE, ip_header_size
 from libs.net.traffic_generator import IPERF_SERVER_PORT, TcpServer, VMTcpClient
 from libs.vm.vm import BaseVirtualMachine
+from tests.network.libs.guest import vm_console_shell_output
+from utilities.constants.timeouts import TIMEOUT_2MIN
+
+LOGGER = logging.getLogger(__name__)
+
+CONSOLE_PING_PROBE_COUNT: Final[int] = 10
 
 ARP_ISOLATION_SYSCTL_CMD: Final[list[str]] = [
     # Only answer ARP for the IP assigned to the receiving interface —
@@ -75,3 +88,80 @@ def poll_tcp_connectivity(
         except TimeoutExpiredError:
             pass
     return reachable if expect_connectivity else not reachable
+
+
+@retry(wait_timeout=TIMEOUT_2MIN, sleep=CONSOLE_PING_PROBE_COUNT, exceptions_dict={})
+def wait_for_console_ping_successful(
+    src_vm: BaseVirtualMachine,
+    dst_ip: str,
+    interface: str | None = None,
+    count: int = CONSOLE_PING_PROBE_COUNT,
+) -> bool:
+    packet_loss = console_ping_packet_loss(
+        src_vm=src_vm,
+        dst_ip=dst_ip,
+        count=count,
+        interface=interface,
+        return_code_validation=False,
+    )
+    return packet_loss == 0
+
+
+def assert_console_ping_successful(
+    src_vm: BaseVirtualMachine,
+    dst_ip: str,
+    packet_size: int | None = None,
+    count: int | None = None,
+    interface: str | None = None,
+) -> None:
+    packet_loss = console_ping_packet_loss(
+        src_vm=src_vm,
+        dst_ip=dst_ip,
+        packet_size=packet_size,
+        count=count,
+        interface=interface,
+        return_code_validation=False,
+    )
+    assert packet_loss == 0, f"Expected 0% packet loss pinging {dst_ip}, got {packet_loss}"
+
+
+def console_ping_packet_loss(
+    src_vm: BaseVirtualMachine,
+    dst_ip: str,
+    packet_size: int | None = None,
+    count: int | None = None,
+    interface: str | None = None,
+    return_code_validation: bool = True,
+) -> float | None:
+    ping_cmd = build_console_ping_command(
+        dst_ip=dst_ip,
+        count=count or 3,
+        packet_size=packet_size,
+        interface=interface,
+    )
+    output_text = vm_console_shell_output(
+        vm=src_vm,
+        command=ping_cmd,
+        return_code_validation=return_code_validation,
+    )
+    match = re.search(r"(\d*\.?\d+)%", output_text)
+    if match:
+        LOGGER.info(f"ping returned {match.string.strip()}")
+        return float(match.group(1))
+    return None
+
+
+def build_console_ping_command(
+    dst_ip: str,
+    count: int = 3,
+    packet_size: int | None = None,
+    interface: str | None = None,
+) -> str:
+    destination = ipaddress.ip_address(address=dst_ip)
+    effective_packet_size = packet_size
+    if effective_packet_size and effective_packet_size > 1500:
+        effective_packet_size = effective_packet_size - ip_header_size(destination) - ICMP_HEADER_SIZE
+    ping_ipv6 = "-6" if destination.version == 6 else ""
+    packet_size_part = f"-s {effective_packet_size} -M do" if effective_packet_size else ""
+    interface_part = f"-I {interface}" if interface else ""
+    return (f"ping -q {ping_ipv6} -c {count} {dst_ip} {packet_size_part} {interface_part}").strip()

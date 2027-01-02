@@ -1,15 +1,15 @@
-import shlex
+from ipaddress import ip_interface
 
 import pytest
 from netaddr import IPNetwork
-from pyhelper_utils.shell import run_ssh_commands
 from timeout_sampler import TimeoutSampler
 
 from libs.net.vmspec import lookup_iface_status_ip
-from tests.network.l2_bridge.libl2bridge import wait_for_no_packet_loss_after_connection
+from tests.network.l2_bridge.libl2bridge import VMB_MPLS_LOOPBACK_IP
+from tests.network.libs.connectivity import assert_console_ping_successful, wait_for_console_ping_successful
 from tests.network.libs.dhcpd import DHCP_IP_RANGE_START
+from tests.network.libs.guest import vm_console_shell_output
 from utilities.constants.timeouts import TIMEOUT_2MIN
-from utilities.network import assert_ping_successful
 
 CUSTOM_ETH_PROTOCOL = "0x88B6"  # rfc5342 Local Experimental Ethertype. Used to test custom eth type
 
@@ -35,9 +35,9 @@ class TestL2Bridge:
 
         Test VM to VM connectivity via mpls
         """
-        wait_for_no_packet_loss_after_connection(
+        wait_for_console_ping_successful(
             src_vm=l2_bridge_running_vm_a,
-            dst_ip=l2_bridge_running_vm_b.mpls_local_ip,
+            dst_ip=str(ip_interface(VMB_MPLS_LOOPBACK_IP).ip),
         )
 
     @pytest.mark.vlan
@@ -82,10 +82,11 @@ class TestL2Bridge:
         dst_ip = lookup_iface_status_ip(
             vm=l2_bridge_running_vm_b, iface_name=custom_eth_type_llpd_nad.name, ip_family=4
         )
-        out = run_ssh_commands(
-            host=configured_l2_bridge_vm_a.ssh_exec,
-            commands=[shlex.split(f"nping -e eth2 --ether-type {CUSTOM_ETH_PROTOCOL} {dst_ip} -c {num_of_packets} &")],
-        )[0]
+        out = vm_console_shell_output(
+            vm=configured_l2_bridge_vm_a,
+            command=f"nping -e eth2 --ether-type {CUSTOM_ETH_PROTOCOL} {dst_ip} -c {num_of_packets}",
+            return_code_validation=False,
+        )
         assert f"Successful connections: {num_of_packets}" in out
 
     def test_icmp_multicast(
@@ -99,4 +100,4 @@ class TestL2Bridge:
 
         Test multicast traffic(ICMP) via L2 bridge
         """
-        assert_ping_successful(src_vm=l2_bridge_running_vm_b, dst_ip="224.0.0.1")
+        assert_console_ping_successful(src_vm=l2_bridge_running_vm_b, dst_ip="224.0.0.1")

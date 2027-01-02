@@ -100,6 +100,22 @@ def new_pod_affinity(label: tuple[str, str], namespaces: list[str] | None = None
     )
 
 
+def new_node_affinity_with_values(key: str, values: list[str], in_values: bool) -> Affinity:
+    """Create required node affinity matching specific label values.
+
+    Args:
+        key: Node label key to match.
+        values: Label values to match against.
+        in_values: If True, the label value must be one of values (In).
+            If False, the label value must not be any of values (NotIn).
+
+    Returns:
+        Affinity object with nodeAffinity configured.
+    """
+    operator = "In" if in_values else "NotIn"
+    return _required_node_affinity(requirement=LabelSelectorRequirement(key=key, operator=operator, values=values))
+
+
 def new_node_affinity(key: str, exists: bool) -> Affinity:
     """Create a node affinity based on whether target nodes must carry the given label.
 
@@ -112,12 +128,14 @@ def new_node_affinity(key: str, exists: bool) -> Affinity:
         Affinity object with nodeAffinity configured.
     """
     operator = "Exists" if exists else "DoesNotExist"
+    return _required_node_affinity(requirement=LabelSelectorRequirement(key=key, operator=operator))
+
+
+def _required_node_affinity(requirement: LabelSelectorRequirement) -> Affinity:
     return Affinity(
         nodeAffinity=NodeAffinity(
             requiredDuringSchedulingIgnoredDuringExecution=NodeSelectorTerms(
-                nodeSelectorTerms=[
-                    NodeSelectorTerm(matchExpressions=[LabelSelectorRequirement(key=key, operator=operator)])
-                ]
+                nodeSelectorTerms=[NodeSelectorTerm(matchExpressions=[requirement])]
             )
         )
     )

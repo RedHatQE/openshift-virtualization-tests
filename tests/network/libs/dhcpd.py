@@ -1,14 +1,16 @@
-import shlex
+import logging
 import uuid
 from typing import Final
 
-from pyhelper_utils.shell import run_ssh_commands
-from timeout_sampler import TimeoutExpiredError, TimeoutSampler
+from timeout_sampler import retry
 
 from libs.net.ip import random_ipv4_address
-from utilities.constants.timeouts import TIMEOUT_5SEC, TIMEOUT_30SEC
-from utilities.network import LOGGER
-from utilities.virt import VirtualMachineForTests
+from libs.vm.vm import BaseVirtualMachine
+from tests.network.libs.guest import vm_console_shell_output
+from utilities.constants.timeouts import TIMEOUT_2MIN, TIMEOUT_5SEC
+
+LOGGER = logging.getLogger(__name__)
+
 
 DHCP_IP_SUBNET: Final[str] = str(random_ipv4_address(net_seed=3, host_address=0).ip).rpartition(".")[0]
 DHCP_IP_RANGE_START: Final[str] = str(random_ipv4_address(net_seed=3, host_address=3).ip)
@@ -39,24 +41,16 @@ EOF
 """
 
 
-def verify_dhcpd_activated(vm: VirtualMachineForTests) -> bool:
-    active = "active"
-    dhcpd = "dhcpd"
-    sample = None
-    sampler = TimeoutSampler(
-        wait_timeout=TIMEOUT_30SEC,
-        sleep=TIMEOUT_5SEC,
-        func=run_ssh_commands,
-        host=vm.ssh_exec,
-        commands=[shlex.split(f"sudo systemctl is-{active} {dhcpd}")],
+@retry(wait_timeout=TIMEOUT_2MIN, sleep=TIMEOUT_5SEC, exceptions_dict={})
+def verify_dhcpd_activated(vm: BaseVirtualMachine) -> bool:
+    is_active = (
+        vm_console_shell_output(
+            vm=vm,
+            command="sudo systemctl is-active dhcpd",
+            return_code_validation=False,
+        ).strip()
+        == "active"
     )
-    try:
-        for sample in sampler:
-            if sample[0].strip() == active:
-                return True
-
-    except TimeoutExpiredError:
-        LOGGER.error(f"{dhcpd} status is not '{active}' but rather '{sample}'")
-        raise
-
-    return False
+    if is_active:
+        LOGGER.info(f"VM {vm.name} dhcpd is active")
+    return is_active

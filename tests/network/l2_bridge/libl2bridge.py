@@ -2,12 +2,12 @@ import contextlib
 import logging
 import re
 import time
-from ipaddress import IPv4Address, IPv4Interface, IPv6Interface, ip_interface
-from typing import Final
+from ipaddress import IPv4Address, IPv4Interface, IPv6Interface
+from typing import Any, Final
 
 from kubernetes.dynamic import DynamicClient
 from kubernetes.dynamic.client import ResourceField
-from ocp_resources.resource import ResourceEditor
+from ocp_resources.resource import Resource, ResourceEditor
 from timeout_sampler import TimeoutExpiredError, TimeoutSampler
 
 from libs.net.ip import random_ipv4_address
@@ -17,8 +17,9 @@ from libs.net.vmspec import (
     lookup_iface_status_ip,
     wait_for_missing_iface_status,
 )
+from libs.vm.affinity import new_node_affinity_with_values
 from libs.vm.factory import base_vmspec, fedora_vm
-from libs.vm.spec import Affinity, CloudInitNoCloud, Interface, Metadata, Multus, Network
+from libs.vm.spec import Affinity, CloudInitNoCloud, Devices, Interface, Metadata, Multus, Network
 from libs.vm.vm import BaseVirtualMachine, add_volume_disk, cloudinitdisk_storage
 from tests.network.libs import cloudinit
 from tests.network.libs.cloudinit import primary_iface_cloud_init
@@ -30,13 +31,8 @@ from utilities.constants.components import KUBEMACPOOL_MAC_CONTROLLER_MANAGER
 from utilities.constants.networking import LINUX_BRIDGE, SRIOV
 from utilities.constants.timeouts import TIMEOUT_1MIN, TIMEOUT_2MIN, TIMEOUT_5SEC
 from utilities.infra import get_pod_by_name_prefix
-from utilities.network import (
-    cloud_init_network_data,
-    compose_cloud_init_data_dict,
-    network_device,
-    ping,
-)
-from utilities.virt import VirtualMachineForTests, fedora_vm_body, prepare_cloud_init_user_data
+from utilities.network import compose_cloud_init_data_dict, network_device
+from utilities.virt import VirtualMachineForTests, fedora_vm_body
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +51,32 @@ NETWORK_MANAGER_UNMANAGE_RUNCMD = [
 ]
 IPV4_ADDRESS_SUBNET_PREFIX_LENGTH = 24
 DHCP_INTERFACE_NAME = "eth3"
+L2_BRIDGE_SUITE_GUEST_ETHS: Final[tuple[str, ...]] = ("eth1", "eth2", DHCP_INTERFACE_NAME, "eth4")
+VMA_MPLS_LOOPBACK_IP = str(random_ipv4_address(net_seed=5, host_address=1, subnet_length=32))
+VMA_MPLS_ROUTE_TAG: Final[int] = 100
+VMB_MPLS_LOOPBACK_IP = str(random_ipv4_address(net_seed=6, host_address=1, subnet_length=32))
+VMB_MPLS_ROUTE_TAG: Final[int] = 200
+
+
+def mpls_l2_bridge_runcmd(
+    mpls_local_ip: str,
+    mpls_local_tag: int,
+    mpls_dest_ip: str,
+    mpls_dest_tag: int,
+    mpls_route_next_hop: str,
+) -> list[str]:
+    return [
+        "modprobe mpls_router",
+        "sysctl -w net.mpls.platform_labels=1000",
+        "sysctl -w net.mpls.conf.eth4.input=1",
+        *ARP_ISOLATION_SYSCTL_CMD,
+        f"ip addr add {mpls_local_ip} dev lo",
+        f"ip -f mpls route add {mpls_local_tag} dev lo",
+        "nmcli connection up eth4",
+        f"ip route add {mpls_dest_ip} encap mpls {mpls_dest_tag} via inet {mpls_route_next_hop}",
+        "nmcli connection up eth2",
+        "ip route add 224.0.0.0/4 dev eth2",
+    ]
 
 
 def _lookup_vmi_interface(vmi, interface_name):
@@ -321,31 +343,71 @@ def get_primary_and_hot_plugged_mac_addresses(vm, hot_plugged_interface):
     ]
 
 
-def wait_for_no_packet_loss_after_connection(src_vm, dst_ip, interface=None):
-    sleep_count_value = 10
+def worker_hostname_affinity(hostname: str) -> Affinity:
+    return new_node_affinity_with_values(
+        key=f"{Resource.ApiGroup.KUBERNETES_IO}/hostname",
+        values=[hostname],
+        in_values=True,
+    )
 
-    def _get_ping_state():
-        return (
-            ping(
-                src_vm=src_vm,
-                dst_ip=dst_ip,
-                count=sleep_count_value,
-                interface=interface,
-            )
-            == 0
+
+def linux_bridge_fedora_vm(
+    namespace: str,
+    name: str,
+    client: DynamicClient,
+    bridge_attachments: list[tuple[str, str]],
+    guest_ethernets: dict[str, cloudinit.EthernetDevice],
+    affinity: Affinity | None = None,
+    labels: dict[str, str] | None = None,
+    runcmd: list[str] | None = None,
+) -> BaseVirtualMachine:
+    """Create a Fedora BaseVM with masquerade primary and Linux bridge Multus interfaces.
+
+    Args:
+        namespace: Namespace to deploy the VM in.
+        name: VM name.
+        client: Kubernetes dynamic client.
+        bridge_attachments: Pairs of (spec network name, Multus NAD name) for each bridge NIC.
+        guest_ethernets: cloud-init v2 ethernets for networkData.
+        affinity: Optional node or pod affinity rules for scheduling.
+        labels: Optional labels to apply to the VM template metadata for pod scheduling.
+        runcmd: Optional first-boot commands; when set, userData includes QE Fedora serial login.
+    """
+    spec = base_vmspec()
+    spec.template.spec.domain.devices = Devices(
+        interfaces=[
+            Interface(name="default", masquerade={}),
+            *[Interface(name=spec_iface_name, bridge={}) for spec_iface_name, _nad_name in bridge_attachments],
+        ],
+    )
+    spec.template.spec.networks = [
+        Network(name="default", pod={}),
+        *[
+            Network(name=spec_iface_name, multus=Multus(networkName=nad_name))
+            for spec_iface_name, nad_name in bridge_attachments
+        ],
+    ]
+    if affinity:
+        spec.template.spec.affinity = affinity
+
+    if labels:
+        spec.template.metadata = spec.template.metadata or Metadata()
+        spec.template.metadata.labels = spec.template.metadata.labels or {}
+        spec.template.metadata.labels.update(labels)
+
+    if runcmd:
+        user_data = cloudinit.fedora_serial_console_user_data(runcmd=runcmd)
+    else:
+        user_data = cloudinit.format_cloud_config(userdata=cloudinit.UserData(users=[]))
+
+    disk, volume = cloudinitdisk_storage(
+        data=CloudInitNoCloud(
+            networkData=cloudinit.asyaml(no_cloud=cloudinit.NetworkData(ethernets=guest_ethernets)),
+            userData=user_data,
         )
-
-    try:
-        for sample in TimeoutSampler(
-            wait_timeout=TIMEOUT_2MIN,
-            sleep=sleep_count_value,
-            func=_get_ping_state,
-        ):
-            if sample:
-                return
-    except TimeoutExpiredError:
-        LOGGER.error(f"Ping from {src_vm.name} to {dst_ip} failed.")
-        raise
+    )
+    spec.template.spec = add_volume_disk(vmi_spec=spec.template.spec, volume=volume, disk=disk)
+    return fedora_vm(namespace=namespace, name=name, client=client, spec=spec)
 
 
 def secondary_network_vm(
@@ -370,164 +432,56 @@ def secondary_network_vm(
         affinity: Optional node or pod affinity rules for scheduling.
         labels: Optional labels to apply to the VM template metadata for pod scheduling.
     """
-    spec = base_vmspec()
-    spec.template.spec.domain.devices.interfaces = [  # type: ignore
-        Interface(name="default", masquerade={}),
-        Interface(name=secondary_iface_name, bridge={}),
-    ]
-    spec.template.spec.networks = [
-        Network(name="default", pod={}),
-        Network(name=secondary_iface_name, multus=Multus(networkName=nad_name)),
-    ]
-    if affinity:
-        spec.template.spec.affinity = affinity
-
-    if labels:
-        spec.template.metadata = spec.template.metadata or Metadata()
-        spec.template.metadata.labels = spec.template.metadata.labels or {}
-        spec.template.metadata.labels.update(labels)
-
-    ethernets = {}
-    primary = primary_iface_cloud_init()
-    if primary:
-        ethernets["eth0"] = primary
-    ethernets["eth1"] = cloudinit.EthernetDevice(addresses=[str(addr) for addr in secondary_iface_addresses])
-
-    disk, volume = cloudinitdisk_storage(
-        data=CloudInitNoCloud(
-            networkData=cloudinit.asyaml(no_cloud=cloudinit.NetworkData(ethernets=ethernets)),
-            userData=cloudinit.format_cloud_config(userdata=cloudinit.UserData(users=[])),
-        )
+    guest_ethernets = {}
+    if primary := primary_iface_cloud_init():
+        guest_ethernets["eth0"] = primary
+    guest_ethernets["eth1"] = cloudinit.EthernetDevice(
+        addresses=[str(addr) for addr in secondary_iface_addresses],
     )
-    spec.template.spec = add_volume_disk(vmi_spec=spec.template.spec, volume=volume, disk=disk)
-    return fedora_vm(namespace=namespace, name=name, client=client, spec=spec)
+    return linux_bridge_fedora_vm(
+        namespace=namespace,
+        name=name,
+        client=client,
+        bridge_attachments=[(secondary_iface_name, nad_name)],
+        guest_ethernets=guest_ethernets,
+        affinity=affinity,
+        labels=labels,
+    )
+
+
+def l2_bridge_suite_ethernets(
+    ip_addresses: list[str],
+    dhcp_interface_config: dict[str, Any],
+) -> dict[str, cloudinit.EthernetDevice]:
+    ethernets = {}
+    if primary := primary_iface_cloud_init():
+        ethernets["eth0"] = primary
+    ethernets["eth1"] = cloudinit.EthernetDevice(addresses=[f"{ip_addresses[0]}/24"])
+    ethernets["eth2"] = cloudinit.EthernetDevice(addresses=[f"{ip_addresses[1]}/24"])
+    ethernets["eth4"] = cloudinit.EthernetDevice(addresses=[f"{ip_addresses[3]}/24"])
+    ethernets[DHCP_INTERFACE_NAME] = cloudinit.EthernetDevice(**dhcp_interface_config)
+    return ethernets
 
 
 @contextlib.contextmanager
 def bridge_attached_vm(
-    name,
-    namespace,
-    interfaces,
-    ip_addresses,
-    mpls_local_tag,
-    mpls_dest_ip,
-    mpls_dest_tag,
-    mpls_route_next_hop,
-    mpls_local_ip,
-    client,
-    dhcp_interface_config,
-    cloud_init_extra_user_data=None,
-    node_selector=None,
+    name: str,
+    namespace: str,
+    interfaces: list[str],
+    guest_ethernets: dict[str, cloudinit.EthernetDevice],
+    client: DynamicClient,
+    runcmd: list[str],
+    affinity: Affinity | None = None,
 ):
-    cloud_init_data = _cloud_init_data(
-        ip_addresses=ip_addresses,
-        mpls_local_ip=mpls_local_ip,
-        mpls_local_tag=mpls_local_tag,
-        mpls_dest_ip=mpls_dest_ip,
-        mpls_dest_tag=mpls_dest_tag,
-        mpls_route_next_hop=mpls_route_next_hop,
-        cloud_init_extra_user_data=cloud_init_extra_user_data,
-        dhcp_interface_config=dhcp_interface_config,
-    )
-    with VirtualMachineAttachedToBridge(
+    bridge_attachments = [(interface_name, interface_name) for interface_name in interfaces]
+    vm = linux_bridge_fedora_vm(
         namespace=namespace,
         name=name,
-        interfaces=interfaces,
-        ip_addresses=ip_addresses,
-        mpls_local_tag=mpls_local_tag,
-        mpls_local_ip=mpls_local_ip,
-        mpls_dest_ip=mpls_dest_ip,
-        mpls_dest_tag=mpls_dest_tag,
-        mpls_route_next_hop=mpls_route_next_hop,
         client=client,
-        cloud_init_data=cloud_init_data,
-        node_selector=node_selector,
-    ) as vm:
+        bridge_attachments=bridge_attachments,
+        guest_ethernets=guest_ethernets,
+        affinity=affinity,
+        runcmd=runcmd,
+    )
+    with vm:
         yield vm
-
-
-def _cloud_init_data(
-    ip_addresses,
-    mpls_local_ip,
-    mpls_local_tag,
-    mpls_dest_ip,
-    mpls_dest_tag,
-    mpls_route_next_hop,
-    cloud_init_extra_user_data,
-    dhcp_interface_config,
-):
-    network_data_data = {
-        "ethernets": {
-            "eth1": {"addresses": [f"{ip_addresses[0]}/24"]},
-            "eth2": {"addresses": [f"{ip_addresses[1]}/24"]},
-            "eth4": {"addresses": [f"{ip_addresses[3]}/24"]},
-            DHCP_INTERFACE_NAME: dhcp_interface_config,
-        },
-    }
-
-    runcmd = [
-        "modprobe mpls_router",  # In order to test mpls we need to load driver
-        "sysctl -w net.mpls.platform_labels=1000",  # Activate mpls labeling feature
-        "sysctl -w net.mpls.conf.eth4.input=1",  # Allow incoming mpls traffic
-        *ARP_ISOLATION_SYSCTL_CMD,
-        f"ip addr add {mpls_local_ip} dev lo",
-        f"ip -f mpls route add {mpls_local_tag} dev lo",
-        "nmcli connection up eth4",  # In order to add mpls route we need to make sure that connection is UP
-        f"ip route add {mpls_dest_ip} encap mpls {mpls_dest_tag} via inet {mpls_route_next_hop}",
-        "nmcli connection up eth2",
-        "ip route add 224.0.0.0/4 dev eth2",
-    ]
-
-    cloud_init_data = prepare_cloud_init_user_data(section="runcmd", data=runcmd)
-    cloud_init_data.update(cloud_init_network_data(data=network_data_data))
-
-    if cloud_init_extra_user_data:
-        update_cloud_init_extra_user_data(
-            cloud_init_data=cloud_init_data["userData"],
-            cloud_init_extra_user_data=cloud_init_extra_user_data,
-        )
-
-    return cloud_init_data
-
-
-class VirtualMachineAttachedToBridge(VirtualMachineForTests):
-    def __init__(
-        self,
-        name: str,
-        namespace: str,
-        interfaces: list[str],
-        ip_addresses: list[str],
-        mpls_local_tag: int,
-        mpls_local_ip: str,
-        mpls_dest_ip: str,
-        mpls_dest_tag: int,
-        mpls_route_next_hop: str,
-        client: DynamicClient,
-        cloud_init_data: dict[str, dict] | None = None,
-        node_selector: dict[str, str] | None = None,
-    ):
-        self.cloud_init_data = cloud_init_data
-        self.mpls_local_tag = mpls_local_tag
-        self.ip_addresses = ip_addresses
-        self.mpls_local_ip = ip_interface(address=mpls_local_ip).ip
-        self.mpls_dest_ip = mpls_dest_ip
-        self.mpls_dest_tag = mpls_dest_tag
-        self.mpls_route_next_hop = mpls_route_next_hop
-
-        networks = {}
-        for network in interfaces:
-            networks.update({network: network})
-
-        super().__init__(  # type: ignore[no-untyped-call]
-            name=name,
-            namespace=namespace,
-            interfaces=interfaces,
-            networks=networks,
-            client=client,
-            cloud_init_data=cloud_init_data,
-            node_selector=node_selector,
-        )
-
-    def to_dict(self) -> None:
-        self.body = fedora_vm_body(name=self.name)
-        super().to_dict()  # type: ignore[no-untyped-call]
