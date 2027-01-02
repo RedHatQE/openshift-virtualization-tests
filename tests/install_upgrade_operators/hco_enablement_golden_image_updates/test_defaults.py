@@ -2,7 +2,11 @@ import json
 
 import pytest
 
+from tests.install_upgrade_operators.hco_enablement_golden_image_updates.utils import (
+    get_data_import_crons_by_prefix,
+)
 from utilities.constants.hco import SSP_CR_COMMON_TEMPLATES_LIST_KEY_NAME
+from utilities.constants.images import DEFAULT_FEDORA_REGISTRY_URL
 
 pytestmark = [pytest.mark.gating, pytest.mark.arm64, pytest.mark.s390x, pytest.mark.conformance]
 
@@ -19,6 +23,39 @@ def test_data_import_schedule_default_in_hco_cr(
     dataImportSchedule: 57 45/12 * * *
     """
     assert data_import_schedule, "No crontab value found"
+
+
+def test_fedora_data_import_cron_source_url(admin_client, golden_images_namespace, subtests):
+    """
+    Verify deployed Fedora image update resources use the expected registry source URL.
+
+    This is a regression check for the HCO default fixed in CNV-19532, where the
+    Fedora cron pointed to a pinned release instead of fedora:latest.
+
+    Jira: https://redhat.atlassian.net/browse/CNV-19532 # <skip-jira-utils-check>
+
+    Preconditions:
+        - At least one Fedora golden image DataImportCron exists in the golden images namespace.
+
+    Steps:
+        1. List all deployed Fedora golden image DataImportCrons, including architecture-specific instances.
+        2. Read the registry source URL from each Fedora DataImportCron.
+
+    Expected:
+        - Each Fedora DataImportCron source URL equals docker://quay.io/containerdisks/fedora:latest.
+    """
+    fedora_data_import_crons = get_data_import_crons_by_prefix(
+        namespace=golden_images_namespace.name,
+        cron_prefix="fedora-image-cron",
+        admin_client=admin_client,
+    )
+
+    for fedora_data_import_cron in fedora_data_import_crons:
+        with subtests.test(data_import_cron=fedora_data_import_cron.name):
+            source_url = fedora_data_import_cron.instance.spec.template.spec.source.registry.url
+            assert source_url == DEFAULT_FEDORA_REGISTRY_URL, (
+                f"{fedora_data_import_cron.name} source URL is {source_url}, expected {DEFAULT_FEDORA_REGISTRY_URL}"
+            )
 
 
 def test_default_hco_cr_image_streams(
